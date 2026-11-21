@@ -48,6 +48,9 @@ fn go() -> Result<i32, String> {
     if let (Some(rule), Some(says)) = (&ran.refused_by, &ran.says) {
         println!("refused by {rule}: {says}");
     }
+    if let Some(why) = &ran.failure {
+        println!("stopped, a closure failure: {why}");
+    }
     for step in &ran.path {
         println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", module {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
     }

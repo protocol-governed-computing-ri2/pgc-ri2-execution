@@ -8,6 +8,10 @@
 //! record, and shows the outcome, the refusal or the outputs, and the path the run took. A list of
 //! numbers is drawn as a chart, marking its largest value. The page loads nothing from the network
 //! and runs no script.
+//!
+//! The server answers only a request whose `Host` names this server, and takes a post only when its
+//! `Origin`, if any, is this server. So a page on another site can't make a browser run an
+//! operation here.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -21,6 +25,7 @@ use pgc_ri2_snapshot_format::{Map, Value};
 const USAGE: &str = "usage: serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
 
 struct Edge {
+    port: u16,
     snap: Snapshot,
     host: Host,
     places: Places,
@@ -55,6 +60,7 @@ fn go() -> Result<(), String> {
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
     let edge = Edge {
+        port,
         snap: Snapshot::open(&PathBuf::from(&snapshot))?,
         host: Host::default(),
         places: Places { modules: flag("modules")?.into(), state: flag("state")?.into() },
@@ -72,8 +78,8 @@ fn go() -> Result<(), String> {
     Ok(())
 }
 
-/// Read one request: the method, the target, and the body.
-fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String, String)> {
+/// Read one request: the method, the target, the head and the body.
+fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String, String, String)> {
     let mut data = Vec::new();
     let mut buf = [0u8; 8192];
     loop {
@@ -92,22 +98,37 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Stri
             let mut first = head.split_whitespace();
             let (method, target) = (first.next().unwrap_or("").to_string(), first.next().unwrap_or("/").to_string());
             let body = String::from_utf8_lossy(&data[end + 4..]).to_string();
-            return Ok((method, target, body));
+            return Ok((method, target, head, body));
         }
         if n == 0 || data.len() > 65_536 {
-            return Ok((String::new(), String::new(), String::new()));
+            return Ok((String::new(), String::new(), String::new(), String::new()));
         }
     }
 }
 
+/// Whether a request comes from this server's own pages: its `Host` names this server, and a post's
+/// `Origin`, when it has one, is this server.
+fn own(edge: &Edge, method: &str, head: &str) -> bool {
+    let ours = [format!("127.0.0.1:{}", edge.port), format!("localhost:{}", edge.port)];
+    let header = |name: &str| head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    });
+    let host_ok = header("host").is_some_and(|h| ours.contains(&h));
+    let origin_ok = method != "POST" || header("origin").is_none_or(|o| ours.iter().any(|h| o == format!("http://{h}")));
+    host_ok && origin_ok
+}
+
 fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
-    let (method, target, body) = read_request(&mut stream)?;
-    let (status, page) = match (method.as_str(), target.as_str()) {
+    let (method, target, head, body) = read_request(&mut stream)?;
+    let (status, page) = if !own(edge, &method, &head) {
+        ("403 Forbidden", layout("Not allowed", "<p>This server answers only its own pages.</p>"))
+    } else { match (method.as_str(), target.as_str()) {
         ("GET", "/") => ("200 OK", front(edge)),
         ("POST", "/run") => ("200 OK", run(edge, &form(&body))),
         ("GET", _) | ("POST", _) => ("404 Not Found", layout("Not found", "<p>No such page. <a href=\"/\">Back</a></p>")),
         _ => ("405 Method Not Allowed", layout("Not allowed", "<p>The boundary answers GET and POST.</p>")),
-    };
+    } };
     let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
     stream.write_all(head.as_bytes())?;
     stream.write_all(page.as_bytes())
@@ -162,7 +183,12 @@ fn words(s: &str) -> String {
 fn front(edge: &Edge) -> String {
     let mut body = String::from("<p class=\"lead\">Each form runs one operation through the sealed snapshot. Your name is taken on trust.</p>");
     for op in edge.snap.operations() {
-        let mut fields = String::from("<label>Your name<input name=\"caller\" required autocomplete=\"name\"></label>");
+        let list = format!("actors-{}", esc(&op.operation));
+        let options: String = op.actors.iter().map(|a| format!("<option value=\"{}\">", esc(a))).collect();
+        let named = if op.actors.is_empty() { String::new() } else {
+            format!("<small>Declared: {}</small>", op.actors.iter().map(|a| esc(a)).collect::<Vec<_>>().join(", "))
+        };
+        let mut fields = format!("<label>Your name<input name=\"caller\" required list=\"{list}\" autocomplete=\"off\">{named}</label><datalist id=\"{list}\">{options}</datalist>");
         for (input, hint) in &op.inputs {
             fields.push_str(&format!("<label>{}<input name=\"in.{}\"><small>{}</small></label>", esc(&words(input)), esc(input), esc(hint)));
         }
@@ -201,6 +227,9 @@ fn shown(ran: &Ran, record: &str) -> String {
     );
     if let Some(says) = &ran.says {
         out.push_str(&format!("<p class=\"says\">{}</p>", esc(says)));
+    }
+    if let Some(why) = &ran.failure {
+        out.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(why)));
     }
     if let Some(last) = ran.path.iter().rev().find(|s| s.component.is_some() && !s.outputs.0.is_empty()) {
         for (k, v) in &last.outputs.0 {
