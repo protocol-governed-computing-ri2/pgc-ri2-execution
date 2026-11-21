@@ -9,7 +9,8 @@ by its digest. A runtime binding names a component only from a passing record, a
 never reads the record (D20, AI-15). A
 `crates/runtime` runs a request through a sealed snapshot's execution plan, dispatching by integer
 address (D21, D25), and writes an execution record. `run-cases` in `crates/checks` runs every run
-case end to end and writes one `run_cases` record.
+case end to end and writes one `run_cases` record. `crates/http` serves a web page on 127.0.0.1 that runs each operation
+through the runtime.
 
 Component source lives beside its owner, in `pgc-ri2-domains` and `pgc-ri2-platforms`. This
 repository holds no content. The runbook in `.github` gives every command.

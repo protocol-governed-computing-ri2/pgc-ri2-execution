@@ -37,6 +37,13 @@ pub struct Snapshot {
     words: HashMap<String, i64>,
 }
 
+/// An operation the plan serves, and the inputs a person enters for it.
+pub struct Operation {
+    pub operation: String,
+    /// Each input, with how the ingress describes it.
+    pub inputs: Vec<(String, String)>,
+}
+
 /// Where a run reads modules and keeps state.
 pub struct Places {
     pub modules: PathBuf,
@@ -100,6 +107,23 @@ impl Snapshot {
     fn artifact(&self, a: i64) -> Result<&Value, String> {
         let n = self.name(a)?;
         self.artifacts.get(n).ok_or_else(|| format!("the snapshot holds no {n}"))
+    }
+
+    /// Each operation the plan serves, with each input its intent declares and how the ingress
+    /// describes it, for the interaction boundary.
+    pub fn operations(&self) -> Vec<Operation> {
+        let mut out = Vec::new();
+        for o in self.plan.get("operations").map(Value::list).unwrap_or(&[]) {
+            let (Ok(operation), Some(w)) = (self.name(int(o.get("operation"))), self.workflows().iter().find(|w| int(w.get("workflow")) == int(o.get("workflow")))) else { continue };
+            let ingress = self.artifact(int(o.get("ingress"))).ok();
+            let inputs = w.get("inputs").map(Value::list).unwrap_or(&[]).iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
+                let hint = ingress.and_then(|g| g.at(&["declaration", "normalization"])).map(Value::list).unwrap_or(&[]).iter()
+                    .find(|n| n.str_at(&["input"]) == Some(name)).and_then(|n| n.str_at(&["from"])).unwrap_or("").to_string();
+                (name.to_string(), hint)
+            }).collect();
+            out.push(Operation { operation: operation.to_string(), inputs });
+        }
+        out
     }
 
     fn workflows(&self) -> &[Value] {
