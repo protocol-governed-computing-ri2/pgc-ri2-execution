@@ -1,6 +1,6 @@
 //! `check-component`: the component checks (D20). It runs one component against its declaration,
-//! read from a sealed snapshot. It writes one record, named by its digest, and construction binds
-//! the component only when a passing record names its digest.
+//! read from a sealed snapshot. It writes one record, named by its digest. The generator writes a
+//! runtime binding only from a passing record, and construction never reads it (D20, AI-15).
 //!
 //! A transform runs every run case that reaches it: a case reaches it when no rule stops it first
 //! (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
@@ -16,7 +16,7 @@
 //! | budget | Every run replies before its fuel runs out |
 //! | determinism | A deterministic component gives identical bytes, and writes identical lines, when run twice on one request |
 //! | cases | Every run gives the outcome its case or input set expects. A side effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated` |
-//! | identity | The record names the module by its digest, and a planted module differs from it |
+//! | identity | The record names the module by its digest, a planted module differs from it, and the platform's effect module is the one its `PBCS` binds |
 
 mod json;
 
@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: check-component <snapshot> <workflow> <component> <module.wasm> <cases.json> \
---fuel <units> --evidence <dir> [--planted <planted.json> <planted.wasm>] [--platform <effect.wasm> --inputs <input_sets.json>]";
+--fuel <units> --evidence <dir> [--planted <planted.json> <planted.wasm>] [--platform <identity> <effect.wasm> --inputs <input_sets.json>]";
 const CHECKS: [&str; 6] = ["interface", "imports", "budget", "determinism", "cases", "identity"];
 
 struct Args {
@@ -38,7 +38,7 @@ struct Args {
     fuel: u64,
     evidence: PathBuf,
     planted: Option<(PathBuf, PathBuf)>,
-    platform: Option<PathBuf>,
+    platform: Option<(String, PathBuf)>,
     inputs: Option<PathBuf>,
 }
 
@@ -73,8 +73,8 @@ fn args() -> Result<Args, String> {
                 i += 3;
             }
             "--platform" => {
-                platform = Some(PathBuf::from(next(i + 1)?));
-                i += 2;
+                platform = Some((next(i + 1)?, PathBuf::from(next(i + 2)?)));
+                i += 3;
             }
             "--inputs" => {
                 inputs = Some(PathBuf::from(next(i + 1)?));
@@ -272,9 +272,11 @@ fn check() -> Result<bool, String> {
         None => None,
     };
     let platform = match &a.platform {
-        Some(wasm) => {
+        Some((identity, wasm)) => {
             let bytes = read_file(wasm)?;
-            Some((digest(&bytes), host.load(&bytes).map_err(|e| format!("{}: {e}", wasm.display()))?))
+            let (_, pbcs) = artifact(&a.snapshot, identity)?;
+            let bound = pbcs.str_at(&["declaration", "binding", "component"]).unwrap_or("").to_string();
+            Some((digest(&bytes), host.load(&bytes).map_err(|e| format!("{}: {e}", wasm.display()))?, identity.clone(), bound))
         }
         None => None,
     };
@@ -300,16 +302,19 @@ fn check() -> Result<bool, String> {
             found.add("imports", format!("{name} imports {i}, which the declaration does not name"));
         }
     }
-    if let Some((_, p)) = &platform {
+    if let Some((d, p, identity, bound)) = &platform {
         for v in p.interface() {
             found.add("interface", format!("the platform's effect module {v}"));
+        }
+        if d != bound {
+            found.add("identity", format!("the platform's effect module is {d}, and {identity} binds {bound}"));
         }
     }
 
     let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
     let (ran, of) = if side_effect {
-        let (platform_digest, platform) = platform.as_ref().expect("a side effect has a platform module");
+        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
         if sets.str_at(&["component"]) != Some(a.component.as_str()) {
             return Err(format!("the input sets are for {}, not {}", sets.str_at(&["component"]).unwrap_or("nothing"), a.component));
@@ -427,7 +432,7 @@ fn check() -> Result<bool, String> {
     }).collect();
     let record = map(vec![
         ("determinative", map(vec![
-            ("record_type", s("conformance")),
+            ("record_type", s("component_check")),
             ("consequence", s(if passed { "passed" } else { "failed" })),
             ("governing_ref", s(&a.component)),
             ("subject_ref", s(&module_digest)),
@@ -459,8 +464,8 @@ fn check() -> Result<bool, String> {
     let what = if side_effect { "input sets" } else { "cases that reach it" };
     println!("{}: {} of {} checks hold; {ran} of {of} {what} ran",
         a.component, CHECKS.iter().filter(|c| !found.0.iter().any(|(k, _)| k == *c)).count(), CHECKS.len());
-    if let Some((d, _)) = &platform {
-        println!("platform effect module {d}");
+    if let Some((d, _, identity, _)) = &platform {
+        println!("platform effect module {d} ({identity})");
     }
     println!("module {module_digest}: {}", if passed { "passed, bindable" } else { "failed, not bindable" });
     println!("record {id}");

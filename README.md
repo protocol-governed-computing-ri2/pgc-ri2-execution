@@ -5,7 +5,8 @@ The RI-2 machine that runs components and sealed snapshots. Machine builders wor
 It is a Cargo workspace. `crates/host` loads a core WebAssembly module, checks its imports, and
 runs it in the `wasmi` interpreter with fuel metering (D22). `crates/checks` runs the component
 checks: each component against its contract and its domain's run cases. It writes a record named
-by its digest, and construction binds a component only when a passing record names it (D20). A
+by its digest. A runtime binding names a component only from a passing record, and construction
+never reads the record (D20, AI-15). A
 later runtime reads a snapshot's tokenized execution plan and dispatches by integer address (D21).
 
 Component source lives beside its owner, in `pgc-ri2-domains` and `pgc-ri2-platforms`. This
