@@ -21,7 +21,7 @@
 mod json;
 
 use pgc_ri2_host::{Component, Effects, Host, Run};
-use pgc_ri2_snapshot_format::{accept, canonical, digest, from_canonical, Map, Value};
+use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -322,7 +322,7 @@ fn check() -> Result<bool, String> {
         let sets = sets.get("input_sets").map(Value::list).unwrap_or(&[]).to_vec();
         for set in &sets {
             let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
-            let request = canonical(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
+            let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
             let refuses = set.str_at(&["place"]) == Some("refuses");
             let mut runs = Vec::new();
             for _ in 0..2 {
@@ -393,7 +393,7 @@ fn check() -> Result<bool, String> {
             } else {
                 (case.get("request").cloned().unwrap_or(Value::Map(Map::default())), &component, module_digest.clone())
             };
-            let request = canonical(&request).map_err(|r| format!("{label}: {}", r.0))?;
+            let request = canonical_value(&request).map_err(|r| format!("{label}: {}", r.0))?;
             ran += 1;
             let first = host.run(comp, &request, a.fuel);
             let second = host.run(comp, &request, a.fuel);

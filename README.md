@@ -7,7 +7,9 @@ runs it in the `wasmi` interpreter with fuel metering (D22). `crates/checks` run
 checks: each component against its contract and its domain's run cases. It writes a record named
 by its digest. A runtime binding names a component only from a passing record, and construction
 never reads the record (D20, AI-15). A
-later runtime reads a snapshot's tokenized execution plan and dispatches by integer address (D21).
+`crates/runtime` runs a request through a sealed snapshot's workflow and writes an execution record
+(D25), and `run-cases` in `crates/checks` runs every run case end to end. Step 9b moves the runtime
+onto the snapshot's tokenized plan (D21).
 
 Component source lives beside its owner, in `pgc-ri2-domains` and `pgc-ri2-platforms`. This
 repository holds no content. The runbook in `.github` gives every command.

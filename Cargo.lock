@@ -116,6 +116,14 @@ name = "pgc-ri2-checks"
 version = "0.1.0"
 dependencies = [
  "pgc-ri2-host",
+ "pgc-ri2-runtime",
+ "pgc-ri2-snapshot-format",
+]
+
+[[package]]
+name = "pgc-ri2-conditions"
+version = "0.1.0"
+dependencies = [
  "pgc-ri2-snapshot-format",
 ]
 
@@ -124,6 +132,15 @@ name = "pgc-ri2-host"
 version = "0.1.0"
 dependencies = [
  "wasmi",
+]
+
+[[package]]
+name = "pgc-ri2-runtime"
+version = "0.1.0"
+dependencies = [
+ "pgc-ri2-conditions",
+ "pgc-ri2-host",
+ "pgc-ri2-snapshot-format",
 ]
 
 [[package]]

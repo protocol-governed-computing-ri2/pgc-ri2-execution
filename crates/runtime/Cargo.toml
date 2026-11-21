@@ -1,0 +1,18 @@
+[package]
+name = "pgc-ri2-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 runtime: runs a request through a sealed snapshot's workflow and writes an execution record"
+publish = false
+
+[[bin]]
+name = "run"
+path = "src/main.rs"
+
+[dependencies]
+# Declared need: the host that runs each bound module under fuel, and side effects through the platform.
+pgc-ri2-host = { path = "../host" }
+# Declared need: the runtime reads a sealed snapshot after acceptance, and writes canonical records.
+pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
+# Declared need: the condition language a domain's rules and an ingress's authorization are written in.
+pgc-ri2-conditions = { path = "../../../pgc-ri2-snapshot/crates/conditions" }
