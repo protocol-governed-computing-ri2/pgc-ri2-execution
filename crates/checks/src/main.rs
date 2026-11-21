@@ -1,31 +1,32 @@
 //! `check-component`: the component checks (D20). It runs one component against its declaration,
-//! read from a sealed snapshot, and against the domain's run cases that reach it. It writes one
-//! record, named by its digest, and construction binds the component only when a passing record
-//! names its digest.
+//! read from a sealed snapshot. It writes one record, named by its digest, and construction binds
+//! the component only when a passing record names its digest.
+//!
+//! A transform runs every run case that reaches it: a case reaches it when no rule stops it first
+//! (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
+//! stores, through the platform's effect module (D23). The run cases will reach a side effect
+//! through the workflow's step inputs (D24).
 //!
 //! The six checks:
 //!
 //! | Check | Holds when |
 //! |---|---|
 //! | interface | The module exports the core-module interface (D22), and every reply is canonical JSON with a declared outcome and that outcome's declared outputs |
-//! | imports | The module imports only what its declaration names. `none` allows nothing |
+//! | imports | The module imports only what its declaration names, each as `pgc.<name>`. `none` allows nothing |
 //! | budget | Every run replies before its fuel runs out |
-//! | determinism | A deterministic component gives identical bytes when run twice on one request |
-//! | cases | Every case the component reaches replies with an outcome that leads, through the workflow, to the case's outcome, and gives what the case gives |
+//! | determinism | A deterministic component gives identical bytes, and writes identical lines, when run twice on one request |
+//! | cases | Every run gives the outcome its case or input set expects. A side effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated` |
 //! | identity | The record names the module by its digest, and a planted module differs from it |
-//!
-//! A case reaches the component when no rule stops it first (`stops_at` is empty). The runtime
-//! checks what a case shows at the interaction boundary.
 
 mod json;
 
-use pgc_ri2_host::{Component, Host, Run};
+use pgc_ri2_host::{Component, Effects, Host, Run};
 use pgc_ri2_snapshot_format::{accept, canonical, digest, from_canonical, Map, Value};
 use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: check-component <snapshot> <workflow> <component> <module.wasm> <cases.json> \
---fuel <units> --evidence <dir> [--planted <planted.json> <planted.wasm>]";
+--fuel <units> --evidence <dir> [--planted <planted.json> <planted.wasm>] [--platform <effect.wasm> --inputs <input_sets.json>]";
 const CHECKS: [&str; 6] = ["interface", "imports", "budget", "determinism", "cases", "identity"];
 
 struct Args {
@@ -37,6 +38,8 @@ struct Args {
     fuel: u64,
     evidence: PathBuf,
     planted: Option<(PathBuf, PathBuf)>,
+    platform: Option<PathBuf>,
+    inputs: Option<PathBuf>,
 }
 
 fn main() {
@@ -52,21 +55,30 @@ fn main() {
 
 fn args() -> Result<Args, String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (mut fuel, mut evidence, mut planted, mut plain) = (None, None, None, Vec::new());
+    let (mut fuel, mut evidence, mut planted, mut platform, mut inputs, mut plain) = (None, None, None, None, None, Vec::new());
     let mut i = 0;
+    let next = |i: usize| a.get(i).cloned().ok_or(USAGE.to_string());
     while i < a.len() {
         match a[i].as_str() {
             "--fuel" => {
-                fuel = Some(a.get(i + 1).ok_or(USAGE)?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?);
+                fuel = Some(next(i + 1)?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?);
                 i += 2;
             }
             "--evidence" => {
-                evidence = Some(PathBuf::from(a.get(i + 1).ok_or(USAGE)?));
+                evidence = Some(PathBuf::from(next(i + 1)?));
                 i += 2;
             }
             "--planted" => {
-                planted = Some((PathBuf::from(a.get(i + 1).ok_or(USAGE)?), PathBuf::from(a.get(i + 2).ok_or(USAGE)?)));
+                planted = Some((PathBuf::from(next(i + 1)?), PathBuf::from(next(i + 2)?)));
                 i += 3;
+            }
+            "--platform" => {
+                platform = Some(PathBuf::from(next(i + 1)?));
+                i += 2;
+            }
+            "--inputs" => {
+                inputs = Some(PathBuf::from(next(i + 1)?));
+                i += 2;
             }
             _ => {
                 plain.push(a[i].clone());
@@ -84,6 +96,8 @@ fn args() -> Result<Args, String> {
         fuel: fuel.ok_or(USAGE)?,
         evidence: evidence.ok_or(USAGE)?,
         planted,
+        platform,
+        inputs,
     })
 }
 
@@ -143,22 +157,101 @@ fn holds(value: &Value, declared: &Value) -> bool {
     }
 }
 
-struct Finding {
-    check: &'static str,
-    detail: String,
+fn map(pairs: Vec<(&str, Value)>) -> Value {
+    let mut m = Map::default();
+    for (k, v) in pairs {
+        m.insert(k.to_string(), v);
+    }
+    Value::Map(m)
+}
+
+fn s(x: &str) -> Value {
+    Value::Str(x.to_string())
+}
+
+/// What the checks found, check by check.
+#[derive(Default)]
+struct Found(Vec<(&'static str, String)>);
+
+impl Found {
+    fn add(&mut self, check: &'static str, detail: String) {
+        self.0.push((check, detail));
+    }
+}
+
+/// A fresh scratch folder for one run's stores.
+fn scratch() -> Result<PathBuf, String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("pgc-check-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
+/// The lines a store wrote, each parsed. A line that is not canonical JSON reads as nothing.
+fn lines(bytes: &[u8]) -> Vec<Option<Value>> {
+    std::str::from_utf8(bytes).map(|t| t.lines().map(|l| from_canonical(l.as_bytes()).ok()).collect()).unwrap_or_default()
+}
+
+/// Check a reply against the declaration: canonical, a declared outcome, its declared outputs.
+/// Gives the reply when it can be read.
+fn judge_reply(found: &mut Found, label: &str, bytes: &[u8], outcomes: &[Value]) -> Option<(String, Map)> {
+    let reply = match from_canonical(bytes) {
+        Ok(v) => v,
+        Err(r) => {
+            found.add("interface", format!("{label}: the reply is not canonical JSON: {}", r.0));
+            return None;
+        }
+    };
+    let outcome = reply.str_at(&["outcome"]).unwrap_or("").to_string();
+    let Some(declared) = outcomes.iter().find(|o| o.str_at(&["outcome"]) == Some(&outcome)) else {
+        found.add("interface", format!("{label}: the reply names outcome `{outcome}`, which the declaration does not"));
+        return None;
+    };
+    let outputs = reply.get("outputs").map(Value::map).cloned().unwrap_or_default();
+    let wanted = declared.get("outputs").map(Value::map).cloned().unwrap_or_default();
+    for (name, d) in &wanted.0 {
+        match outputs.get(name) {
+            Some(v) if !holds(v, d) => found.add("interface", format!("{label}: output `{name}` does not hold what the declaration says")),
+            None if d.get("required") == Some(&Value::Bool(true)) => found.add("interface", format!("{label}: required output `{name}` is missing")),
+            _ => {}
+        }
+    }
+    for name in outputs.keys().filter(|k| !wanted.contains(k)) {
+        found.add("interface", format!("{label}: output `{name}` is not declared for `{outcome}`"));
+    }
+    Some((outcome, outputs))
+}
+
+/// The first run's reply, or the finding that stopped it.
+fn replied(found: &mut Found, label: &str, run: Run, fuel: u64) -> Option<(Vec<u8>, u64)> {
+    match run {
+        Run::Reply { bytes, fuel } => Some((bytes, fuel)),
+        Run::OutOfFuel => {
+            found.add("budget", format!("{label}: the fuel ran out after {fuel} units"));
+            None
+        }
+        Run::Trap(e) => {
+            found.add("cases", format!("{label}: the component stopped with a trap: {e}"));
+            None
+        }
+    }
 }
 
 fn check() -> Result<bool, String> {
     let a = args()?;
     let started = Instant::now();
     let snapshot = accept::check(&a.snapshot)?;
-    let (kind, transform) = artifact(&a.snapshot, &a.component)?;
-    if kind.as_deref() != Some("domain_capability_transform") && kind.as_deref() != Some("platform_capability_transform") {
-        return Err(format!("{} is a {}; the host runs transforms only, and side effects wait for their host functions",
-            a.component, kind.unwrap_or_default()));
-    }
+    let (kind, artifact_value) = artifact(&a.snapshot, &a.component)?;
+    let kind = kind.unwrap_or_default();
+    let side_effect = match kind.as_str() {
+        "domain_capability_transform" | "platform_capability_transform" => false,
+        "domain_capability_side_effect" if a.platform.is_some() && a.inputs.is_some() => true,
+        "domain_capability_side_effect" => return Err(format!("{} is a side effect: give --platform and --inputs", a.component)),
+        other => return Err(format!("{} is a {other}, which is no component", a.component)),
+    };
     let (_, workflow) = artifact(&a.snapshot, &a.workflow)?;
-    let declaration = transform.get("declaration").ok_or("the component declares nothing")?;
+    let declaration = artifact_value.get("declaration").ok_or("the component declares nothing")?;
     let realizes = declaration.str_at(&["realizes"]).ok_or("the component realizes no contract")?;
     let outcomes = declaration.get("outcomes").map(Value::list).unwrap_or(&[]);
     let steps = workflow.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]);
@@ -178,128 +271,158 @@ fn check() -> Result<bool, String> {
         }
         None => None,
     };
+    let platform = match &a.platform {
+        Some(wasm) => {
+            let bytes = read_file(wasm)?;
+            Some((digest(&bytes), host.load(&bytes).map_err(|e| format!("{}: {e}", wasm.display()))?))
+        }
+        None => None,
+    };
 
-    let mut found: Vec<Finding> = Vec::new();
-    let mut add = |check: &'static str, detail: String| found.push(Finding { check, detail });
-
-    let allowed: Vec<&str> = match declaration.get("imports") {
-        Some(Value::Str(s)) if s == "none" => Vec::new(),
-        Some(v) => v.strs(),
+    let mut found = Found::default();
+    let allowed: Vec<String> = match declaration.get("imports") {
+        Some(Value::Str(x)) if x == "none" => Vec::new(),
+        Some(v) => v.strs().iter().map(|w| format!("pgc.{w}")).collect(),
         None => Vec::new(),
     };
     let mut modules: Vec<(&str, &Component)> = vec![("the module", &component)];
     if let Some((_, d, c)) = &planted {
         modules.push(("the planted module", c));
         if *d == module_digest {
-            add("identity", "the planted module is the module itself".into());
+            found.add("identity", "the planted module is the module itself".into());
         }
     }
     for (name, c) in &modules {
         for v in c.interface() {
-            add("interface", format!("{name} {v}"));
+            found.add("interface", format!("{name} {v}"));
         }
-        for i in c.imports().into_iter().filter(|i| !allowed.contains(&i.as_str())) {
-            add("imports", format!("{name} imports {i}, which the declaration does not name"));
+        for i in c.imports().into_iter().filter(|i| !allowed.contains(i)) {
+            found.add("imports", format!("{name} imports {i}, which the declaration does not name"));
+        }
+    }
+    if let Some((_, p)) = &platform {
+        for v in p.interface() {
+            found.add("interface", format!("the platform's effect module {v}"));
         }
     }
 
-    let cases = read_json(&a.cases)?;
     let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
-    let mut ran = 0;
-    let reached: Vec<&Value> = cases.get("run_cases").map(Value::list).unwrap_or(&[]).iter()
-        .filter(|c| c.get("stops_at").is_none()).collect();
-    for case in &reached {
-        let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
-        let expect = case.get("expect").ok_or_else(|| format!("case {number} expects nothing"))?;
-        let (request, comp, used) = if case.str_at(&["runs_against"]) == Some("a planted defect") {
-            match &planted {
-                Some((p, d, c)) if p.get("case") == Some(&Value::Int(number)) => {
-                    (p.get("request").cloned().unwrap_or(Value::Map(Map::default())), c, d.clone())
+    let (ran, of) = if side_effect {
+        let (platform_digest, platform) = platform.as_ref().expect("a side effect has a platform module");
+        let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
+        if sets.str_at(&["component"]) != Some(a.component.as_str()) {
+            return Err(format!("the input sets are for {}, not {}", sets.str_at(&["component"]).unwrap_or("nothing"), a.component));
+        }
+        let sets = sets.get("input_sets").map(Value::list).unwrap_or(&[]).to_vec();
+        for set in &sets {
+            let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
+            let request = canonical(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
+            let refuses = set.str_at(&["place"]) == Some("refuses");
+            let mut runs = Vec::new();
+            for _ in 0..2 {
+                let dir = scratch()?;
+                let effects = Effects { platform: platform.clone(), log: dir.join("intents_and_receipts"), target: dir.join("place"), target_refuses: refuses };
+                let run = host.run_effect(&component, &request, a.fuel, &effects);
+                let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&effects.target).unwrap_or_default());
+                runs.push((run, stores));
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+            let (second, second_stores) = runs.pop().unwrap();
+            let (first, first_stores) = runs.pop().unwrap();
+            let Some((reply, fuel)) = replied(&mut found, &name, first, a.fuel) else { continue };
+            if deterministic && (!matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) || second_stores != first_stores) {
+                found.add("determinism", format!("{name}: a second run gave different bytes or wrote different lines"));
+            }
+            captured.push(map(vec![
+                ("input_set", s(&name)),
+                ("module", s(&module_digest)),
+                ("platform", s(platform_digest)),
+                ("request", s(&digest(&request))),
+                ("reply", s(&digest(&reply))),
+                ("log", s(&digest(&first_stores.0))),
+                ("place", s(&digest(&first_stores.1))),
+                ("fuel", Value::Int(fuel as i64)),
+            ]));
+            let Some((outcome, _)) = judge_reply(&mut found, &name, &reply, outcomes) else { continue };
+            let expected = set.str_at(&["expect"]).unwrap_or("");
+            if outcome != expected {
+                found.add("cases", format!("{name}: expects `{expected}`, the component gave `{outcome}`"));
+            }
+            let entry = from_canonical(&request).map_err(|r| r.0)?;
+            let (log, place) = (lines(&first_stores.0), lines(&first_stores.1));
+            let intent_ok = log.first().and_then(|l| l.as_ref()).is_some_and(|l| l.str_at(&["record"]) == Some("intent") && l.get("entry") == Some(&entry));
+            let receipt = log.get(1).and_then(|l| l.as_ref()).filter(|l| l.str_at(&["record"]) == Some("receipt") && l.get("intent") == Some(&Value::Int(1)));
+            if log.len() != 2 || !intent_ok || receipt.is_none() {
+                found.add("cases", format!("{name}: the log does not hold one intent for the entry and its receipt"));
+                continue;
+            }
+            let mutated = receipt.and_then(|r| r.str_at(&["outcome"])) == Some("mutated");
+            let held = place.len() == 1 && place[0].as_ref().is_some_and(|l| l.get("entry") == Some(&entry) && l.get("intent") == Some(&Value::Int(1)));
+            if mutated != held || (mutated && place.len() != 1) || (!mutated && !place.is_empty()) {
+                found.add("cases", format!("{name}: the receipt says {}, and the place holds {} lines", if mutated { "mutated" } else { "not mutated" }, place.len()));
+            }
+            println!("{name}: {outcome}, receipt {}, {fuel} fuel", if mutated { "mutated" } else { "not_mutated" });
+        }
+        let n = sets.len();
+        (captured.len(), n)
+    } else {
+        let cases = read_json(&a.cases)?;
+        let reached: Vec<Value> = cases.get("run_cases").map(Value::list).unwrap_or(&[]).iter()
+            .filter(|c| c.get("stops_at").is_none()).cloned().collect();
+        let mut ran = 0;
+        for case in &reached {
+            let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
+            let label = format!("case {number}");
+            let expect = case.get("expect").ok_or_else(|| format!("{label} expects nothing"))?;
+            let (request, comp, used) = if case.str_at(&["runs_against"]) == Some("a planted defect") {
+                match &planted {
+                    Some((p, d, c)) if p.get("case") == Some(&Value::Int(number)) => {
+                        (p.get("request").cloned().unwrap_or(Value::Map(Map::default())), c, d.clone())
+                    }
+                    _ => {
+                        found.add("cases", format!("{label} runs against a planted defect, and no planted module for it was given"));
+                        continue;
+                    }
                 }
-                _ => {
-                    add("cases", format!("case {number} runs against a planted defect, and no planted module for it was given"));
-                    continue;
+            } else {
+                (case.get("request").cloned().unwrap_or(Value::Map(Map::default())), &component, module_digest.clone())
+            };
+            let request = canonical(&request).map_err(|r| format!("{label}: {}", r.0))?;
+            ran += 1;
+            let first = host.run(comp, &request, a.fuel);
+            let second = host.run(comp, &request, a.fuel);
+            let Some((reply, fuel)) = replied(&mut found, &label, first, a.fuel) else { continue };
+            if deterministic && !matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) {
+                found.add("determinism", format!("{label}: a second run gave different bytes"));
+            }
+            captured.push(map(vec![
+                ("case", Value::Int(number)),
+                ("module", s(&used)),
+                ("request", s(&digest(&request))),
+                ("reply", s(&digest(&reply))),
+                ("fuel", Value::Int(fuel as i64)),
+            ]));
+            let Some((outcome, outputs)) = judge_reply(&mut found, &label, &reply, outcomes) else { continue };
+            let ends = leads.iter().find(|(o, _)| *o == outcome).map(|(_, e)| e.clone()).unwrap_or_default();
+            let expected = expect.str_at(&["outcome"]).unwrap_or("");
+            if !ends.iter().any(|e| e == expected) {
+                found.add("cases", format!("{label}: expects `{expected}`; outcome `{outcome}` leads to {}", ends.join(", ")));
+            }
+            if let Some(gives) = expect.get("gives") {
+                if !outputs.0.iter().any(|(_, v)| v == gives) {
+                    found.add("cases", format!("{label}: no output equals what the case gives"));
                 }
             }
-        } else {
-            (case.get("request").cloned().unwrap_or(Value::Map(Map::default())), &component, module_digest.clone())
-        };
-        let request = canonical(&request).map_err(|r| format!("case {number}: {}", r.0))?;
-        ran += 1;
-        let first = host.run(comp, &request, a.fuel);
-        let second = host.run(comp, &request, a.fuel);
-        let (reply, fuel) = match first {
-            Run::Reply { bytes, fuel } => (bytes, fuel),
-            Run::OutOfFuel => {
-                add("budget", format!("case {number}: the fuel ran out after {} units", a.fuel));
-                continue;
-            }
-            Run::Trap(e) => {
-                add("cases", format!("case {number}: the component stopped with a trap: {e}"));
-                continue;
-            }
-        };
-        if deterministic && !matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) {
-            add("determinism", format!("case {number}: a second run gave different bytes"));
+            println!("{label}: {outcome} → {expected}, {fuel} fuel");
         }
-        let mut entry = Map::default();
-        entry.insert("case".into(), Value::Int(number));
-        entry.insert("module".into(), Value::Str(used));
-        entry.insert("request".into(), Value::Str(digest(&request)));
-        entry.insert("reply".into(), Value::Str(digest(&reply)));
-        entry.insert("fuel".into(), Value::Int(fuel as i64));
-        captured.push(Value::Map(entry));
-
-        let reply = match from_canonical(&reply) {
-            Ok(v) => v,
-            Err(r) => {
-                add("interface", format!("case {number}: the reply is not canonical JSON: {}", r.0));
-                continue;
-            }
-        };
-        let outcome = reply.str_at(&["outcome"]).unwrap_or("");
-        let Some(declared) = outcomes.iter().find(|o| o.str_at(&["outcome"]) == Some(outcome)) else {
-            add("interface", format!("case {number}: the reply names outcome `{outcome}`, which the declaration does not"));
-            continue;
-        };
-        let outputs = reply.get("outputs").map(Value::map).cloned().unwrap_or_default();
-        let wanted = declared.get("outputs").map(Value::map).cloned().unwrap_or_default();
-        for (name, d) in &wanted.0 {
-            match outputs.get(name) {
-                Some(v) if !holds(v, d) => add("interface", format!("case {number}: output `{name}` does not hold what the declaration says")),
-                None if d.get("required") == Some(&Value::Bool(true)) => add("interface", format!("case {number}: required output `{name}` is missing")),
-                _ => {}
-            }
-        }
-        for name in outputs.keys().filter(|k| !wanted.contains(k)) {
-            add("interface", format!("case {number}: output `{name}` is not declared for `{outcome}`"));
-        }
-        let ends = leads.iter().find(|(o, _)| o == outcome).map(|(_, e)| e.clone()).unwrap_or_default();
-        let expected = expect.str_at(&["outcome"]).unwrap_or("");
-        if !ends.iter().any(|e| e == expected) {
-            add("cases", format!("case {number}: expects `{expected}`; outcome `{outcome}` leads to {}", ends.join(", ")));
-        }
-        if let Some(gives) = expect.get("gives") {
-            if !outputs.0.iter().any(|(_, v)| v == gives) {
-                add("cases", format!("case {number}: no output equals what the case gives"));
-            }
-        }
-        println!("case {number}: {outcome} → {expected}, {fuel} fuel");
-    }
-
-    let passed = found.is_empty();
-    let s = |x: &str| Value::Str(x.to_string());
-    let map = |pairs: Vec<(&str, Value)>| {
-        let mut m = Map::default();
-        for (k, v) in pairs {
-            m.insert(k.to_string(), v);
-        }
-        Value::Map(m)
+        (ran, reached.len())
     };
+
+    let passed = found.0.is_empty();
     let authority = |v: &Value| s(v.str_at(&["envelope", "governance", "authority"]).unwrap_or(""));
     let results = CHECKS.iter().map(|c| {
-        let v: Vec<Value> = found.iter().filter(|f| f.check == *c).map(|f| s(&f.detail)).collect();
+        let v: Vec<Value> = found.0.iter().filter(|(k, _)| k == c).map(|(_, d)| s(d)).collect();
         map(vec![("rule", s(c)), ("result", s(if v.is_empty() { "holds" } else { "violated" })), ("violations", Value::List(v))])
     }).collect();
     let record = map(vec![
@@ -310,7 +433,7 @@ fn check() -> Result<bool, String> {
             ("subject_ref", s(&module_digest)),
             ("input_ref", s(&snapshot.identity)),
             ("closure", Value::List(vec![
-                map(vec![("element", s(&a.component)), ("authority", authority(&transform))]),
+                map(vec![("element", s(&a.component)), ("authority", authority(&artifact_value))]),
                 map(vec![("element", s(&a.workflow)), ("authority", authority(&workflow))]),
             ])),
             ("rules_supplied", Value::List(CHECKS.iter().map(|c| s(c)).collect())),
@@ -330,11 +453,15 @@ fn check() -> Result<bool, String> {
     std::fs::create_dir_all(&a.evidence).map_err(|e| e.to_string())?;
     std::fs::write(a.evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
 
-    for f in &found {
-        println!("{}: {}", f.check, f.detail);
+    for (check, detail) in &found.0 {
+        println!("{check}: {detail}");
     }
-    println!("{}: {} of {} checks hold; {ran} of {} cases that reach it ran",
-        a.component, CHECKS.iter().filter(|c| !found.iter().any(|f| f.check == **c)).count(), CHECKS.len(), reached.len());
+    let what = if side_effect { "input sets" } else { "cases that reach it" };
+    println!("{}: {} of {} checks hold; {ran} of {of} {what} ran",
+        a.component, CHECKS.iter().filter(|c| !found.0.iter().any(|(k, _)| k == *c)).count(), CHECKS.len());
+    if let Some((d, _)) = &platform {
+        println!("platform effect module {d}");
+    }
     println!("module {module_digest}: {}", if passed { "passed, bindable" } else { "failed, not bindable" });
     println!("record {id}");
     Ok(passed)

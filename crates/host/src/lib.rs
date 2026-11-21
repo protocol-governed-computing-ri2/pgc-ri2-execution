@@ -1,12 +1,22 @@
-//! The RI-2 WebAssembly host (D22). It loads a core module, reads its interface and its imports,
-//! and runs it under fuel. Each run gets a fresh instance, so no run sees another's memory.
+//! The RI-2 WebAssembly host (D22, D23). It loads a core module, reads its interface and its
+//! imports, and runs it under fuel. Each run gets a fresh instance, so no run sees another's memory.
 //!
 //! Every component follows one interface. It exports `memory`, `alloc(len) -> ptr` and
 //! `run(ptr, len) -> answer`. `answer` packs the address of the reply into its high 32 bits and the
-//! reply's length into its low 32 bits. The request and the reply are canonical JSON, and the host
-//! reads neither: the caller judges them.
+//! reply's length into its low 32 bits. The request and the reply are canonical JSON.
+//!
+//! **A side effect reaches the world only through the platform (D23).** The host links one function
+//! into a domain side effect, `pgc.mutate_external(ptr, len) -> status`. It runs the platform's
+//! effect module on the entry, and gives 0 when the platform reports `mutated`, 1 when it reports
+//! `not_mutated`. The host links its two primitives only into the platform's effect module:
+//! `pgc.log_append(ptr, len) -> position` appends one line to the intents-and-receipts log and gives
+//! its line number, or -1; `pgc.target_append(ptr, len) -> status` appends one line to the place the
+//! side effect is bound to, and gives 0, or 1 when the place refuses. A transform gets no function
+//! at all. A module that imports anything else fails to start.
 
-use wasmi::{Config, Engine, ExternType, Linker, Module, Store, TrapCode, ValType};
+use std::io::Write;
+use std::path::PathBuf;
+use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Linker, Module, Store, TrapCode, ValType};
 
 /// The exports every component carries, with their parameter and result types.
 const INTERFACE: [(&str, &[ValType], &[ValType]); 2] = [
@@ -14,17 +24,33 @@ const INTERFACE: [(&str, &[ValType], &[ValType]); 2] = [
     ("run", &[ValType::I32, ValType::I32], &[ValType::I64]),
 ];
 
+const MUTATED: &[u8] = br#"{"outcome":"mutated","outputs":{}}"#;
+const NOT_MUTATED: &[u8] = br#"{"outcome":"not_mutated","outputs":{}}"#;
+
 pub struct Host {
     engine: Engine,
 }
 
+#[derive(Clone)]
 pub struct Component {
     module: Module,
 }
 
+/// Where a side effect's run writes: the platform's effect module, its log and the bound place.
+#[derive(Clone)]
+pub struct Effects {
+    pub platform: Component,
+    /// The platform's `intents_and_receipts` log.
+    pub log: PathBuf,
+    /// The place the side effect is bound to.
+    pub target: PathBuf,
+    /// When true, the place refuses every write. Component checks use it to plant a failing store.
+    pub target_refuses: bool,
+}
+
 /// How one run ended.
 pub enum Run {
-    /// The component replied, after using `fuel` units of fuel.
+    /// The component replied, after using `fuel` units of fuel, including any nested run.
     Reply { bytes: Vec<u8>, fuel: u64 },
     /// The fuel ran out before the component replied.
     OutOfFuel,
@@ -32,10 +58,21 @@ pub enum Run {
     Trap(String),
 }
 
+#[derive(Default)]
+struct Ctx {
+    effects: Option<Effects>,
+    /// Fuel the platform's effect module used inside this run. The host adds it to the run's own
+    /// fuel when the run ends, and refuses a run whose total passes its fuel.
+    nested: u64,
+}
+
 impl Default for Host {
     fn default() -> Self {
         let mut config = Config::default();
         config.consume_fuel(true);
+        // Compile every function when the module loads, so a run's fuel counts only the work the
+        // run itself does, and the same run uses the same fuel under any limit.
+        config.compilation_mode(CompilationMode::Eager);
         Host { engine: Engine::new(&config) }
     }
 }
@@ -46,32 +83,111 @@ impl Host {
         Module::new(&self.engine, bytes).map(|module| Component { module }).map_err(|e| e.to_string())
     }
 
-    /// Run a component once on `request`, with `fuel` units of fuel. The host links no host
-    /// functions, so a module that imports anything fails to start.
+    /// Run a transform once on `request`, with `fuel` units of fuel.
     pub fn run(&self, component: &Component, request: &[u8], fuel: u64) -> Run {
-        let mut store = Store::new(&self.engine, ());
-        if let Err(e) = store.set_fuel(fuel) {
+        run_on(&Linker::new(&self.engine), Ctx::default(), component, request, fuel)
+    }
+
+    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
+    /// platform's effect module.
+    pub fn run_effect(&self, component: &Component, request: &[u8], fuel: u64, effects: &Effects) -> Run {
+        let mut linker = Linker::new(&self.engine);
+        let engine = self.engine.clone();
+        let wired = linker.func_wrap("pgc", "mutate_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let entry = read(&caller, at, len)?;
+            let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+            let ctx = Ctx { effects: Some(effects.clone()), nested: 0 };
+            match run_on(&platform_linker(&engine), ctx, &effects.platform, &entry, left) {
+                Run::Reply { bytes, fuel } => {
+                    caller.data_mut().nested += fuel;
+                    match bytes.as_slice() {
+                        MUTATED => Ok(0u32),
+                        NOT_MUTATED => Ok(1u32),
+                        other => Err(wasmi::Error::new(format!(
+                            "the platform's effect module replied {}",
+                            String::from_utf8_lossy(other)
+                        ))),
+                    }
+                }
+                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
+                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's effect module stopped: {e}"))),
+            }
+        });
+        if let Err(e) = wired {
             return Run::Trap(e.to_string());
         }
-        let outcome = (|| {
-            let instance = Linker::<()>::new(&self.engine).instantiate_and_start(&mut store, &component.module)?;
-            let memory = instance.get_memory(&store, "memory").ok_or_else(|| wasmi::Error::new("no memory export"))?;
-            let alloc = instance.get_typed_func::<u32, u32>(&store, "alloc")?;
-            let run = instance.get_typed_func::<(u32, u32), u64>(&store, "run")?;
-            let len = u32::try_from(request.len()).map_err(|_| wasmi::Error::new("the request is too long"))?;
-            let at = alloc.call(&mut store, len)?;
-            memory.write(&mut store, at as usize, request)?;
-            let answer = run.call(&mut store, (at, len))?;
-            let mut bytes = vec![0; (answer & 0xffff_ffff) as usize];
-            memory.read(&store, (answer >> 32) as usize, &mut bytes)?;
-            Ok::<_, wasmi::Error>(bytes)
-        })();
-        let left = store.get_fuel().unwrap_or(0);
-        match outcome {
-            Ok(bytes) => Run::Reply { bytes, fuel: fuel - left },
-            Err(e) if left == 0 || e.as_trap_code() == Some(TrapCode::OutOfFuel) => Run::OutOfFuel,
-            Err(e) => Run::Trap(e.to_string()),
-        }
+        run_on(&linker, Ctx { effects: Some(effects.clone()), nested: 0 }, component, request, fuel)
+    }
+}
+
+/// The linker for the platform's effect module: its two primitives, and nothing else.
+fn platform_linker(engine: &Engine) -> Linker<Ctx> {
+    let mut linker = Linker::new(engine);
+    linker
+        .func_wrap("pgc", "log_append", |caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let line = read(&caller, at, len)?;
+            let effects = caller.data().effects.as_ref().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+            Ok(append(&effects.log, &line).map(|n| n as i64).unwrap_or(-1))
+        })
+        .and_then(|l| {
+            l.func_wrap("pgc", "target_append", |caller: Caller<'_, Ctx>, at: u32, len: u32| {
+                let line = read(&caller, at, len)?;
+                let effects = caller.data().effects.as_ref().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+                if effects.target_refuses {
+                    return Ok(1u32);
+                }
+                Ok(if append(&effects.target, &line).is_some() { 0 } else { 1 })
+            })
+        })
+        .expect("the two primitives have distinct names");
+    linker
+}
+
+/// Append `line` and a newline to `path`. Gives the line's number, counting from 1.
+fn append(path: &PathBuf, line: &[u8]) -> Option<usize> {
+    if line.contains(&b'\n') {
+        return None;
+    }
+    let before = std::fs::read(path).map(|b| b.iter().filter(|c| **c == b'\n').count()).unwrap_or(0);
+    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    f.write_all(line).ok()?;
+    f.write_all(b"\n").ok()?;
+    Some(before + 1)
+}
+
+fn read(caller: &Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::Error> {
+    let memory = caller.get_export("memory").and_then(Extern::into_memory).ok_or_else(|| wasmi::Error::new("no memory export"))?;
+    let mut bytes = vec![0; len as usize];
+    memory.read(caller, at as usize, &mut bytes)?;
+    Ok(bytes)
+}
+
+fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8], fuel: u64) -> Run {
+    let mut store = Store::new(linker.engine(), ctx);
+    if let Err(e) = store.set_fuel(fuel) {
+        return Run::Trap(e.to_string());
+    }
+    let outcome = (|| {
+        let instance = linker.instantiate_and_start(&mut store, &component.module)?;
+        let memory = instance.get_memory(&store, "memory").ok_or_else(|| wasmi::Error::new("no memory export"))?;
+        let alloc = instance.get_typed_func::<u32, u32>(&store, "alloc")?;
+        let run = instance.get_typed_func::<(u32, u32), u64>(&store, "run")?;
+        let len = u32::try_from(request.len()).map_err(|_| wasmi::Error::new("the request is too long"))?;
+        let at = alloc.call(&mut store, len)?;
+        memory.write(&mut store, at as usize, request)?;
+        let answer = run.call(&mut store, (at, len))?;
+        let mut bytes = vec![0; (answer & 0xffff_ffff) as usize];
+        memory.read(&store, (answer >> 32) as usize, &mut bytes)?;
+        Ok::<_, wasmi::Error>(bytes)
+    })();
+    let left = store.get_fuel().unwrap_or(0);
+    let used = (fuel - left).saturating_add(store.data().nested);
+    match outcome {
+        Ok(_) if used > fuel => Run::OutOfFuel,
+        Ok(bytes) => Run::Reply { bytes, fuel: used },
+        Err(e) if left == 0 || e.as_trap_code() == Some(TrapCode::OutOfFuel) => Run::OutOfFuel,
+        Err(e) => Run::Trap(e.to_string()),
     }
 }
 
