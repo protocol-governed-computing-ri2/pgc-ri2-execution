@@ -1,17 +1,18 @@
-//! The RI-2 runtime (step 9a). It runs one request through a sealed snapshot, by name: the
-//! ingress's authorization, then the workflow's steps, each with the inputs its step declares
-//! (EX-7, D24), each routed by its outcome to the next step or to the workflow's end. A later step
-//! (9b, D21) replaces the names with the snapshot's tokenized plan.
+//! The RI-2 runtime. It runs one request through a sealed snapshot's execution plan (D21, D25). The
+//! plan holds every operation, workflow, step, input, handler and route as integer addresses, and
+//! the runtime dispatches by address. It reads names only at the edges, through the addresses
+//! projection: the request's field names, a module's canonical JSON, a rule's text, the debug log
+//! and the record.
 //!
 //! - **Every input the intent declares is present.** An entry the person leaves empty arrives as
 //!   empty text.
-//! - **A check step** (a contract that `blocks: [check]`) evaluates the domain constitution's rules
-//!   for the operation, in the shared condition language.
-//! - **A component step** runs the transform or side effect that realizes the contract, with the
-//!   module its runtime binding names, loaded from the module store by digest.
-//! - **A side effect** reaches the world only through the platform (D23). Its host function
-//!   `pgc.<name>` is the platform capability `platform::PBCS_<NAME>_V0`, whose binding names the
-//!   effect module. The log lives at `<state>/platform/intents_and_receipts`, and the bound place at
+//! - **The authorization runs first,** when the operation's plan entry names one.
+//! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
+//!   condition language.
+//! - **A component step** runs the module the plan names, loaded from the module store by digest.
+//!   A step whose component has no module is a refusal: its binding did not resolve (`3d` §6).
+//! - **A side effect** reaches the world only through the platform's effect module (D23). The log
+//!   lives at `<state>/platform/intents_and_receipts`, and the bound place at
 //!   `<state>/<namespace>/<place>`.
 //!
 //! Before any run, the runtime reconciles every intent that has no receipt. Each run writes two
@@ -28,7 +29,12 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub struct Snapshot {
     pub identity: String,
+    /// The profile the snapshot claims.
+    pub claimed: String,
     artifacts: HashMap<String, Value>,
+    plan: Value,
+    names: HashMap<i64, String>,
+    words: HashMap<String, i64>,
 }
 
 /// Where a run reads modules and keeps state.
@@ -61,32 +67,43 @@ pub struct Ran {
     pub request_digest: String,
 }
 
+fn int(v: Option<&Value>) -> i64 {
+    if let Some(Value::Int(n)) = v { *n } else { 0 }
+}
+
 impl Snapshot {
-    /// Read a snapshot after acceptance checks 1 to 5.
+    /// Read a snapshot after acceptance checks 1 to 5, with its addresses and its execution plan.
     pub fn open(dir: &Path) -> Result<Snapshot, String> {
         let checked = accept::check(dir)?;
         let artifacts = accept::artifacts(dir)?.into_iter().collect();
-        Ok(Snapshot { identity: checked.identity, artifacts })
-    }
-
-    fn get(&self, identity: &str) -> Result<&Value, String> {
-        self.artifacts.get(identity).ok_or_else(|| format!("the snapshot holds no {identity}"))
-    }
-
-    /// Every artifact of `kind`, in identity order.
-    fn of_kind(&self, kind: &str) -> Vec<(&String, &Value)> {
-        let mut found: Vec<_> = self.artifacts.iter().filter(|(_, v)| v.str_at(&["envelope", "kind"]) == Some(kind)).collect();
-        found.sort_by(|a, b| a.0.cmp(b.0));
-        found
-    }
-
-    /// The one artifact of `kind` whose declaration field `field` equals `value`.
-    fn one(&self, kind: &str, field: &str, value: &str) -> Result<(&String, &Value), String> {
-        let found: Vec<_> = self.of_kind(kind).into_iter().filter(|(_, v)| v.str_at(&["declaration", field]) == Some(value)).collect();
-        match found.as_slice() {
-            [one] => Ok(*one),
-            _ => Err(format!("the snapshot holds {} {kind} artifacts whose {field} is {value}, and the runtime needs exactly one", found.len())),
+        let projection = |name: &str| -> Result<Value, String> {
+            let leaf = accept::leaf(dir, name).map_err(|e| format!("{e}; the claimed profile must select the {name} projection (D21)"))?;
+            from_canonical(&leaf.bytes).map_err(|r| format!("{name}: {}", r.0))
+        };
+        let plan = projection("execution_plan")?;
+        let mut names = HashMap::new();
+        let mut words = HashMap::new();
+        for row in projection("addresses")?.list() {
+            let (a, n) = (int(row.get("address")), row.str_at(&["name"]).unwrap_or("").to_string());
+            if row.str_at(&["range"]) == Some("word") {
+                words.insert(n.clone(), a);
+            }
+            names.insert(a, n);
         }
+        Ok(Snapshot { identity: checked.identity, claimed: checked.claimed, artifacts, plan, names, words })
+    }
+
+    fn name(&self, a: i64) -> Result<&str, String> {
+        self.names.get(&a).map(String::as_str).ok_or_else(|| format!("the plan names address {a}, which the addresses projection lacks"))
+    }
+
+    fn artifact(&self, a: i64) -> Result<&Value, String> {
+        let n = self.name(a)?;
+        self.artifacts.get(n).ok_or_else(|| format!("the snapshot holds no {n}"))
+    }
+
+    fn workflows(&self) -> &[Value] {
+        self.plan.get("workflows").map(Value::list).unwrap_or(&[])
     }
 }
 
@@ -107,6 +124,11 @@ fn holds(expr: &str, names: Vec<(String, V)>) -> Result<bool, String> {
     let node = parse(expr).map_err(|e| format!("{expr}: {e}"))?;
     let ctx = Ctx::new(names, V::Map(Rc::new(Vec::new())));
     truth(eval(&node, &Rc::new(Env::Nil), &ctx)?)
+}
+
+/// Evaluate a `says` expression to its text.
+fn said(expr: &str) -> Option<String> {
+    parse(expr).and_then(|n| eval(&n, &Rc::new(Env::Nil), &Ctx::new(Vec::new(), V::Map(Rc::new(Vec::new()))))).ok().map(|v| text_of(&v))
 }
 
 /// Load a module from the store by its digest, and refuse bytes whose digest differs.
@@ -137,8 +159,8 @@ fn now_ms() -> String {
 
 /// The platform's debug log (D18): append one line, and keep only the newest lines it declares.
 fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
-    let keeps = snap.of_kind("debug_log").first().and_then(|(_, v)| v.at(&["declaration", "kept", "keeps_lines"]))
-        .and_then(|v| if let Value::Int(n) = v { Some(*n as usize) } else { None });
+    let keeps = snap.artifacts.values().find(|v| v.str_at(&["envelope", "kind"]) == Some("debug_log"))
+        .map(|v| int(v.at(&["declaration", "kept", "keeps_lines"])) as usize).filter(|n| *n > 0);
     let Some(keeps) = keeps else { return Ok(()) };
     let path = state.join("platform").join("debug_log");
     std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
@@ -148,25 +170,31 @@ fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
     std::fs::write(&path, lines[start..].join("\n") + "\n").map_err(|e| e.to_string())
 }
 
-/// The bound places of every runtime binding the snapshot holds, by namespace.
-fn places(snap: &Snapshot, state: &Path) -> Vec<PathBuf> {
-    snap.of_kind("runtime_binding").iter().filter_map(|(id, v)| {
-        let ns = id.split("::").next()?;
-        Some(state.join(ns).join(v.str_at(&["declaration", "place"])?))
-    }).collect()
+/// Every place a step of the plan writes to, under `state`.
+fn places(snap: &Snapshot, state: &Path) -> Result<Vec<PathBuf>, String> {
+    let mut out = Vec::new();
+    for w in snap.workflows() {
+        let ns = snap.name(int(w.get("workflow")))?.split("::").next().unwrap_or("").to_string();
+        for step in w.get("steps").map(Value::list).unwrap_or(&[]) {
+            let place = int(step.at(&["handler", "place"]));
+            if place != 0 {
+                out.push(state.join(&ns).join(snap.name(place)?));
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// Write a receipt for every intent the log holds without one. The intent's entry is `mutated`
-/// when a bound place holds a line that carries the intent's id, and `not_mutated` otherwise.
-/// Gives the intents it reconciled.
+/// when a place the plan writes to holds a line that carries the intent's id, and `not_mutated`
+/// otherwise. Gives the intents it reconciled.
 pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     let log = state.join("platform").join("intents_and_receipts");
     let lines: Vec<Value> = std::fs::read_to_string(&log).unwrap_or_default().lines()
         .map(|l| from_canonical(l.as_bytes()).map_err(|r| format!("{}: {}", log.display(), r.0))).collect::<Result<_, _>>()?;
-    let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt"))
-        .filter_map(|l| if let Some(Value::Int(n)) = l.get("intent") { Some(*n) } else { None }).collect();
-    let held: Vec<i64> = places(snap, state).iter().flat_map(|p| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
-        .filter_map(|l| from_canonical(l.as_bytes()).ok()).filter_map(|v| if let Some(Value::Int(n)) = v.get("intent") { Some(*n) } else { None }).collect();
+    let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt")).map(|l| int(l.get("intent"))).collect();
+    let held: Vec<i64> = places(snap, state)?.iter().flat_map(|p| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+        .filter_map(|l| from_canonical(l.as_bytes()).ok()).map(|v| int(v.get("intent"))).collect();
     let mut done = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let id = (i + 1) as i64;
@@ -181,137 +209,139 @@ pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     Ok(done)
 }
 
-/// Run one request. `overrides` replaces the bound module of a component, for a planted defect.
+/// Run one request through the plan. `overrides` replaces the module of a component, for a planted
+/// defect.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
-    let (ingress_id, ingress) = snap.one("transport_ingress", "operation_identity", public)?;
-    let intent = ingress.str_at(&["declaration", "intent"]).ok_or("the ingress names no intent")?;
-    let (_, egress) = snap.one("transport_egress", "operation_identity", public)?;
-    let (workflow_id, workflow) = snap.one("workflow", "intent", intent)?;
-    let operation = snap.get(intent)?.str_at(&["declaration", "operation"]).unwrap_or("").to_string();
-    let ns = workflow_id.split("::").next().unwrap_or("").to_string();
-    let class_of = |outcome: &str| egress.at(&["declaration", "result_classes"]).map(Value::list).unwrap_or(&[]).iter()
-        .find(|c| c.str_at(&["outcome"]) == Some(outcome)).and_then(|c| c.str_at(&["result_class"])).unwrap_or("").to_string();
-    // An entry the person leaves empty arrives as empty text: every input the intent declares is present.
+    // the edge: the public name becomes its address
+    let op = *snap.words.get(public).ok_or_else(|| format!("the plan serves no operation {public}"))?;
+    let entry = snap.plan.get("operations").map(Value::list).unwrap_or(&[]).iter().find(|o| int(o.get("operation")) == op)
+        .ok_or_else(|| format!("the plan serves no operation {public}"))?;
+    let wf_addr = int(entry.get("workflow"));
+    let workflow = snap.workflows().iter().find(|w| int(w.get("workflow")) == wf_addr).ok_or_else(|| format!("no workflow serves {public}"))?;
+    let ns = snap.name(wf_addr)?.split("::").next().unwrap_or("").to_string();
+    let class_of = |outcome: i64| workflow.get("classes").map(Value::list).unwrap_or(&[]).iter()
+        .find(|c| int(c.get("outcome")) == outcome).map(|c| snap.name(int(c.get("class"))).unwrap_or("").to_string()).unwrap_or_default();
+
     let mut request = request.clone();
-    for name in snap.get(intent)?.at(&["declaration", "inputs"]).and_then(Value::as_map).map(|m| m.keys().map(String::from).collect::<Vec<_>>()).unwrap_or_default() {
+    for w in workflow.get("inputs").map(Value::list).unwrap_or(&[]) {
+        let name = snap.name(int(Some(w)))?.to_string();
         if request.get(&name).is_none() {
             request.insert(name, Value::Str(String::new()));
         }
     }
-    let request = &request;
     let request_digest = digest(&canonical_value(&Value::Map(request.clone())).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None,
-        rules: Vec::new(), path: Vec::new(), workflow: workflow_id.clone(), request_digest };
+        rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), request_digest };
 
     // the authorization, before the entries
-    if let Some(when) = ingress.str_at(&["declaration", "authorization", "when"]) {
+    let auth = int(entry.get("authorization"));
+    if auth != 0 {
+        let ingress = snap.artifact(auth)?;
+        let rule = format!("{}#authorization", snap.name(auth)?);
         let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
-        let rule = format!("{ingress_id}#authorization");
-        let ok = holds(when, vec![("actor".into(), actor)]).map_err(|e| format!("{rule}: {e}"))?;
+        let ok = holds(ingress.str_at(&["declaration", "authorization", "when"]).unwrap_or("false"), vec![("actor".into(), actor)]).map_err(|e| format!("{rule}: {e}"))?;
         ran.rules.push((rule.clone(), ok));
         if !ok {
             ran.outcome = "refused".into();
-            ran.result_class = class_of("refused");
+            ran.result_class = snap.words.get("refused").map(|a| class_of(*a)).unwrap_or_default();
             ran.refused_by = Some(rule);
             ran.says = ingress.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
             return Ok(ran);
         }
     }
 
-    let steps = workflow.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]);
-    let mut results: HashMap<String, Map> = HashMap::new();
-    let mut at = steps.first().and_then(|s| s.str_at(&["contract"])).ok_or("the workflow has no step")?.to_string();
+    let steps = workflow.get("steps").map(Value::list).unwrap_or(&[]);
+    let mut results: HashMap<i64, Map> = HashMap::new();
+    let mut at = int(workflow.get("first"));
     for _ in 0..=steps.len() {
-        let step = steps.iter().find(|s| s.str_at(&["contract"]) == Some(at.as_str())).ok_or_else(|| format!("the workflow has no step for {at}"))?;
+        let step = steps.iter().find(|s| int(s.get("contract")) == at).ok_or_else(|| format!("the plan has no step for address {at}"))?;
+        let contract_name = snap.name(at)?.to_string();
         let mut inputs = Map::default();
         for i in step.get("inputs").map(Value::list).unwrap_or(&[]) {
-            let (name, from, field) = (i.str_at(&["input"]).unwrap_or(""), i.str_at(&["from"]).unwrap_or(""), i.str_at(&["field"]).unwrap_or(""));
-            let value = if from == "request" { request.get(field).cloned() } else { results.get(from).and_then(|m| m.get(field)).cloned() };
+            let (name, from, field) = (snap.name(int(i.get("input")))?, int(i.get("from")), snap.name(int(i.get("field")))?);
+            let value = if from == 0 { request.get(field).cloned() } else { results.get(&from).and_then(|m| m.get(field)).cloned() };
             if let Some(v) = value {
                 inputs.insert(name.to_string(), v);
             }
         }
-        let contract = snap.get(&at)?;
-        let checks = contract.at(&["declaration", "blocks"]).map(Value::strs).unwrap_or_default().contains(&"check");
-        let (outcome, outputs, step_record) = if checks {
+        let handler = step.get("handler").ok_or("a step without a handler")?;
+        let (outcome, outputs, mut record) = if let Some(rules) = handler.get("check") {
             let mut outcome = "passed".to_string();
-            for (dpcn, c) in snap.of_kind("domain_constitution").into_iter().filter(|(id, _)| id.starts_with(&format!("{ns}::"))) {
-                for cond in c.at(&["declaration", "conditions"]).map(Value::list).unwrap_or(&[]) {
-                    if cond.str_at(&["over"]) != Some("request") || cond.str_at(&["operation"]) != Some(operation.as_str()) {
-                        continue;
-                    }
-                    let name = cond.str_at(&["condition"]).unwrap_or("");
-                    let row = c.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
-                        .find(|r| r.str_at(&["refuses_when"]) == Some(name)).and_then(|r| r.str_at(&["requirement"])).unwrap_or(name);
-                    let rule = format!("{dpcn}#{row}");
-                    let names = inputs.0.iter().map(|(k, v)| (k.clone(), from_value(v))).collect();
-                    let ok = holds(cond.str_at(&["check"]).unwrap_or("false"), names).map_err(|e| format!("{rule}: {e}"))?;
-                    ran.rules.push((rule.clone(), ok));
-                    if !ok && outcome == "passed" {
-                        outcome = "refused".into();
-                        ran.refused_by = Some(rule);
-                        let says = cond.str_at(&["says"]).unwrap_or("''");
-                        let text = parse(says).and_then(|n| eval(&n, &Rc::new(Env::Nil), &Ctx::new(Vec::new(), V::Map(Rc::new(Vec::new())))));
-                        ran.says = text.ok().map(|v| text_of(&v));
-                    }
+            for r in rules.list() {
+                let constitution = snap.artifact(int(r.get("constitution")))?;
+                let condition = snap.name(int(r.get("condition")))?;
+                let cond = constitution.at(&["declaration", "conditions"]).map(Value::list).unwrap_or(&[]).iter()
+                    .find(|c| c.str_at(&["condition"]) == Some(condition)).ok_or_else(|| format!("no condition {condition}"))?;
+                let row = constitution.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
+                    .find(|x| x.str_at(&["refuses_when"]) == Some(condition)).and_then(|x| x.str_at(&["requirement"])).unwrap_or(condition);
+                let rule = format!("{}#{row}", snap.name(int(r.get("constitution")))?);
+                let names = inputs.0.iter().map(|(k, v)| (k.clone(), from_value(v))).collect();
+                let ok = holds(cond.str_at(&["check"]).unwrap_or("false"), names).map_err(|e| format!("{rule}: {e}"))?;
+                ran.rules.push((rule.clone(), ok));
+                if !ok && outcome == "passed" {
+                    outcome = "refused".into();
+                    ran.refused_by = Some(rule);
+                    ran.says = said(cond.str_at(&["says"]).unwrap_or("''"));
                 }
             }
             let outputs = if outcome == "passed" { inputs.clone() } else { Map::default() };
-            (outcome, outputs, Step { contract: at.clone(), component: None, module: None, outcome: String::new(), fuel: 0, outputs: Map::default() })
+            (outcome, outputs, Step { contract: contract_name.clone(), component: None, module: None, outcome: String::new(), fuel: 0, outputs: Map::default() })
         } else {
-            let (component_id, component) = ["domain_capability_transform", "domain_capability_side_effect"].iter()
-                .find_map(|k| snap.one(k, "realizes", &at).ok()).ok_or_else(|| format!("no component realizes {at}"))?;
-            let (_, binding) = snap.one("runtime_binding", "capability", component_id)?;
-            let bound = binding.str_at(&["declaration", "component", "digest"]).ok_or("the binding names no digest")?.to_string();
-            let module_now = match overrides.get(component_id) {
+            let component_addr = int(handler.get("component"));
+            if component_addr == 0 {
+                return Err(format!("no component realizes {contract_name}"));
+            }
+            let component = snap.name(component_addr)?.to_string();
+            let bound = handler.str_at(&["module"]).unwrap_or("").to_string();
+            if bound.is_empty() && !overrides.contains_key(&component) {
+                return Err(format!("{component} has no runtime binding, so the plan names no module for it (3d §6)"));
+            }
+            let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
                 None => module(host, &places_at.modules, &bound)?,
             };
             let request_bytes = canonical_value(&Value::Map(inputs.clone())).map_err(|r| r.0)?;
-            let run = if component.str_at(&["envelope", "kind"]) == Some("domain_capability_side_effect") {
-                let imports = component.at(&["declaration", "imports"]).map(Value::strs).unwrap_or_default();
-                let [import] = imports.as_slice() else { return Err(format!("{component_id} imports {} host functions; the runtime links one", imports.len())) };
-                let pbcs = format!("platform::PBCS_{}_V0", import.to_uppercase());
-                let effect_digest = snap.get(&pbcs)?.str_at(&["declaration", "binding", "component"]).ok_or("the PBCS binds no module")?.to_string();
-                let place = binding.str_at(&["declaration", "place"]).ok_or("the binding names no place")?;
-                let effects = Effects {
-                    platform: module(host, &places_at.modules, &effect_digest)?,
-                    log: places_at.state.join("platform").join("intents_and_receipts"),
-                    target: places_at.state.join(&ns).join(place),
-                    target_refuses: false,
-                };
-                for p in [&effects.log, &effects.target] {
-                    std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+            let run = match handler.get("effect") {
+                Some(effect) => {
+                    let effects = Effects {
+                        platform: module(host, &places_at.modules, effect.str_at(&["module"]).unwrap_or(""))?,
+                        log: places_at.state.join("platform").join("intents_and_receipts"),
+                        target: places_at.state.join(&ns).join(snap.name(int(handler.get("place")))?),
+                        target_refuses: false,
+                    };
+                    for p in [&effects.log, &effects.target] {
+                        std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
+                    }
+                    host.run_effect(&module_now, &request_bytes, fuel, &effects)
                 }
-                host.run_effect(&module_now, &request_bytes, fuel, &effects)
-            } else {
-                host.run(&module_now, &request_bytes, fuel)
+                None => host.run(&module_now, &request_bytes, fuel),
             };
             let (bytes, used) = match run {
                 Run::Reply { bytes, fuel } => (bytes, fuel),
-                Run::OutOfFuel => return Err(format!("{component_id} ran out of fuel")),
-                Run::Trap(e) => return Err(format!("{component_id} stopped with a trap: {e}")),
+                Run::OutOfFuel => return Err(format!("{component} ran out of fuel")),
+                Run::Trap(e) => return Err(format!("{component} stopped with a trap: {e}")),
             };
-            let reply = from_canonical(&bytes).map_err(|r| format!("{component_id}: {}", r.0))?;
+            let reply = from_canonical(&bytes).map_err(|r| format!("{component}: {}", r.0))?;
             let outcome = reply.str_at(&["outcome"]).unwrap_or("").to_string();
             let outputs = reply.get("outputs").map(Value::map).cloned().unwrap_or_default();
-            (outcome, outputs, Step { contract: at.clone(), component: Some(component_id.clone()), module: Some(if overrides.contains_key(component_id) { format!("planted, in place of {bound}") } else { bound.clone() }), outcome: String::new(), fuel: used, outputs: Map::default() })
+            let shown = if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound };
+            (outcome, outputs, Step { contract: contract_name.clone(), component: Some(component), module: Some(shown), outcome: String::new(), fuel: used, outputs: Map::default() })
         };
-        let declared = contract.at(&["declaration", "outcomes"]).map(Value::list).unwrap_or(&[]).iter().any(|o| o.str_at(&["outcome"]) == Some(outcome.as_str()));
-        if !declared {
-            return Err(format!("{at} gave outcome {outcome}, which its contract does not declare"));
-        }
-        ran.path.push(Step { outcome: outcome.clone(), outputs: outputs.clone(), ..step_record });
-        results.insert(at.clone(), outputs);
-        let next = step.get("on").map(Value::list).unwrap_or(&[]).iter().find(|o| o.str_at(&["outcome"]) == Some(outcome.as_str()))
-            .and_then(|o| o.get("next")).ok_or_else(|| format!("{at} routes no outcome {outcome}"))?;
-        if let Some(end) = next.str_at(&["end"]) {
-            ran.outcome = end.to_string();
+        // the edge: the outcome a handler names becomes its address, and routing is by address
+        let routed = snap.words.get(&outcome).and_then(|o| step.get("on").map(Value::list).unwrap_or(&[]).iter().find(|r| int(r.get("outcome")) == *o))
+            .ok_or_else(|| format!("{contract_name} gave outcome {outcome}, which its step does not route"))?;
+        record.outcome = outcome;
+        record.outputs = outputs.clone();
+        ran.path.push(record);
+        results.insert(at, outputs);
+        let end = int(routed.get("end"));
+        if end != 0 {
+            ran.outcome = snap.name(end)?.to_string();
             ran.result_class = class_of(end);
             return Ok(ran);
         }
-        at = next.as_str().ok_or("a next that is neither a contract nor an end")?.to_string();
+        at = int(routed.get("next"));
     }
     Err("the workflow did not end".into())
 }
