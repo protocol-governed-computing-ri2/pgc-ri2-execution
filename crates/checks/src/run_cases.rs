@@ -9,14 +9,15 @@
 //! in place of the component its file names.
 //!
 //! It writes one `run_cases` record, named by its digest: the cases file by its sha256, the
-//! snapshot, each case's result, and each case's execution record. `tools/generator/derivation.py --runs`
-//! reads it for the verification measure.
+//! snapshot, each case's result, and the digest of each execution record's determinative part. Its
+//! observational part lists the file of each execution record, because those names hold the run's
+//! time. `tools/generator/derivation.py --runs` reads it for the verification measure.
 
 mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::{reconcile, serve, Places, Snapshot};
-use pgc_ri2_snapshot_format::{canonical, digest, Map, Value};
+use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -92,7 +93,7 @@ fn go() -> Result<bool, String> {
     let started = Instant::now();
     let cases_sha = digest(&std::fs::read(&cases).map_err(|e| format!("{cases}: {e}"))?);
     let cases = read_json(&PathBuf::from(cases))?;
-    let (mut results, mut captured) = (Vec::new(), Vec::new());
+    let (mut results, mut captured, mut files) = (Vec::new(), Vec::new(), Vec::new());
     let all = cases.get("run_cases").map(Value::list).unwrap_or(&[]).to_vec();
     let mut passed = 0;
     for case in &all {
@@ -156,7 +157,9 @@ fn go() -> Result<bool, String> {
             wrong.push(format!("the bound places keep {lines} lines, the case keeps {keeps:?}"));
         }
         let short = &record[..12];
-        captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(record.clone()))]));
+        let determination = determination_of(&evidence.join(format!("{record}.json")))?;
+        captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(determination))]));
+        files.push(Value::Str(record.clone()));
         results.push(case_result(number, wrong.clone()));
         if wrong.is_empty() {
             passed += 1;
@@ -185,6 +188,7 @@ fn go() -> Result<bool, String> {
             ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
             ("node", s("local")),
             ("recorder", s("run_cases")),
+            ("environment_readings", Value::List(files)),
         ])),
     ]);
     let bytes = canonical(&record).map_err(|r| r.0)?;
@@ -193,6 +197,15 @@ fn go() -> Result<bool, String> {
     println!("\n{passed} of {} cases pass their run on snapshot {}…", all.len(), &snap.identity[..12]);
     println!("record {id}");
     Ok(ok)
+}
+
+/// The digest of a record's determinative part. Two runs of one determination give the same digest,
+/// because the time and the duration sit outside it (EV-6).
+fn determination_of(path: &Path) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let record = from_canonical(&bytes).map_err(|r| format!("{}: {}", path.display(), r.0))?;
+    let part = record.get("determinative").ok_or_else(|| format!("{} has no determinative part", path.display()))?;
+    Ok(digest(&canonical(part).map_err(|r| r.0)?))
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
