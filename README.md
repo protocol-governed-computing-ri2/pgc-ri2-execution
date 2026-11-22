@@ -1,19 +1,67 @@
 # pgc-ri2-execution
 
-The RI-2 machine that runs components and sealed snapshots. Machine builders work here.
+**RI-2 — the machine that runs a sealed snapshot** (binaries: `check-component`, `run-cases`, `run`,
+`serve`).
 
-It is a Cargo workspace. `crates/host` loads a core WebAssembly module, checks its imports, and
-runs it in the `wasmi` interpreter with fuel metering (D22). `crates/checks` runs the component
-checks: each component against its contract and its domain's run cases. It writes a record named
-by its digest. A runtime binding names a component only from a passing record, and construction
-never reads the record (D20, AI-15).
+Checks each component against its declaration before a binding may name it, runs each request
+through a sealed snapshot's execution plan, and writes a record of every run. Machine builders work
+here. [ARCHITECTURE.md](ARCHITECTURE.md) describes what this repository owns.
 
-`crates/runtime` runs a request through a sealed snapshot's execution plan, dispatching by integer
-address (D21, D25). It checks the plan's structure when it opens the snapshot, and its unit tests
-plant broken plans (`cargo test`). Every run writes an execution record, also a refusal and a run
-that stops with a closure failure (D27). `run-cases` in `crates/checks` runs every run case end to
-end and writes one `run_cases` record. `crates/http` serves a web page on 127.0.0.1 that runs each
-operation through the runtime, and answers only its own pages.
+> This repository holds no content. Component source lives beside its owner, in `pgc-ri2-platforms`
+> and `pgc-ri2-domains`, and every rule comes from the sealed snapshot.
 
-Component source lives beside its owner, in `pgc-ri2-domains` and `pgc-ri2-platforms`. This
-repository holds no content. The runbook in `.github` gives every command.
+```
+module.wasm → check-component → check record → generator writes the binding → construction seals it
+sealed snapshot + request → run · serve → outcome + execution record
+```
+
+## Crates
+
+| Crate | Holds |
+|---|---|
+| `crates/host` | Loads a core WebAssembly module, checks its imports, and runs it in `wasmi` under fuel |
+| `crates/checks` | `check-component`, the six checks of one component, and `run-cases`, which runs every run case of a domain end to end |
+| `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address |
+| `crates/http` | `serve`: a web page on 127.0.0.1 that runs each operation through the runtime |
+
+## Build
+
+```sh
+cargo build --release
+cargo test
+```
+
+## Use
+
+```sh
+X=target/release
+$X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
+$X/run-cases <snapshot> <run_cases.json> --modules <dir> --evidence <dir> --fuel <n>
+$X/run <snapshot> <operation> --caller "<name>" --modules <dir> --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
+```
+
+Runbook sections 8b and 8c give each command in full, with the planted-defect and platform options.
+
+## What it reads, and what it produces
+
+| Reads | From |
+|---|---|
+| The execution plan and addresses | The sealed snapshot |
+| Each module | `modules/<digest>.wasm`, by the digest its binding names |
+
+| Produces | Where |
+|---|---|
+| A check record per component check, and one `run_cases` record per `run-cases` | `evidence/<digest>.json` |
+| An execution record per run, including every refusal and closure failure | `evidence/<digest>.json` |
+| What a run keeps: the intents-and-receipts log, the debug log, and each domain's bound places | `state/` |
+
+## Dependencies
+
+| Crate | For |
+|---|---|
+| `wasmi` | Runs core WebAssembly modules deterministically, and stops each run when its fuel runs out |
+| `pgc-ri2-snapshot-format` | Reads a sealed snapshot, and writes canonical records |
+| `pgc-ri2-conditions` | Evaluates a domain's rules and an ingress's authorization |
+
+The web edge uses the standard library's TCP listener.
