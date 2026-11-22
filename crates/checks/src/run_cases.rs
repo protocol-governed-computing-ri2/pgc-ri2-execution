@@ -9,7 +9,7 @@
 //! in place of the component its file names.
 //!
 //! It writes one `run_cases` record, named by its digest: the cases file by its sha256, the
-//! snapshot, each case's result, and each case's execution record. `tools/derivation.py --runs`
+//! snapshot, each case's result, and each case's execution record. `tools/generator/derivation.py --runs`
 //! reads it for the verification measure.
 
 mod json;
