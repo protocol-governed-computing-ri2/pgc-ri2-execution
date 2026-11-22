@@ -1,0 +1,74 @@
+//! `run <snapshot> <operation> --caller <name> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]`:
+//! reconcile any intent without a receipt, run one request, and print what it gave.
+
+use pgc_ri2_host::Host;
+use pgc_ri2_runtime::{reconcile, serve, Places, Snapshot};
+use pgc_ri2_snapshot_format::{Map, Value};
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]";
+
+fn main() {
+    std::process::exit(match go() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("refused: {e}");
+            2
+        }
+    });
+}
+
+fn go() -> Result<i32, String> {
+    let a: Vec<String> = std::env::args().skip(1).collect();
+    let (mut plain, mut flags, mut request) = (Vec::new(), HashMap::new(), Map::default());
+    let mut i = 0;
+    while i < a.len() {
+        if let Some(flag) = a[i].strip_prefix("--") {
+            flags.insert(flag.to_string(), a.get(i + 1).ok_or(USAGE)?.clone());
+            i += 2;
+        } else if let Some((k, v)) = a[i].split_once('=') {
+            request.insert(k.to_string(), Value::Str(v.to_string()));
+            i += 1;
+        } else {
+            plain.push(a[i].clone());
+            i += 1;
+        }
+    }
+    let [snapshot, operation] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
+    let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
+    let snap = Snapshot::open(&PathBuf::from(snapshot))?;
+    let places = Places { modules: flag("modules")?.into(), state: flag("state")?.into() };
+    let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
+    for id in reconcile(&snap, &places.state)? {
+        println!("reconciled intent {id}");
+    }
+    let (ran, record) = serve(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &flag("caller")?, &request, fuel, &HashMap::new())?;
+    println!("{}: {} ({})", ran.operation, ran.outcome, ran.result_class);
+    if let (Some(rule), Some(says)) = (&ran.refused_by, &ran.says) {
+        println!("refused by {rule}: {says}");
+    }
+    if let Some(why) = &ran.failure {
+        println!("stopped, a closure failure: {why}");
+    }
+    for step in &ran.path {
+        println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", module {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
+    }
+    if let Some(last) = ran.path.iter().rev().find(|s| !s.outputs.0.is_empty()) {
+        for (k, v) in &last.outputs.0 {
+            println!("  {k}: {}", show(v));
+        }
+    }
+    println!("record {record}");
+    Ok(0)
+}
+
+fn show(v: &Value) -> String {
+    match v {
+        Value::Str(s) => s.clone(),
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => b.to_string(),
+        Value::List(l) => format!("[{}]", l.iter().map(show).collect::<Vec<_>>().join(", ")),
+        Value::Map(m) => format!("{{{}}}", m.0.iter().map(|(k, v)| format!("{k}: {}", show(v))).collect::<Vec<_>>().join(", ")),
+    }
+}

@@ -1,0 +1,23 @@
+[package]
+name = "pgc-ri2-checks"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 component checks: run a component against its contract and its domain's run cases, and write a record (D20)"
+publish = false
+
+[[bin]]
+name = "check-component"
+path = "src/main.rs"
+
+[[bin]]
+name = "run-cases"
+path = "src/run_cases.rs"
+
+[dependencies]
+# Declared need: the host that loads and runs the component under fuel.
+pgc-ri2-host = { path = "../host" }
+# Declared need: the checks read the contract from a sealed snapshot, and write the record in the
+# canonical form named by its digest (SPECIFICATION.md in `pgc-ri2-snapshot`).
+pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
+# Declared need: run-cases runs each run case end to end through the runtime.
+pgc-ri2-runtime = { path = "../runtime" }

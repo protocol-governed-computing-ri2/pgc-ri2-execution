@@ -1,0 +1,11 @@
+[package]
+name = "pgc-ri2-host"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 WebAssembly host: loads a core module, reads its interface and imports, and runs it under fuel (D22)"
+publish = false
+
+[dependencies]
+# Declared need: the host runs core WebAssembly modules deterministically and stops each run when
+# its fuel runs out (D22). wasmi is an interpreter with fuel metering and deterministic arithmetic.
+wasmi = { version = "=2.0.0", default-features = false, features = ["std", "validate", "auto-dispatch", "deterministic"] }

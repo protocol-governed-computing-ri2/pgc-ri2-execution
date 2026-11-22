@@ -1,0 +1,182 @@
+# Architecture — `pgc-ri2-execution`
+
+This document describes what this repository is, what it owns, and what it never does. Read it
+before any code. It assumes no prior familiarity with Protocol-Governed Computing.
+
+For how the RI-2 repositories compose, see `.github/ARCHITECTURE.md`.
+
+---
+
+## 1. What this repo is
+
+This is **what runs a sealed snapshot.** It checks each component before a binding may name it, runs
+each request through the snapshot's execution plan, and writes a record of every run, including every
+refusal and every run that stops.
+
+> The runtime decides nothing the snapshot did not seal. It reads the plan, runs the steps the plan
+> names, and records what happened.
+
+**What this repo is not.** It holds no content: no rule, no workflow, no component source. Component
+source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-domains`. It never changes a
+snapshot, and it reaches the world only through the platform's effect module.
+
+## 2. Where it sits
+
+```
+   implementation/<component>  ──build──▶  module.wasm
+   (a platform or domain folder)              │
+                                              ▼
+                         ┌───────────────────────────────────────────┐
+   snapshots/<identity> ▶│  execution                ← YOU ARE HERE  │
+                         │                                           │
+                         │  checks    a component against its        │──▶ evidence/  check records
+                         │            declaration and run cases      │
+                         │  runtime   a request through the plan     │──▶ evidence/  execution records
+                         │  host      each module, under fuel        │──▶ state/     what runs keep
+                         │  http      the web edge on 127.0.0.1      │
+                         └───────────────────────────────────────────┘
+                                              ▲
+                     modules/<digest>.wasm ───┘   loaded by the digest a binding names
+```
+
+Notice the order. **A module is checked before any binding names it**, and the runtime loads it only
+by the digest the sealed binding names. Construction never reads a check record. The generator reads
+it, and writes the binding.
+
+## 3. The central idea: the plan is sealed, the runtime reads it
+
+Construction seals an `execution_plan` into every snapshot. The plan holds every operation, workflow,
+step, input, rule, module and route as integer addresses. The runtime dispatches by address, and
+reads names only at the edges: the request's fields, a rule's text and the record.
+
+A request runs in a fixed order:
+
+1. **The runtime checks the plan** when it opens the snapshot. It refuses a plan with a missing field,
+   an unknown address, a route to no step, or a step no route reaches.
+2. **It checks the request.** Every input the intent declares is present, and a field the intent
+   never declares is refused.
+3. **The authorization runs first**, when the operation names one.
+4. **Each step runs.** A check step evaluates the domain's rules in the condition language. A
+   component step runs the module the plan names, under fuel.
+5. **The outcome routes** to the next step, or ends the run.
+6. **The runtime writes the record.** Every run writes one, and a refusal's record is as full as a
+   success's.
+
+**A run that cannot go on stops with a closure failure**, never a guess: a module out of fuel where
+its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a step with no
+module, or a rule that faults.
+
+## 4. Every component runs in a box
+
+Every component is a core WebAssembly module with one interface: it exports `memory`, `alloc` and
+`run`, and takes and gives canonical JSON. The host runs it in the `wasmi` interpreter, with fuel
+metering and deterministic arithmetic, on a fresh instance each time.
+
+**A side effect reaches the world only through the platform.** The host links one function into a
+domain side effect, `pgc.mutate_external`, and that function runs the platform's effect module. Only
+the effect module gets the two primitives that write: one appends to the intents-and-receipts log,
+and one appends to the place the side effect is bound to. A transform gets no function at all. A
+module that imports anything else fails to start.
+
+## 5. Six checks before a binding
+
+`check-component` runs one component against its declaration in a sealed snapshot, and writes one
+record:
+
+| Check | Holds when |
+|---|---|
+| interface | The module exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
+| imports | The module imports only what its declaration names |
+| budget | Every run replies before its fuel runs out |
+| determinism | Two runs on one request give identical bytes |
+| cases | Every run gives the outcome its case or input set expects |
+| identity | The record names the module by digest, a planted module differs from it, and the effect module is the one the platform binds |
+
+A planted defect, such as a module that loops forever, runs beside the real one, and the checks must
+catch it.
+
+## 6. What it owns, and what it never does
+
+**It owns:**
+
+- **the host:** loading, linking and running a module under fuel;
+- **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
+- **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
+- **the web edge:** one form per operation, on this host only.
+
+**It never:**
+
+- **holds content.** Every rule, workflow and binding comes from the sealed snapshot.
+- **loads a module by name or path.** It loads `modules/<digest>.wasm`, by the digest a binding names.
+- **lets a component touch the world directly.** Only the platform's effect module writes.
+- **runs without a record.** A refusal, a closure failure and a success each write one.
+- **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
+  but itself.
+
+## 7. Try it: run Collatz
+
+Seal and build everything with the regression first (`.github/process/regression.sh --live`). Then
+run every run case, and serve the web edge:
+
+```sh
+W=~/protocol-governed-computing-ri2
+B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BINDING_V0"' $W/snapshots/*/root.json)))
+X=$W/pgc-ri2-execution/target/release
+D=$W/pgc-ri2-domains/collatz_conjecture
+K=$D/implementation/work_out_the_sequence
+$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE_V0.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
+  --planted $K/PLANTED_LOOP.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
+$X/serve $B --modules $W/modules --state $W/state --evidence $W/evidence --fuel 100000000
+```
+
+Open `http://127.0.0.1:7879/`, give the name `collatz user` and a start number, and run it. The page
+shows the outcome, the path the run took through each declared step, and the sequence as a chart.
+
+### What just happened
+
+Every run case ran end to end on fresh state, and each wrote an execution record. One case runs a
+planted module whose sequence returns to a number it has already seen, and passes only when the run
+answers `Loop detected.` The web page ran
+the same runtime on the same snapshot: the browser and the case file reach the system through one
+door. Try the name `someone else`, and the ingress refuses it by its own rule, with a record.
+
+## 8. Layout
+
+```
+crates/
+    host/        crate pgc-ri2-host: load, link and run a module under fuel
+    runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
+    checks/      binary check-component: the six checks
+                 binary run-cases: every run case, end to end
+    http/        binary serve: the web edge on 127.0.0.1
+```
+
+## 9. Rules this repo enforces
+
+1. **The runtime reads only the sealed plan**, and checks it before running anything.
+2. **A binding names a module only from a passing check record**, and the runtime loads it by digest.
+3. **Every module runs in a fresh instance, under fuel.**
+4. **A side effect reaches the world only through the platform's effect module.**
+5. **A request carries exactly the inputs its intent declares.**
+6. **A run that cannot go on stops with a closure failure**, and never guesses.
+7. **Every run writes a record**, and every record fits the shape the platform defines.
+8. **The web edge listens on this host, and answers only its own pages.**
+
+## 10. How to know it works
+
+```sh
+cargo test
+cd ~/protocol-governed-computing-ri2 && bash .github/process/regression.sh
+```
+
+The unit tests plant broken plans that the runtime must refuse. The regression builds each
+component, runs its checks with its planted defect, runs every run case end to end, checks every
+execution record against the shape the platform defines, and drives the web edge, including a
+request from a foreign `Origin` it must refuse.
+
+## 11. Where the architecture is explained
+
+- `pgc-ri2-transformation/doc/RI-2_ARCHITECTURE_DISCUSSION.md`: the determination contract
+  (Part III), closure at execution (§12), and the implementation set.
+- `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
+- `.github/process/RUNBOOK.md`, sections 8b and 8c: building, checking and running components.
