@@ -100,6 +100,13 @@ gives every run one scope over the domain's store, `state/<domain>/records.json`
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
 
+**The runtime keeps a domain's request log (C-5, platform C13),** when the domain profile names a
+`request_log`. At the end of every run that reached the domain, it appends one entry to the log in
+the domain's store. The entry names the caller's account, the operation, how the run ended, each
+decision, the records the run changed by their identifiers, and the request by its digest. A run
+that ends in a declared outcome commits its changes with its entry. Any other run discards its
+changes and commits only the entry. A request refused before the domain runs leaves no entry.
+
 **The execution record holds no content (C-5).** It names the caller and each request entry as a
 captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
 checker that knows a value can match two requests. `run-cases` checks every record a webmail case

@@ -595,8 +595,72 @@ fn owns_every_record(snap: &Snapshot, decl: &Value, scope: &records::Scope, requ
     Ok(true)
 }
 
+/// True when the namespace's domain profile asks for a request log. An error when it asks, and the
+/// platform keeps none (C13).
+fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
+    let prefix = format!("{ns}::");
+    let asks = snap.artifacts.iter().any(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("domain_profile")
+        && a.at(&["declaration", "request_log"]).is_some());
+    let kept = snap.artifacts.values().any(|a| a.str_at(&["envelope", "kind"]) == Some("state_and_storage")
+        && list(a.get("declaration").unwrap_or(&Value::Int(0)), "stores").iter().any(|st| st.str_at(&["store"]) == Some("request_log")));
+    if asks && !kept {
+        return Err(format!("{ns} asks for a request log, and the platform keeps none"));
+    }
+    Ok(asks)
+}
+
+/// Run one request through the plan, then settle its store: a run that ends in a declared outcome
+/// keeps its changes, and any other run discards them. When the domain keeps a request log and the
+/// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
+/// account, the operation, how the run ended, each decision, the records the run changed and the
+/// request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
+    let slot = RefCell::new(None);
+    let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot)?;
+    let ns = ran.workflow.split("::").next().unwrap_or("").to_string();
+    let reached = !ran.path.is_empty();
+    let log = match keeps_request_log(snap, &ns) {
+        Ok(log) => log,
+        Err(e) => return Ok(stop(ran, None, e)),
+    };
+    let mut scope = slot.into_inner();
+    if reached && log && scope.is_none() {
+        match open_scope(snap, None, &places_at.state, &ns, caller) {
+            Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
+            Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
+        }
+    }
+    let Some(scope) = scope else { return Ok(ran) };
+    let mut sc = scope.borrow_mut();
+    if ran.failure.is_some() || ran.refused_by.is_some() {
+        sc.store.discard();
+    }
+    if reached && log {
+        let mut entry = vec![
+            ("at", s(&now_ms())),
+            ("changed", Value::List(sc.store.changes())),
+            ("decisions", Value::List(ran.rules.iter().map(|(r, ok)| map(vec![("holds", Value::Bool(*ok)), ("rule", s(r))])).collect())),
+            ("operation", s(public)),
+            ("outcome", s(&ran.outcome)),
+            ("request", s(&ran.interaction_digest)),
+            ("result_class", s(&ran.result_class)),
+        ];
+        if let Some(account) = &sc.account_id {
+            entry.push(("account", s(account)));
+        }
+        sc.store.append_log(map(entry));
+    }
+    if let Err(e) = sc.store.commit() {
+        drop(sc);
+        ran = stop(ran, None, format!("the record store did not commit: {e}"));
+    }
+    Ok(ran)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
+    slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>) -> Result<Ran, String> {
     // the edge: the public name becomes its address
     let op = *snap.words.get(public).ok_or_else(|| format!("the plan serves no operation {public}"))?;
     let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("operation")) == op)
@@ -690,6 +754,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
                 }
             }
             scope = Some(Rc::new(RefCell::new(opened)));
+            *slot.borrow_mut() = scope.clone();
         }
     }
 
@@ -792,6 +857,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
                                     Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
                                     Err(e) => return Ok(stop(ran, Some(record), e)),
                                 }
+                                *slot.borrow_mut() = scope.clone();
                             }
                             let records: Rc<RefCell<dyn pgc_ri2_host::Records>> = scope.clone().expect("the scope is open");
                             host.run_with_store(&module_now, &request_bytes, fuel, &Door { platform, records })
@@ -836,12 +902,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         if end != 0 {
             ran.outcome = snap.name(end)?.to_string();
             ran.result_class = class_of(&ran.outcome);
-            // the run ended in a declared outcome, so its writes commit, whole
-            if let Some(scope) = &scope {
-                if let Err(e) = scope.borrow_mut().store.commit() {
-                    return Ok(stop(ran, None, format!("the record store did not commit: {e}")));
-                }
-            }
+            // the run ended in a declared outcome; `run` commits its writes, whole
             return Ok(ran);
         }
         at = int(routed.get("next"));

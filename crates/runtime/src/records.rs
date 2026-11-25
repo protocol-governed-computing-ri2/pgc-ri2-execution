@@ -42,6 +42,8 @@ use std::path::PathBuf;
 pub struct RecordStore {
     path: PathBuf,
     data: Value,
+    /// The store as it was opened, so a run can discard its changes and name what it changed.
+    opened: Value,
     staged: bool,
 }
 
@@ -75,7 +77,7 @@ impl RecordStore {
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        Ok(RecordStore { path, data, staged: false })
+        Ok(RecordStore { path, opened: data.clone(), data, staged: false })
     }
 
     /// True when a command changed the copy in memory since the last commit.
@@ -98,6 +100,49 @@ impl RecordStore {
         std::fs::rename(&next, &self.path).map_err(|e| e.to_string())?;
         self.staged = false;
         Ok(())
+    }
+
+    /// Drop every change since the store was opened.
+    pub fn discard(&mut self) {
+        self.data = self.opened.clone();
+        self.staged = false;
+    }
+
+    /// Append one entry to the store's request log. It commits with the store's other writes.
+    pub fn append_log(&mut self, entry: Value) {
+        let mut data = map(&self.data);
+        let mut log = data.get("log").and_then(|l| l.as_list().map(<[Value]>::to_vec)).unwrap_or_default();
+        log.push(entry);
+        data.insert("log".into(), Value::List(log));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
+    /// Each record that differs from the store as it was opened, as `{type, id, change}`, by type
+    /// and then identifier. It names records only by their identifiers.
+    pub fn changes(&self) -> Vec<Value> {
+        let tables = |v: &Value| map(map(v).get("records").unwrap_or(&Value::Map(Map::default())));
+        let (before, after) = (tables(&self.opened), tables(&self.data));
+        let mut kinds: Vec<String> = before.0.iter().chain(after.0.iter()).map(|(k, _)| k.clone()).collect();
+        kinds.sort();
+        kinds.dedup();
+        let mut out = Vec::new();
+        for kind in kinds {
+            let (b, a) = (before.get(&kind).map(map).unwrap_or_default(), after.get(&kind).map(map).unwrap_or_default());
+            let mut ids: Vec<String> = b.0.iter().chain(a.0.iter()).map(|(k, _)| k.clone()).collect();
+            ids.sort_by(|x, y| by_id(x, y));
+            ids.dedup();
+            for id in ids {
+                let change = match (b.get(&id), a.get(&id)) {
+                    (None, Some(_)) => "created",
+                    (Some(_), None) => "removed",
+                    (Some(x), Some(y)) if x != y => "updated",
+                    _ => continue,
+                };
+                out.push(Value::Map(Map(vec![("change".into(), Value::Str(change.into())), ("id".into(), Value::Str(id)), ("type".into(), Value::Str(kind.clone()))])));
+            }
+        }
+        out
     }
 
     /// The record of type `kind` with identifier `id`, as the store holds it now.
@@ -506,5 +551,27 @@ mod tests {
         assert!(sc(&mut s, r#"{"op":"create","record":{"contact_name":"X","phone":"1"},"type":"contact"}"#).is_err());
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"account":"2"},"type":"contact"}"#).is_err());
         assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"invoice"}"#).is_err());
+    }
+
+    // ---------- the request log ----------
+
+    #[test]
+    fn a_log_entry_commits_with_the_changes_and_a_discard_keeps_only_the_entry() {
+        let path = tmp("log");
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, ADD_ANN);
+        s.commit().unwrap();
+        let mut run = RecordStore::open(path.clone()).unwrap();
+        call(&mut run, ADD_BOB);
+        call(&mut run, r#"{"id":"1","op":"remove","type":"contact"}"#);
+        let named: Vec<String> = run.changes().iter().map(|c| format!("{} {} {}", c.str_at(&["change"]).unwrap(), c.str_at(&["type"]).unwrap(), c.str_at(&["id"]).unwrap())).collect();
+        assert_eq!(named, vec!["removed contact 1", "created contact 2"]);
+        run.discard();
+        assert!(run.changes().is_empty(), "a discard drops every change");
+        run.append_log(Value::Map(Map(vec![("outcome".into(), Value::Str("refused".into()))])));
+        run.commit().unwrap();
+        let again = RecordStore::open(path).unwrap();
+        assert!(again.get("contact", "1").is_some() && again.get("contact", "2").is_none(), "the discarded changes never landed");
+        assert_eq!(again.data.get("log").map(|l| l.list().len()), Some(1), "the entry landed alone");
     }
 }

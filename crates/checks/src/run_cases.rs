@@ -16,6 +16,10 @@
 //! changes. A planted file that names `kills` runs that case again with the planted module, and the
 //! case must then fail.
 //!
+//! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
+//! entry names the case's operation and outcome, and exactly the records the case changed. The log
+//! holds no content.
+//!
 //! **Every execution record of such a case holds no content (C-5).** Its `captured_inputs` name the
 //! caller and each entry sent by digest, and its bytes hold no value the requests sent and no
 //! caller's name.
@@ -108,12 +112,14 @@ fn go() -> Result<bool, String> {
     let (mut results, mut captured, mut files) = (Vec::new(), Vec::new(), Vec::new());
     let all = cases.get("run_cases").map(Value::list).unwrap_or(&[]).to_vec();
     let domain = cases.str_at(&["domain"]).unwrap_or("").to_string();
+    // a domain that keeps a request log must leave an entry for each run that reaches it
+    let keeps = cases.get("request_log") == Some(&Value::Bool(true));
     let mut passed = 0;
     for case in &all {
         let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
         let expect = case.get("expect").ok_or_else(|| format!("case {number} expects nothing"))?;
         if case.get("given").is_some_and(|g| g.as_list().is_some()) {
-            let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, case, &HashMap::new())?;
+            let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
             if let Some(record) = &record {
                 captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(determination_of(&evidence.join(format!("{record}.json")))?))]));
                 files.push(Value::Str(record.clone()));
@@ -202,7 +208,7 @@ fn go() -> Result<bool, String> {
         if let Some(Value::Int(n)) = p.get("kills") {
             let case = all.iter().find(|c| c.get("case") == Some(&Value::Int(*n))).ok_or_else(|| format!("the planted defect kills case {n}, which the file lacks"))?;
             let overrides = HashMap::from([(component.clone(), module.clone())]);
-            let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, case, &overrides)?;
+            let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &overrides)?;
             if wrong.is_empty() {
                 ok = false;
                 println!("FAIL the planted defect in {component} ({}) passes case {n}", p.str_at(&["makes"]).unwrap_or(""));
@@ -251,6 +257,18 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
         Value::List(l) => Value::List(l.iter().map(|x| resolve(x, ids)).collect()),
         Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, x)| (k.clone(), resolve(x, ids))).collect())),
         other => other.clone(),
+    }
+}
+
+/// The entries of a domain's request log.
+fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
+    match std::fs::read(state.join(domain).join("records.json")) {
+        Ok(bytes) => {
+            let v = from_canonical(&bytes).map_err(|r| r.0)?;
+            let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
+            Ok((log, String::from_utf8_lossy(&canonical(&Value::List(v.get("log").map(Value::list).unwrap_or(&[]).to_vec())).map_err(|r| r.0)?).into_owned()))
+        }
+        Err(_) => Ok((Vec::new(), String::new())),
     }
 }
 
@@ -334,7 +352,7 @@ fn content_of(case: &Value) -> Vec<String> {
 /// Run one case of a domain that keeps records: its earlier requests, its request, and the check of
 /// what it changed. Gives what went wrong, and the case's execution record.
 #[allow(clippy::too_many_arguments)]
-fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel: u64, domain: &str, case: &Value,
+fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel: u64, domain: &str, keeps: bool, case: &Value,
     overrides: &HashMap<String, pgc_ri2_host::Component>) -> Result<(Vec<String>, Option<String>), String> {
     let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => 0 };
     let expect = case.get("expect").ok_or("a case expects nothing")?;
@@ -345,6 +363,7 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);
+    let mut reached = 0;
     let strings = |v: Option<&Value>, ids: &HashMap<String, String>| -> Map {
         Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_))).collect())
     };
@@ -353,6 +372,7 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
         let sent = strings(g.get("request"), &ids);
         let (ran, given_record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
         wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
+        reached += usize::from(!ran.path.is_empty());
         let want = g.str_at(&["expect"]).unwrap_or("");
         if ran.outcome != want {
             wrong.push(format!("earlier request {} ({public} by {caller}) ends in {}, and expects {want}", i + 1, ran.outcome));
@@ -371,7 +391,32 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     let (ran, record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
     wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
     let after = records(&state, domain)?;
+    let (log, log_text) = log_of(&state, domain)?;
     let _ = std::fs::remove_dir_all(&state);
+    let keeps_log = keeps;
+    if keeps_log {
+        reached += usize::from(!ran.path.is_empty());
+        if log.len() != reached {
+            wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
+        }
+        for v in content.iter().filter(|v| log_text.contains(v.as_str())) {
+            wrong.push(format!("the request log holds the content {v:?}"));
+        }
+        if !ran.path.is_empty() {
+            let last = log.last().cloned().unwrap_or(Value::Map(Map::default()));
+            if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
+                wrong.push("the last log entry names another operation or outcome".into());
+            }
+            let mut named: Vec<(String, String, String)> = last.get("changed").map(Value::list).unwrap_or(&[]).iter()
+                .map(|c| (c.str_at(&["type"]).unwrap_or("").into(), c.str_at(&["id"]).unwrap_or("").into(), c.str_at(&["change"]).unwrap_or("").into())).collect();
+            let mut done: Vec<(String, String, String)> = diff(&before, &after).into_iter().map(|(t, id, c, _)| (t, id, c)).collect();
+            named.sort();
+            done.sort();
+            if named != done {
+                wrong.push(format!("the log entry names changes {named:?}, and the store shows {done:?}"));
+            }
+        }
+    }
     let want = expect.str_at(&["outcome"]).unwrap_or("");
     if ran.outcome != want {
         wrong.push(format!("ends in {}, the case expects {want}{}", ran.outcome, ran.failure.as_ref().map(|f| format!(" ({f})")).unwrap_or_default()));
