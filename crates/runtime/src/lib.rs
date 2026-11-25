@@ -732,10 +732,13 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let ingress = snap.name(int(entry.get("ingress")))?.to_string();
 
     let declared: Vec<String> = list(workflow, "inputs").iter().map(|w| snap.name(int(Some(w))).map(String::from)).collect::<Result<_, _>>()?;
+    // an empty entry takes the value its intent declares for it when empty (K4), and otherwise stays empty
+    let intent = snap.artifact(int(workflow.get("intent")))?;
     let mut request = request.clone();
     for name in &declared {
-        if request.get(name).is_none() {
-            request.insert(name.clone(), Value::Str(String::new()));
+        if request.get(name).is_none_or(|v| v.as_str() == Some("")) {
+            let when_empty = intent.str_at(&["declaration", "inputs", name, "when_empty"]).unwrap_or("");
+            request.insert(name.clone(), Value::Str(when_empty.to_string()));
         }
     }
     let request_digest = digest(&canonical_value(&Value::Map(request.clone())).map_err(|r| r.0)?);
