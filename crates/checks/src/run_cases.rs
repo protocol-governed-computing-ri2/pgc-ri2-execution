@@ -1,4 +1,4 @@
-//! `run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...`:
+//! `run-cases <snapshot> <cases.json> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...`:
 //! run every run case of a domain end to end through the runtime, each on fresh state, and judge
 //! what it gave against what the case expects. Each run writes its execution record.
 //!
@@ -41,7 +41,7 @@ use std::time::Instant;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...";
+const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...";
 
 fn main() {
     std::process::exit(match go() {
@@ -97,7 +97,9 @@ fn go() -> Result<bool, String> {
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open(&PathBuf::from(snapshot))?;
     let host = Host::default();
-    let modules = PathBuf::from(flag("modules")?);
+    if let Some(k) = flags.keys().find(|k| !["evidence", "fuel"].contains(&k.as_str())) {
+        return Err(format!("--{k} is not a flag of run-cases. {USAGE}"));
+    }
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     let mut planted = Vec::new();
@@ -120,7 +122,7 @@ fn go() -> Result<bool, String> {
         let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
         let expect = case.get("expect").ok_or_else(|| format!("case {number} expects nothing"))?;
         if case.get("given").is_some_and(|g| g.as_list().is_some()) {
-            let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
+            let (wrong, record) = stateful(&snap, &host, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
             if let Some(record) = &record {
                 captured.push(Value::Str(determination_of(&evidence.join(format!("{record}.json")))?));
                 files.push(Value::Str(record.clone()));
@@ -155,7 +157,7 @@ fn go() -> Result<bool, String> {
         let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-        let places = Places { modules: modules.clone(), state: state.clone() };
+        let places = Places { state: state.clone() };
         reconcile(&snap, &state)?;
         let caller = case.str_at(&["caller"]).unwrap_or("");
         let public = case.str_at(&["public_name"]).unwrap_or("");
@@ -209,7 +211,7 @@ fn go() -> Result<bool, String> {
         if let Some(Value::Int(n)) = p.get("kills") {
             let case = all.iter().find(|c| c.get("case") == Some(&Value::Int(*n))).ok_or_else(|| format!("the planted defect kills case {n}, which the file lacks"))?;
             let overrides = HashMap::from([(component.clone(), module.clone())]);
-            let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &overrides)?;
+            let (wrong, _) = stateful(&snap, &host, &evidence, fuel, &domain, keeps, case, &overrides)?;
             let shown = wrong.join("; ");
             let makes = p.str_at(&["makes"]).unwrap_or("");
             if wrong.is_empty() {
@@ -358,14 +360,14 @@ fn content_of(case: &Value) -> Vec<String> {
 /// Run one case of a domain that keeps records: its earlier requests, its request, and the check of
 /// what it changed. Gives what went wrong, and the case's execution record.
 #[allow(clippy::too_many_arguments)]
-fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel: u64, domain: &str, keeps: bool, case: &Value,
+fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &str, keeps: bool, case: &Value,
     overrides: &HashMap<String, pgc_ri2_host::Component>) -> Result<(Vec<String>, Option<String>), String> {
     let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => 0 };
     let expect = case.get("expect").ok_or("a case expects nothing")?;
     let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-    let places = Places { modules: modules.to_path_buf(), state: state.clone() };
+    let places = Places { state: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);

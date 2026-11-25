@@ -22,7 +22,8 @@
 //!   the run ends in a declared outcome, and a refusal or a closure failure commits nothing.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
 //!   condition language.
-//! - **A component step** runs the module the plan names, loaded from the module store by digest.
+//! - **A component step** runs the module the plan names, loaded from the snapshot's component leaf
+//!   and checked against the digest its binding names.
 //! - **A side effect** reaches the world only through the platform's effect module (D23). The log
 //!   lives at `<state>/platform/intents_and_receipts`, and the bound place at
 //!   `<state>/<namespace>/<place>`.
@@ -61,6 +62,9 @@ const STORE_RECORDS: &str = "store_records";
 
 pub struct Snapshot {
     pub identity: String,
+    /// The folder the snapshot was accepted from. The runtime loads each module from its component
+    /// leaf here, and from nowhere else (RP2).
+    pub dir: PathBuf,
     /// The profile the snapshot claims.
     pub claimed: String,
     artifacts: HashMap<String, Value>,
@@ -83,9 +87,8 @@ pub struct Operation {
     pub reads_only: bool,
 }
 
-/// Where a run reads modules and keeps state.
+/// Where a run keeps state. Modules come only from the snapshot's component leaves.
 pub struct Places {
-    pub modules: PathBuf,
     pub state: PathBuf,
 }
 
@@ -160,8 +163,9 @@ impl Snapshot {
             }
             names.insert(a, n);
         }
-        let snap = Snapshot { identity: checked.identity, claimed: checked.claimed, artifacts, plan, names, words };
+        let snap = Snapshot { identity: checked.identity, dir: dir.to_path_buf(), claimed: checked.claimed, artifacts, plan, names, words };
         snap.check_plan().map_err(|e| format!("the execution plan does not hold: {e}"))?;
+        snap.requirements_met(&Host::default())?;
         Ok(snap)
     }
 
@@ -259,6 +263,20 @@ impl Snapshot {
     }
 
     /// The import a platform capability serves.
+    /// Each component leaf's module imports only what this host provides. The modules declare what
+    /// the snapshot needs of a runtime, and a runtime that lacks an import refuses the snapshot
+    /// before anything runs (RP3).
+    fn requirements_met(&self, host: &Host) -> Result<(), String> {
+        let root = from_canonical(&std::fs::read(self.dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+        for leaf in root.get("leaves").map(Value::list).unwrap_or(&[]).iter().filter(|l| l.str_at(&["type"]) == Some("component")) {
+            let name = leaf.str_at(&["name"]).unwrap_or("");
+            let path = pgc_ri2_snapshot_format::leaf_path("component", name, None).map_err(|r| r.0)?;
+            let bytes = std::fs::read(self.dir.join(path)).map_err(|e| format!("the component leaf of {name}: {e}"))?;
+            unmet(name, &host.load(&bytes)?)?;
+        }
+        Ok(())
+    }
+
     fn serves(&self, capability: &str) -> Option<&str> {
         self.artifacts.get(capability).and_then(|a| a.str_at(&["declaration", "serves"]))
     }
@@ -503,11 +521,22 @@ fn said(expr: &str) -> Option<String> {
     parse(expr).and_then(|n| eval(&n, &Rc::new(Env::Nil), &Ctx::new(Vec::new(), V::Map(Rc::new(Vec::new()))))).ok().map(|v| text_of(&v))
 }
 
-/// Load a module from the store by its digest, and refuse bytes whose digest differs.
-fn module(host: &Host, store: &Path, digest_named: &str) -> Result<Component, String> {
-    let bytes = std::fs::read(store.join(format!("{digest_named}.wasm"))).map_err(|_| format!("the module store holds no module {digest_named}"))?;
+/// Refuse a module that imports anything this host does not provide.
+fn unmet(name: &str, component: &Component) -> Result<(), String> {
+    let missing: Vec<String> = component.imports().into_iter().filter(|i| !pgc_ri2_host::PROVIDES.contains(&i.as_str())).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!("the snapshot requires {} of a runtime for {name}, and this runtime provides only {}", missing.join(", "), pgc_ri2_host::PROVIDES.join(", ")))
+}
+
+/// Load the module a component's leaf holds, and refuse bytes whose digest differs from the one its
+/// binding names. Acceptance at `open` checked every listed leaf; this read checks the bytes again.
+fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> Result<Component, String> {
+    let path = pgc_ri2_snapshot_format::leaf_path("component", component, None).map_err(|r| r.0)?;
+    let bytes = std::fs::read(snap.dir.join(&path)).map_err(|_| format!("the snapshot holds no component leaf for {component}"))?;
     if digest(&bytes) != digest_named {
-        return Err(format!("the module store holds bytes under {digest_named} whose digest is {}", digest(&bytes)));
+        return Err(format!("the component leaf of {component} holds bytes with digest {}, and its binding names {digest_named}", digest(&bytes)));
     }
     host.load(&bytes)
 }
@@ -884,7 +913,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
             let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
-                None => match module(host, &places_at.modules, &bound) {
+                None => match module(host, snap, &component, &bound) {
                     Ok(m) => m,
                     Err(e) => return Ok(stop(ran, Some(record), e)),
                 },
@@ -896,7 +925,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     ran.closure.insert(capability.clone());
                     let effect_module = effect.str_at(&["module"]).unwrap_or("").to_string();
                     record.effect_module = Some(effect_module.clone());
-                    let platform = match module(host, &places_at.modules, &effect_module) {
+                    let platform = match module(host, snap, &capability, &effect_module) {
                         Ok(m) => m,
                         Err(e) => return Ok(stop(ran, Some(record), e)),
                     };
@@ -1071,7 +1100,7 @@ mod tests {
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
-        Snapshot { identity: "x".into(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words }
+        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words }
     }
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
@@ -1173,8 +1202,23 @@ mod tests {
         let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
             ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
-        let snap = Snapshot { identity: "x".into(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
-        (snap, Places { modules: state.join("modules"), state: state.to_path_buf() })
+        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
+        (snap, Places { state: state.to_path_buf() })
+    }
+
+    /// A module that imports what this host does not provide asks for another runtime (RP3).
+    #[test]
+    fn a_module_with_an_unknown_import_is_refused() {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend([0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        wasm.extend([0x02, 0x10, 0x01, 0x03]);
+        wasm.extend(b"pgc");
+        wasm.push(0x08);
+        wasm.extend(b"teleport");
+        wasm.extend([0x00, 0x00]);
+        let host = Host::default();
+        let why = unmet("d::DBCS_X", &host.load(&wasm).unwrap()).unwrap_err();
+        assert!(why.contains("requires pgc.teleport of a runtime for d::DBCS_X"), "{why}");
     }
 
     /// ann holds account 1 and contact 1. bob holds account 2 and contact 2.

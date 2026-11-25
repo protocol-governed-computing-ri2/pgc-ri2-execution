@@ -104,6 +104,10 @@ impl Default for Host {
     }
 }
 
+/// Every import this host provides, as `module.name`. A snapshot whose modules import anything else
+/// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
+pub const PROVIDES: [&str; 5] = ["pgc.log_append", "pgc.mutate_external", "pgc.record", "pgc.store_records", "pgc.target_append"];
+
 impl Host {
     /// Load a module. Refuses bytes that are not a valid core module.
     pub fn load(&self, bytes: &[u8]) -> Result<Component, String> {

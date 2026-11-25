@@ -1,4 +1,4 @@
-//! `serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [--port <n>]`:
+//! `serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]`:
 //! the interaction boundary for people, over HTTP (C7-1).
 //!
 //! The server listens on 127.0.0.1 only, as the platform's interaction binding requires
@@ -33,7 +33,7 @@ use pgc_ri2_host::Host;
 use pgc_ri2_runtime::{reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 
-const USAGE: &str = "usage: serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
+const USAGE: &str = "usage: serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
 
 struct Edge {
     port: u16,
@@ -69,12 +69,15 @@ fn go() -> Result<(), String> {
     }
     let [snapshot] = <[String; 1]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
+    if let Some(k) = flags.keys().find(|k| !["state", "evidence", "fuel", "port"].contains(&k.as_str())) {
+        return Err(format!("--{k} is not a flag of serve. {USAGE}"));
+    }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
     let edge = Edge {
         port,
         snap: Snapshot::open(&PathBuf::from(&snapshot))?,
         host: Host::default(),
-        places: Places { modules: flag("modules")?.into(), state: flag("state")?.into() },
+        places: Places { state: flag("state")?.into() },
         evidence: flag("evidence")?.into(),
         fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?,
     };

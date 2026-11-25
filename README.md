@@ -36,9 +36,9 @@ cargo test
 ```sh
 X=target/release
 $X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
-$X/run-cases <snapshot> <run_cases.json> --modules <dir> --evidence <dir> --fuel <n>
-$X/run <snapshot> <operation> --caller "<name>" --modules <dir> --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
+$X/run <snapshot> <operation> --caller "<name>" --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/serve <snapshot> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
 Runbook sections 8b and 8c give each command in full, with the planted-defect and platform options.
@@ -48,7 +48,7 @@ Runbook sections 8b and 8c give each command in full, with the planted-defect an
 | Reads | From |
 |---|---|
 | The execution plan and addresses | The sealed snapshot |
-| Each module | `modules/<digest>.wasm`, by the digest its binding names |
+| Each module | The snapshot's component leaf, checked against the digest its binding names |
 
 | Produces | Where |
 |---|---|

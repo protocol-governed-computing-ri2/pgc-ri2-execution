@@ -36,7 +36,7 @@ snapshot, and it reaches the world only through the platform's effect module.
                          │  http      the web edge on 127.0.0.1      │
                          └───────────────────────────────────────────┘
                                               ▲
-                     modules/<digest>.wasm ───┘   loaded by the digest a binding names
+      the snapshot's component leaves ───┘   checked against the digest a binding names
 ```
 
 Notice the order. **A module is checked before any binding names it**, and the runtime loads it only
@@ -171,7 +171,8 @@ catch it.
 **It never:**
 
 - **holds content.** Every rule, workflow and binding comes from the sealed snapshot.
-- **loads a module by name or path.** It loads `modules/<digest>.wasm`, by the digest a binding names.
+- **loads a module from outside the snapshot.** It loads each module from its component leaf, and
+  checks it against the digest its binding names.
 - **lets a component touch the world directly.** Only the platform's effect module writes.
 - **runs without a record.** A refusal, a closure failure and a success each write one.
 - **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
@@ -188,9 +189,9 @@ B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BI
 X=$W/pgc-ri2-execution/target/release
 D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
-$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
+$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --evidence $W/evidence --fuel 100000000 \
   --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
-$X/serve $B --modules $W/modules --state $W/state --evidence $W/evidence --fuel 100000000
+$X/serve $B --state $W/state --evidence $W/evidence --fuel 100000000
 ```
 
 Open `http://127.0.0.1:7879/`, give the name `collatz user` and a start number, and run it. The page
