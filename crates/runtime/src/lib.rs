@@ -10,6 +10,10 @@
 //! - **Every input the intent declares is present.** An entry the person leaves empty arrives as
 //!   empty text. The runtime refuses a request that carries a field the intent never declares.
 //! - **The authorization runs first,** when the operation's plan entry names one.
+//! - **Record authorization runs before any step,** when the ingress names `on_record` (G3). The
+//!   runtime finds the caller's account by the identity the caller gives, never by an identifier in
+//!   the request. Each record the request names must belong to that account. An unknown record and
+//!   a caller with no account get the same refusal as another account's record.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
 //!   condition language.
 //! - **A component step** runs the module the plan names, loaded from the module store by digest.
@@ -150,6 +154,16 @@ impl Snapshot {
 
     /// The structural check of the plan (EX-5, EX-14): every field present, every address known,
     /// every route to a step of the same workflow, and every step reached from the first.
+    /// The record type an object type's records are kept under, and the field that names their owner.
+    fn object_type(&self, identity: &str) -> Result<(String, Option<String>), String> {
+        let a = self.artifacts.get(identity).ok_or_else(|| format!("the snapshot holds no object type {identity}"))?;
+        if a.str_at(&["envelope", "kind"]) != Some("object_type") {
+            return Err(format!("{identity} is not an object type"));
+        }
+        let object = a.str_at(&["declaration", "object"]).ok_or_else(|| format!("{identity} names no object"))?;
+        Ok((object.to_string(), a.str_at(&["declaration", "object_owner"]).map(String::from)))
+    }
+
     fn check_plan(&self) -> Result<(), String> {
         let num = |v: &Value, k: &str, at: &str| -> Result<i64, String> {
             match v.get(k) {
@@ -302,6 +316,21 @@ impl Snapshot {
             }
             if auth != 0 && self.artifact(auth)?.str_at(&["declaration", "authorization", "when"]).is_none() {
                 return Err(format!("{} declares no authorization rule", self.name(auth)?));
+            }
+            if auth != 0 {
+                let a = self.artifact(auth)?;
+                let on = a.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]);
+                if !on.is_empty() {
+                    let account = a.str_at(&["declaration", "authorization", "account", "object_type"])
+                        .ok_or_else(|| format!("{} checks records, and names no account object type", self.name(auth).unwrap_or("")))?;
+                    self.object_type(account)?;
+                    for r in on {
+                        let t = r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?;
+                        if self.object_type(t)?.1.is_none() {
+                            return Err(format!("{t} declares no object_owner, so no record of it can be checked"));
+                        }
+                    }
+                }
             }
             for a in lst(&o, "actors", at)? {
                 identity(int(Some(&a)), at)?;
@@ -459,6 +488,28 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
 /// defect. The runtime refuses, with no run, only a request for an operation the plan does not
 /// serve. Every other request ends in a run, a refusal or a closure failure.
 #[allow(clippy::too_many_arguments)]
+/// True when the caller has an account, and that account owns every record the ingress's
+/// `on_record` names. An unknown record, and a caller with no account, give false, the same answer
+/// as another account's record.
+fn owns_every_record(snap: &Snapshot, decl: &Value, store: &records::RecordStore, caller: &str, request: &Map) -> Result<bool, String> {
+    let account = decl.at(&["declaration", "authorization", "account"]).ok_or("no account is declared")?;
+    let (account_type, _) = snap.object_type(account.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
+    let field = account.str_at(&["field"]).ok_or("the account names no field")?;
+    let found = store.find(&account_type, field, caller)?;
+    let Some(account_id) = found else { return Ok(false) };
+    for r in decl.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]) {
+        let input = r.str_at(&["input"]).ok_or("an on_record entry names no input")?;
+        let (object, owner) = snap.object_type(r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?)?;
+        let owner = owner.ok_or("the object type names no owner")?;
+        let Some(id) = request.get(input).and_then(Value::as_str) else { return Ok(false) };
+        match store.get(&object, id) {
+            Some(record) if record.str_at(&[owner.as_str()]) == Some(account_id.as_str()) => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
     // the edge: the public name becomes its address
     let op = *snap.words.get(public).ok_or_else(|| format!("the plan serves no operation {public}"))?;
@@ -515,6 +566,32 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         ran.refused_by = Some(rule);
         ran.says = Some(format!("The request carries {extra}, which this operation does not take."));
         return Ok(ran);
+    }
+
+    // the records: every record the request names belongs to the caller's account (G3). The account
+    // comes from the caller's identity, never from the request.
+    if auth != 0 {
+        let decl = snap.artifact(auth)?;
+        let on = decl.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]);
+        if !on.is_empty() {
+            let rule = format!("{ingress}#on_record");
+            let store = match records::RecordStore::open(places_at.state.join(&ns).join("records.json")) {
+                Ok(s) => s,
+                Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
+            };
+            let ok = match owns_every_record(snap, decl, &store, caller, &request) {
+                Ok(ok) => ok,
+                Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
+            };
+            ran.rules.push((rule.clone(), ok));
+            if !ok {
+                ran.outcome = "refused".into();
+                ran.result_class = class_of("refused");
+                ran.refused_by = Some(rule);
+                ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+                return Ok(ran);
+            }
+        }
     }
 
     let steps = list(workflow, "steps");
@@ -806,4 +883,95 @@ mod tests {
     fn s_(x: &str) -> Value {
         Value::Str(x.to_string())
     }
+
+    // ---------- record authorization (G3) ----------
+
+    const CONTACT: i64 = 100_004;
+
+    /// A snapshot whose one operation names a contact, under an ingress that checks the record.
+    fn guarded(state: &Path) -> (Snapshot, Places) {
+        let rows = [(1, "d::DBWF_W_V0"), (2, "d::DBIN_I_V0"), (3, "d::DBCC_A_V0"), (4, "d::DBTI_T_V0"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
+        let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
+        let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
+        let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
+        let ot = |object: &str, owner: Option<&str>| {
+            let mut d = vec![("object", s(object))];
+            if let Some(o) = owner { d.push(("object_owner", s(o))); }
+            map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(d))])
+        };
+        artifacts.insert("d::DPOT_ACCOUNT_V0".into(), ot("account", None));
+        artifacts.insert("d::DPOT_CONTACT_V0".into(), ot("contact", Some("account")));
+        artifacts.insert("d::DBTI_T_V0".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
+            ("when", s("actor.name != ''")),
+            ("refuses_with", s("Not authorized.")),
+            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT_V0")), ("field", s("sign_in_name"))])),
+            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT_V0"))])])),
+        ]))]))]));
+        let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
+            ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
+        let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
+            ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
+        let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
+        let snap = Snapshot { identity: "x".into(), claimed: "platform::PPNP_X_V0".into(), artifacts, plan, names, words };
+        (snap, Places { modules: state.join("modules"), state: state.to_path_buf() })
+    }
+
+    /// ann holds account 1 and contact 1. bob holds account 2 and contact 2.
+    fn two_accounts(name: &str) -> PathBuf {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-guard-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let mut store = records::RecordStore::open(state.join("d").join("records.json")).unwrap();
+        for cmd in [
+            r#"{"op":"create","record":{"sign_in_name":"ann"},"type":"account"}"#,
+            r#"{"op":"create","record":{"sign_in_name":"bob"},"type":"account"}"#,
+            r#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#,
+            r#"{"op":"create","record":{"account":"2","name":"Dave"},"type":"contact"}"#,
+        ] {
+            pgc_ri2_host::Records::call(&mut store, cmd.as_bytes()).unwrap();
+        }
+        store.commit().unwrap();
+        state
+    }
+
+    fn ask(state: &Path, caller: &str, contact: &str) -> Ran {
+        let (snap, places) = guarded(state);
+        let request = Map(vec![("contact".into(), s(contact))]);
+        run(&snap, &Host::default(), &places, "op", caller, &request, 1_000_000, &HashMap::new()).unwrap()
+    }
+
+    fn refused_before_any_step(r: &Ran) -> bool {
+        r.outcome == "refused" && r.refused_by.as_deref() == Some("d::DBTI_T_V0#on_record") && r.path.is_empty()
+            && r.says.as_deref() == Some("Not authorized.")
+    }
+
+    #[test]
+    fn the_owner_reaches_their_own_record() {
+        let r = ask(&two_accounts("own"), "ann", "1");
+        assert!(r.rules.contains(&("d::DBTI_T_V0#on_record".to_string(), true)));
+        assert!(r.refused_by.is_none(), "the run goes on to its first step");
+    }
+
+    #[test]
+    fn another_accounts_record_is_refused_before_any_step() {
+        assert!(refused_before_any_step(&ask(&two_accounts("other"), "ann", "2")));
+    }
+
+    #[test]
+    fn an_unknown_record_gets_the_same_answer() {
+        assert!(refused_before_any_step(&ask(&two_accounts("unknown"), "ann", "9")));
+    }
+
+    #[test]
+    fn a_caller_with_no_account_is_refused() {
+        assert!(refused_before_any_step(&ask(&two_accounts("nobody"), "carol", "1")));
+    }
+
+    #[test]
+    fn a_plan_that_checks_records_of_no_object_type_is_refused() {
+        let (mut snap, _) = guarded(&two_accounts("plan"));
+        assert!(snap.check_plan().is_ok());
+        snap.artifacts.remove("d::DPOT_CONTACT_V0");
+        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT_V0"));
+    }
+
 }

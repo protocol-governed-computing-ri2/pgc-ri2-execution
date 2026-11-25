@@ -55,7 +55,9 @@ A request runs in a fixed order:
    an unknown address, a route to no step, or a step no route reaches.
 2. **It checks the request.** Every input the intent declares is present, and a field the intent
    never declares is refused.
-3. **The authorization runs first**, when the operation names one.
+3. **The authorization runs first**, when the operation names one. When the ingress names records,
+   the runtime then finds the caller's account by the caller's identity, and refuses unless that
+   account owns every record the request names.
 4. **Each step runs.** A check step evaluates the domain's rules in the condition language. A
    component step runs the module the plan names, under fuel.
 5. **The outcome routes** to the next step, or ends the run.

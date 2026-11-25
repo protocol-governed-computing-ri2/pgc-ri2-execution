@@ -88,6 +88,24 @@ impl RecordStore {
         Ok(())
     }
 
+    /// The record of type `kind` with identifier `id`, as the store holds it now.
+    pub fn get(&self, kind: &str, id: &str) -> Option<Value> {
+        self.table(kind).get(id).cloned()
+    }
+
+    /// The identifier of the one record of type `kind` whose `field` holds `value`. An error when
+    /// more than one does, since the field must then be unique.
+    pub fn find(&self, kind: &str, field: &str, value: &str) -> Result<Option<String>, String> {
+        let hits: Vec<String> = self.table(kind).0.into_iter()
+            .filter(|(_, r)| r.as_map().and_then(|m| m.get(field)).and_then(Value::as_str) == Some(value))
+            .map(|(id, _)| id).collect();
+        match hits.len() {
+            0 => Ok(None),
+            1 => Ok(hits.into_iter().next()),
+            n => Err(format!("{n} {kind} records hold {field} {value:?}, which must be unique")),
+        }
+    }
+
     fn table(&self, kind: &str) -> Map {
         map(map(&self.data).get("records").unwrap_or(&Value::Map(Map::default())))
             .get(kind)
