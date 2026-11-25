@@ -189,7 +189,7 @@ X=$W/pgc-ri2-execution/target/release
 D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
 $X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE_V0.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
-  --planted $K/PLANTED_LOOP.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
+  --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
 $X/serve $B --modules $W/modules --state $W/state --evidence $W/evidence --fuel 100000000
 ```
 
