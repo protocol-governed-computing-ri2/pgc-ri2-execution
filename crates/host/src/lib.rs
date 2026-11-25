@@ -13,9 +13,21 @@
 //! its line number, or -1; `pgc.target_append(ptr, len) -> status` appends one line to the place the
 //! side effect is bound to, and gives 0, or 1 when the place refuses. A transform gets no function
 //! at all. A module that imports anything else fails to start.
+//!
+//! **A record store is reached only through the platform's store module.** The host links one
+//! primitive into that module alone, `pgc.record(ptr, len) -> answer`. It hands the module's command,
+//! canonical JSON, to the store the runtime gives, and writes the store's reply into the module's
+//! memory through its `alloc`. `answer` packs the reply as `run` does. The store stages every write,
+//! and the runtime decides whether the run commits.
+//!
+//! **A domain side effect reaches its records only through that store module.** The host links one
+//! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store module on
+//! the command, under the run's fuel, and writes the module's reply into the side effect's memory.
 
+use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
+use std::rc::Rc;
 use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Linker, Module, Store, TrapCode, ValType};
 
 /// The exports every component carries, with their parameter and result types.
@@ -48,6 +60,13 @@ pub struct Effects {
     pub target_refuses: bool,
 }
 
+/// The door to a domain's records: the platform's store module, and the store the run reaches.
+#[derive(Clone)]
+pub struct Door {
+    pub platform: Component,
+    pub records: Rc<RefCell<dyn Records>>,
+}
+
 /// How one run ended.
 pub enum Run {
     /// The component replied, after using `fuel` units of fuel, including any nested run.
@@ -58,9 +77,17 @@ pub enum Run {
     Trap(String),
 }
 
+/// A record store the platform's store module reaches through `pgc.record`. It answers one
+/// command, as canonical JSON, with one reply. An error stops the module with a trap.
+pub trait Records {
+    fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String>;
+}
+
 #[derive(Default)]
 struct Ctx {
     effects: Option<Effects>,
+    records: Option<Rc<RefCell<dyn Records>>>,
+    door: Option<Door>,
     /// Fuel the platform's effect module used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
@@ -97,7 +124,7 @@ impl Host {
             let entry = read(&caller, at, len)?;
             let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
             let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
-            let ctx = Ctx { effects: Some(effects.clone()), nested: 0 };
+            let ctx = Ctx { effects: Some(effects.clone()), ..Ctx::default() };
             match run_on(&platform_linker(&engine), ctx, &effects.platform, &entry, left) {
                 Run::Reply { bytes, fuel } => {
                     caller.data_mut().nested += fuel;
@@ -117,8 +144,63 @@ impl Host {
         if let Err(e) = wired {
             return Run::Trap(e.to_string());
         }
-        run_on(&linker, Ctx { effects: Some(effects.clone()), nested: 0 }, component, request, fuel)
+        run_on(&linker, Ctx { effects: Some(effects.clone()), ..Ctx::default() }, component, request, fuel)
     }
+
+    /// Run the platform's store module once on `request`, with `fuel` units of fuel. The module
+    /// reaches `records` through `pgc.record`, and nothing else.
+    pub fn run_store(&self, component: &Component, request: &[u8], fuel: u64, records: Rc<RefCell<dyn Records>>) -> Run {
+        run_on(&store_linker(&self.engine), Ctx { records: Some(records), ..Ctx::default() }, component, request, fuel)
+    }
+
+    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
+    /// platform's store module. The side effect reaches the records only through `door`.
+    pub fn run_with_store(&self, component: &Component, request: &[u8], fuel: u64, door: &Door) -> Run {
+        let mut linker = Linker::new(&self.engine);
+        let engine = self.engine.clone();
+        let wired = linker.func_wrap("pgc", "store_records", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let command = read(&caller, at, len)?;
+            let door = caller.data().door.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
+            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+            let ctx = Ctx { records: Some(door.records.clone()), ..Ctx::default() };
+            match run_on(&store_linker(&engine), ctx, &door.platform, &command, left) {
+                Run::Reply { bytes, fuel } => {
+                    caller.data_mut().nested += fuel;
+                    give(&mut caller, &bytes)
+                }
+                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
+                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's store module stopped: {e}"))),
+            }
+        });
+        if let Err(e) = wired {
+            return Run::Trap(e.to_string());
+        }
+        run_on(&linker, Ctx { door: Some(door.clone()), ..Ctx::default() }, component, request, fuel)
+    }
+}
+
+/// The linker for the platform's store module: `pgc.record`, and nothing else.
+fn store_linker(engine: &Engine) -> Linker<Ctx> {
+    let mut linker = Linker::new(engine);
+    linker
+        .func_wrap("pgc", "record", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let command = read(&caller, at, len)?;
+            let records = caller.data().records.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
+            let reply = records.borrow_mut().call(&command).map_err(|e| wasmi::Error::new(format!("the record store refused: {e}")))?;
+            give(&mut caller, &reply)
+        })
+        .expect("one primitive");
+    linker
+}
+
+/// Write `bytes` into the calling module's memory, through its `alloc`, and give the packed answer.
+fn give(caller: &mut Caller<'_, Ctx>, bytes: &[u8]) -> Result<u64, wasmi::Error> {
+    let n = u32::try_from(bytes.len()).map_err(|_| wasmi::Error::new("the reply is too long"))?;
+    let alloc = caller.get_export("alloc").and_then(Extern::into_func).ok_or_else(|| wasmi::Error::new("no alloc export"))?;
+    let at = alloc.typed::<u32, u32>(&*caller)?.call(&mut *caller, n)?;
+    let memory = caller.get_export("memory").and_then(Extern::into_memory).ok_or_else(|| wasmi::Error::new("no memory export"))?;
+    memory.write(&mut *caller, at as usize, bytes)?;
+    Ok(((at as u64) << 32) | n as u64)
 }
 
 /// The linker for the platform's effect module: its two primitives, and nothing else.

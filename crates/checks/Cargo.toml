@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "run-cases"
 path = "src/run_cases.rs"
 
+[[bin]]
+name = "check-store"
+path = "src/check_store.rs"
+
 [dependencies]
 # Declared need: the host that loads and runs the component under fuel.
 pgc-ri2-host = { path = "../host" }

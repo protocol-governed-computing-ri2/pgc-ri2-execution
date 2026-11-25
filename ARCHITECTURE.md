@@ -55,7 +55,9 @@ A request runs in a fixed order:
    an unknown address, a route to no step, or a step no route reaches.
 2. **It checks the request.** Every input the intent declares is present, and a field the intent
    never declares is refused.
-3. **The authorization runs first**, when the operation names one.
+3. **The authorization runs first**, when the operation names one. When the ingress names records,
+   the runtime then finds the caller's account by the caller's identity, and refuses unless that
+   account owns every record the request names.
 4. **Each step runs.** A check step evaluates the domain's rules in the condition language. A
    component step runs the module the plan names, under fuel.
 5. **The outcome routes** to the next step, or ends the run.
@@ -77,6 +79,64 @@ domain side effect, `pgc.mutate_external`, and that function runs the platform's
 the effect module gets the two primitives that write: one appends to the intents-and-receipts log,
 and one appends to the place the side effect is bound to. A transform gets no function at all. A
 module that imports anything else fails to start.
+
+**A record store is reached only through the platform's store module.** The host links one
+primitive, `pgc.record`, into that module alone. The runtime's record store (`crates/runtime/src/records.rs`)
+answers each command and stages every write. A run's writes commit whole, by a new file renamed over
+the old one, or not at all. The store assigns identifiers from a counter it keeps, so a replay
+assigns the same ones.
+
+**A domain side effect reaches its records only through that store module.** The host links one
+function into it, `pgc.store_records`, which runs the store module under the same fuel. The runtime
+gives every run one scope over the domain's store, `state/<domain>/records.json`:
+
+- **The caller's name finds the account.** A caller with no account is refused, unless the
+  ingress admits one because the operation creates the account.
+- **The platform writes ownership.** A new account takes the caller's name. A new owned record takes
+  the caller's account. A module never names either.
+- **The caller reaches only their own records.** Another account's record reads as `not_found`, and
+  a list leaves it out.
+- **A module writes only the types and fields the domain declares.** Anything else stops the run.
+- **A run makes only the changes its operation declares (K2, K5).** The runtime grants each create,
+  update and remove that the intent's `affects` names. An object type changes by its declared
+  transition, and a link type as the intent `adds` or `ends` it. Any other write stops the run, so
+  an operation that declares no change only reads.
+- **The store keeps every declared rule when it commits.** Before the commit, the runtime checks the
+  whole store: each required field holds a value, each unique field is unique within its owner or
+  the service, and each link joins two records that exist. A breach stops the run. Its message names
+  no value.
+- **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
+  nothing.
+- **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
+  store's digest before and after it. A store whose digest is neither stops the run before any step,
+  so a store changed outside the runtime never runs.
+
+**The runtime keeps a domain's request log (C-5, platform C13),** when the domain profile names a
+`request_log`. At the end of every run that reached the domain, it appends one entry to the log in
+the domain's store. The entry names the caller's account, the operation, how the run ended, each
+decision, the records the run changed by their identifiers, and the request by its digest. A run
+that ends in a declared outcome commits its changes with its entry. Any other run discards its
+changes and commits only the entry. A request refused before the domain runs leaves no entry. A
+module reads the caller's own entries, newest first, through the door's `log` command.
+
+**The execution record holds no content (C-5).** It names the caller and each request entry as a
+captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
+checker that knows a value can match two requests. `run-cases` checks every record a webmail case
+writes: it names each entry by digest, and holds no value the requests sent and no caller's name.
+
+A store side effect's component check runs each input set on a scratch store that holds the set's
+`store`, for the set's `caller`, in the same scope and under the same grant. The store must then hold
+exactly the set's `after`.
+
+**Every check record fits the determination record's shape (EV-3).** A component check or a run of
+the run cases is `admitted` when every check or case holds, and `refused_by_rule` otherwise. Each
+run case is the rule `case_<n>`. A component check writes the detail of each run to its own file in
+the evidence folder, named by its digest, and its record lists those digests as captured inputs
+(`3e` §5.3). A `run_cases` record lists the digest of each execution record's determinative part.
+
+`run-cases` takes any number of planted modules. Each planted file names the case it kills, and the
+text the failure must show (`fails_with`), so the runtime's own refusal catches the defect.
+`tools/tests/plant_module.py` makes each planted module from the generated one, by one exact edit.
 
 ## 5. Six checks before a binding
 
@@ -102,7 +162,11 @@ catch it.
 - **the host:** loading, linking and running a module under fuel;
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
-- **the web edge:** one form per operation, on this host only.
+- **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
+  records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
+  alone. It runs each view, an operation that finds the caller's account, takes no input and only
+  reads, and shows what it gives as a table. Every other operation is a form that carries the
+  caller's name. The page reaches the records only through declared operations.
 
 **It never:**
 
@@ -148,6 +212,7 @@ crates/
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
+                 binary check-store: the platform's store module, end to end
     http/        binary serve: the web edge on 127.0.0.1
 ```
 
