@@ -16,6 +16,10 @@
 //! changes. A planted file that names `kills` runs that case again with the planted module, and the
 //! case must then fail.
 //!
+//! **Every execution record of such a case holds no content (C-5).** Its `captured_inputs` name the
+//! caller and each entry sent by digest, and its bytes hold no value the requests sent and no
+//! caller's name.
+//!
 //! It writes one `run_cases` record, named by its digest: the cases file by its sha256, the
 //! snapshot, each case's result, and the digest of each execution record's determinative part. Its
 //! observational part lists the file of each execution record, because those names hold the run's
@@ -24,7 +28,7 @@
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{reconcile, serve, Places, Snapshot};
+use pgc_ri2_runtime::{captured_input, reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -284,6 +288,49 @@ fn diff(before: &Map, after: &Map) -> Vec<(String, String, String, Map)> {
     out
 }
 
+/// What an execution record shows of content: each value the run was sent, or the caller's name,
+/// that its bytes hold, and each entry its `captured_inputs` fail to name by digest.
+fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
+    let bytes = std::fs::read(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut wrong: Vec<String> = values.iter().filter(|v| text.contains(v.as_str())).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
+    let parsed = from_canonical(&bytes).map_err(|r| r.0)?;
+    let captured: Vec<&str> = parsed.at(&["determinative", "captured_inputs"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+    let mut want = vec![captured_input("caller", &Value::Str(caller.to_string()))?];
+    for (k, v) in &sent.0 {
+        want.push(captured_input(k, v)?);
+    }
+    for d in &want {
+        if !captured.contains(&d.as_str()) {
+            wrong.push(format!("record {} names an entry it was sent by no digest", &record[..12]));
+        }
+    }
+    if captured.len() != 1 + ran.request.0.len() {
+        wrong.push(format!("record {} captures {} inputs, and the run read {}", &record[..12], captured.len(), 1 + ran.request.0.len()));
+    }
+    Ok(wrong)
+}
+
+/// The values a case sends that are content: every entry that is no record identifier, and every
+/// caller's name. Blank and very short values say nothing, so the check skips them.
+fn content_of(case: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut add = |v: &str| {
+        let t = v.trim();
+        if t.len() >= 3 && !t.starts_with('@') && !out.iter().any(|o| o == t) {
+            out.push(t.to_string());
+        }
+    };
+    add(case.str_at(&["caller"]).unwrap_or(""));
+    for r in std::iter::once(case).chain(case.get("given").map(Value::list).unwrap_or(&[]).iter()) {
+        add(r.str_at(&["caller"]).unwrap_or(""));
+        for (_, v) in &r.get("request").and_then(Value::as_map).cloned().unwrap_or_default().0 {
+            add(v.as_str().unwrap_or(""));
+        }
+    }
+    out
+}
+
 /// Run one case of a domain that keeps records: its earlier requests, its request, and the check of
 /// what it changed. Gives what went wrong, and the case's execution record.
 #[allow(clippy::too_many_arguments)]
@@ -297,12 +344,15 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     let places = Places { modules: modules.to_path_buf(), state: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
+    let content = content_of(case);
     let strings = |v: Option<&Value>, ids: &HashMap<String, String>| -> Map {
         Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_))).collect())
     };
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
         let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
-        let (ran, _) = serve(snap, host, &places, evidence, public, caller, &strings(g.get("request"), &ids), fuel, &HashMap::new())?;
+        let sent = strings(g.get("request"), &ids);
+        let (ran, given_record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
+        wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
         let want = g.str_at(&["expect"]).unwrap_or("");
         if ran.outcome != want {
             wrong.push(format!("earlier request {} ({public} by {caller}) ends in {}, and expects {want}", i + 1, ran.outcome));
@@ -317,7 +367,9 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     }
     let before = records(&state, domain)?;
     let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
-    let (ran, record) = serve(snap, host, &places, evidence, public, caller, &strings(case.get("request"), &ids), fuel, overrides)?;
+    let sent = strings(case.get("request"), &ids);
+    let (ran, record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
+    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
     let after = records(&state, domain)?;
     let _ = std::fs::remove_dir_all(&state);
     let want = expect.str_at(&["outcome"]).unwrap_or("");

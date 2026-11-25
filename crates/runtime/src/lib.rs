@@ -30,6 +30,10 @@
 //!   fuel where its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a
 //!   step with no module, or a rule that faults. The run still writes a full record (EV-3).
 //!
+//! **The record holds no content (C-5).** It keeps each request entry, and the caller, as a captured
+//! input named by its digest, [`captured_input`], and never writes the value. A checker that knows a
+//! value can match it; a reader of the record learns nothing from it (EV-18).
+//!
 //! Before any run, the runtime reconciles every intent that has no receipt. Each run writes two
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
@@ -113,6 +117,8 @@ pub struct Ran {
     /// Every artifact the run read its rules or its steps from.
     pub closure: BTreeSet<String>,
     pub request_digest: String,
+    /// The request as the run read it: every declared input, an empty one as empty text.
+    pub request: Map,
     /// The digest of the operation, the caller and the request together.
     pub interaction_digest: String,
 }
@@ -614,7 +620,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
-        request_digest, interaction_digest };
+        request_digest, interaction_digest, request: request.clone() };
 
     // the authorization, before the entries
     let auth = int(entry.get("authorization"));
@@ -843,6 +849,12 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     Ok(stop(ran, None, "the workflow did not end".into()))
 }
 
+/// The identity of one captured input: the digest of its name and its value. The record names the
+/// input by this identity and never holds the value (C-5, EV-18).
+pub fn captured_input(input: &str, value: &Value) -> Result<String, String> {
+    Ok(digest(&canonical_value(&map(vec![("input", s(input)), ("value", value.clone())])).map_err(|r| r.0)?))
+}
+
 /// Run one request end to end: debug log, the run, and its execution record. Gives the run and
 /// the record's identity. Every run writes a record, whether it ends, is refused or stops.
 #[allow(clippy::too_many_arguments)]
@@ -880,6 +892,11 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
         (None, _) => format!("ended:{}:{}", ran.outcome, ran.result_class),
     };
     let closure = ran.closure.iter().map(|e| map(vec![("element", s(e)), ("authority", s(&snap.authority(e)))])).collect();
+    // every entry the run read, and the caller, by digest; never by value
+    let mut captured = vec![s(&captured_input("caller", &s(caller))?)];
+    for (k, v) in &ran.request.0 {
+        captured.push(s(&captured_input(k, v)?));
+    }
     let record = map(vec![
         ("determinative", map(vec![
             ("record_type", s("execution")),
@@ -891,7 +908,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("rules_supplied", Value::List(ran.rules.iter().map(|(r, _)| s(r)).collect())),
             ("results", Value::List(results)),
             ("resulting_state", s(&resulting_state)),
-            ("captured_inputs", Value::List(Vec::new())),
+            ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
         ])),
         ("observational", map(vec![

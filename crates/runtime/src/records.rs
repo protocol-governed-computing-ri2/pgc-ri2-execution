@@ -114,7 +114,8 @@ impl RecordStore {
         match hits.len() {
             0 => Ok(None),
             1 => Ok(hits.into_iter().next()),
-            n => Err(format!("{n} {kind} records hold {field} {value:?}, which must be unique")),
+            // the value may be content, so the message leaves it out (C-5)
+            n => Err(format!("{n} {kind} records hold one {field}, which must be unique")),
         }
     }
 

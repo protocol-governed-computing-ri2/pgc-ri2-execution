@@ -100,6 +100,11 @@ gives every run one scope over the domain's store, `state/<domain>/records.json`
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
 
+**The execution record holds no content (C-5).** It names the caller and each request entry as a
+captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
+checker that knows a value can match two requests. `run-cases` checks every record a webmail case
+writes: it names each entry by digest, and holds no value the requests sent and no caller's name.
+
 A store side effect's component check runs each input set on a scratch store that holds the set's
 `store`, for the set's `caller`, in the same scope. The store must then hold exactly the set's `after`.
 
