@@ -4,8 +4,13 @@
 //!
 //! A transform runs every run case that reaches it: a case reaches it when no rule stops it first
 //! (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
-//! stores, through the platform's effect module (D23). The run cases will reach a side effect
-//! through the workflow's step inputs (D24).
+//! stores, through the platform capability that serves its import (D23):
+//!
+//! - **through the effect module** (`mutate_external`), against a scratch log and place;
+//! - **through the store module** (`store_records`), against a scratch record store that holds the
+//!   set's `store`, for the set's `caller`, in the scope a run gives that caller. The run commits when
+//!   its reply names a declared outcome, and the store must then hold exactly the set's `after`. A set
+//!   that names `outputs` must get exactly those outputs.
 //!
 //! The six checks:
 //!
@@ -15,14 +20,17 @@
 //! | imports | The module imports only what its declaration names, each as `pgc.<name>`. `none` allows nothing |
 //! | budget | Every run replies before its fuel runs out |
 //! | determinism | A deterministic component gives identical bytes, and writes identical lines, when run twice on one request |
-//! | cases | Every run gives the outcome its case or input set expects. A side effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated` |
-//! | identity | The record names the module by its digest, a planted module differs from it, and the platform's effect module is the one its `PBCS` binds |
+//! | cases | Every run gives the outcome its case or input set expects. An effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated`. A store side effect leaves exactly the store its set expects |
+//! | identity | The record names the module by its digest, a planted module differs from it, and the platform's module is the one its `PBCS` binds |
 
 mod json;
 
-use pgc_ri2_host::{Component, Effects, Host, Run};
+use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run};
+use pgc_ri2_runtime::{scope_for, Snapshot};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: check-component <snapshot> <workflow> <component> <module.wasm> <cases.json> \
@@ -149,6 +157,7 @@ fn holds(value: &Value, declared: &Value) -> bool {
         Some("number") => matches!(v, Value::Int(_)),
         Some("text") => matches!(v, Value::Str(_)),
         Some("yes_no") => matches!(v, Value::Bool(_)),
+        Some("mapping") => matches!(v, Value::Map(_)),
         _ => false,
     };
     match declared.str_at(&["holds"]) {
@@ -271,11 +280,13 @@ fn check() -> Result<bool, String> {
         }
         None => None,
     };
+    let mut serves = String::new();
     let platform = match &a.platform {
         Some((identity, wasm)) => {
             let bytes = read_file(wasm)?;
             let (_, pbcs) = artifact(&a.snapshot, identity)?;
             let bound = pbcs.str_at(&["declaration", "binding", "component"]).unwrap_or("").to_string();
+            serves = pbcs.str_at(&["declaration", "serves"]).unwrap_or("").to_string();
             Some((digest(&bytes), host.load(&bytes).map_err(|e| format!("{}: {e}", wasm.display()))?, identity.clone(), bound))
         }
         None => None,
@@ -304,16 +315,19 @@ fn check() -> Result<bool, String> {
     }
     if let Some((d, p, identity, bound)) = &platform {
         for v in p.interface() {
-            found.add("interface", format!("the platform's effect module {v}"));
+            found.add("interface", format!("the platform's module {v}"));
         }
         if d != bound {
-            found.add("identity", format!("the platform's effect module is {d}, and {identity} binds {bound}"));
+            found.add("identity", format!("the platform's module is {d}, and {identity} binds {bound}"));
         }
     }
 
     let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
-    let (ran, of) = if side_effect {
+    let (ran, of) = if side_effect && serves == "store_records" {
+        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
+        store_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
+    } else if side_effect {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
         if sets.str_at(&["component"]) != Some(a.component.as_str()) {
@@ -465,11 +479,86 @@ fn check() -> Result<bool, String> {
     println!("{}: {} of {} checks hold; {ran} of {of} {what} ran",
         a.component, CHECKS.iter().filter(|c| !found.0.iter().any(|(k, _)| k == *c)).count(), CHECKS.len());
     if let Some((d, _, identity, _)) = &platform {
-        println!("platform effect module {d} ({identity})");
+        println!("platform module {d} ({identity})");
     }
     println!("module {module_digest}: {}", if passed { "passed, bindable" } else { "failed, not bindable" });
     println!("record {id}");
     Ok(passed)
+}
+
+/// Run a store side effect's input sets, each twice on a fresh scratch store that holds the set's
+/// `store`, in the scope a run gives the set's `caller`. Gives how many sets ran, of how many.
+#[allow(clippy::too_many_arguments)]
+fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component, platform_digest: &str, module_digest: &str,
+    outcomes: &[Value], deterministic: bool, found: &mut Found, captured: &mut Vec<Value>) -> Result<(usize, usize), String> {
+    let snap = Snapshot::open(&a.snapshot)?;
+    let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
+    if sets.str_at(&["component"]) != Some(a.component.as_str()) {
+        return Err(format!("the input sets are for {}, not {}", sets.str_at(&["component"]).unwrap_or("nothing"), a.component));
+    }
+    let sets = sets.get("input_sets").map(Value::list).unwrap_or(&[]).to_vec();
+    let declared = |o: &str| outcomes.iter().any(|d| d.str_at(&["outcome"]) == Some(o));
+    let mut ran = 0;
+    for set in &sets {
+        let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
+        let caller = set.str_at(&["caller"]).ok_or_else(|| format!("{name}: names no caller"))?;
+        let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
+        let before = match set.get("store") {
+            Some(v) => Some(canonical_value(v).map_err(|r| format!("{name}: {}", r.0))?),
+            None => None,
+        };
+        let after = canonical_value(set.get("after").ok_or_else(|| format!("{name}: names no store after"))?).map_err(|r| format!("{name}: {}", r.0))?;
+        let mut runs = Vec::new();
+        for _ in 0..2 {
+            let dir = scratch()?;
+            let path = dir.join("records.json");
+            if let Some(b) = &before {
+                std::fs::write(&path, b).map_err(|e| e.to_string())?;
+            }
+            let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller)?));
+            let records: Rc<RefCell<dyn Records>> = scope.clone();
+            let run = host.run_with_store(component, &request, a.fuel, &Door { platform: platform.clone(), records });
+            if let Run::Reply { bytes, .. } = &run {
+                if from_canonical(bytes).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).is_some_and(|o| declared(&o)) {
+                    scope.borrow_mut().store.commit()?;
+                }
+            }
+            runs.push((run, std::fs::read(&path).unwrap_or_default()));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let (second, second_store) = runs.pop().unwrap();
+        let (first, first_store) = runs.pop().unwrap();
+        let Some((reply, fuel)) = replied(found, &name, first, a.fuel) else { continue };
+        ran += 1;
+        if deterministic && (!matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) || second_store != first_store) {
+            found.add("determinism", format!("{name}: a second run gave different bytes or left a different store"));
+        }
+        captured.push(map(vec![
+            ("input_set", s(&name)),
+            ("module", s(module_digest)),
+            ("platform", s(platform_digest)),
+            ("request", s(&digest(&request))),
+            ("store", s(&digest(before.as_deref().unwrap_or_default()))),
+            ("reply", s(&digest(&reply))),
+            ("after", s(&digest(&first_store))),
+            ("fuel", Value::Int(fuel as i64)),
+        ]));
+        let Some((outcome, outputs)) = judge_reply(found, &name, &reply, outcomes) else { continue };
+        let expected = set.str_at(&["expect"]).unwrap_or("");
+        if outcome != expected {
+            found.add("cases", format!("{name}: expects `{expected}`, the component gave `{outcome}`"));
+        }
+        if let Some(want) = set.get("outputs") {
+            if canonical_value(want).ok() != canonical_value(&Value::Map(outputs)).ok() {
+                found.add("cases", format!("{name}: the outputs differ from the ones the set expects"));
+            }
+        }
+        if first_store != after {
+            found.add("cases", format!("{name}: the store after the run differs from the one the set expects: {}", String::from_utf8_lossy(&first_store)));
+        }
+        println!("{name}: {outcome}, {fuel} fuel");
+    }
+    Ok((ran, sets.len()))
 }
 
 /// The current time in UTC, as `YYYY-MM-DDTHH:MM:SSZ`. An observational field, so nothing reads it.

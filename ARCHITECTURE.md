@@ -86,6 +86,23 @@ answers each command and stages every write. A run's writes commit whole, by a n
 the old one, or not at all. The store assigns identifiers from a counter it keeps, so a replay
 assigns the same ones.
 
+**A domain side effect reaches its records only through that store module.** The host links one
+function into it, `pgc.store_records`, which runs the store module under the same fuel. The runtime
+gives every run one scope over the domain's store, `state/<domain>/records.json`:
+
+- **The caller's name finds the account.** A caller with no account is refused, unless the
+  ingress admits one because the operation creates the account.
+- **The platform writes ownership.** A new account takes the caller's name. A new owned record takes
+  the caller's account. A module never names either.
+- **The caller reaches only their own records.** Another account's record reads as `not_found`, and
+  a list leaves it out.
+- **A module writes only the types and fields the domain declares.** Anything else stops the run.
+- **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
+  nothing.
+
+A store side effect's component check runs each input set on a scratch store that holds the set's
+`store`, for the set's `caller`, in the same scope. The store must then hold exactly the set's `after`.
+
 ## 5. Six checks before a binding
 
 `check-component` runs one component against its declaration in a sealed snapshot, and writes one

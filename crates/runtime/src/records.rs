@@ -22,9 +22,21 @@
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
 //!
 //! A malformed command is an error, which stops the module with a trap.
+//!
+//! **A run reaches the store only through a [`Scope`],** which the runtime builds from the domain's
+//! declared object and link types and the caller's account:
+//!
+//! - **It knows only the declared types and fields.** A command that names another type, or writes a
+//!   field its type does not declare, is an error.
+//! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
+//!   A new owned record takes the caller's account in its owner field. A module never names either.
+//! - **The caller reaches only their own records.** A record another account owns reads as
+//!   `not_found`, and a list leaves it out. A link is reachable when the records at both its ends
+//!   are. A command that creates a link to a record the caller cannot reach is an error.
 
 use pgc_ri2_host::Records;
 use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub struct RecordStore {
@@ -202,6 +214,126 @@ impl RecordStore {
     }
 }
 
+/// What the domain declares about one record type.
+#[derive(Clone, Default)]
+pub struct RecordType {
+    /// Every field a record of the type may hold.
+    pub fields: Vec<String>,
+    /// The field that names the owning account, for an owned type.
+    pub owner: Option<String>,
+    /// For a link: the record types at its two ends. Each end's field is named after its type.
+    pub ends: Option<(String, String)>,
+}
+
+/// A run's view of the store: the caller's records, and only the declared types and fields.
+pub struct Scope {
+    pub store: RecordStore,
+    types: HashMap<String, RecordType>,
+    /// The account type, and the field that holds the caller's name.
+    account: Option<(String, String)>,
+    caller: String,
+    /// The caller's account, once it exists.
+    pub account_id: Option<String>,
+}
+
+impl Scope {
+    /// Scope `store` to `caller`, finding the caller's account when `account` is declared.
+    pub fn new(store: RecordStore, types: HashMap<String, RecordType>, account: Option<(String, String)>, caller: &str) -> Result<Scope, String> {
+        let account_id = match &account {
+            Some((kind, field)) => store.find(kind, field, caller)?,
+            None => None,
+        };
+        Ok(Scope { store, types, account, caller: caller.to_string(), account_id })
+    }
+
+    /// True when the caller may reach the record of type `kind` and identifier `id`.
+    pub fn reaches_record(&self, kind: &str, id: &str) -> bool {
+        self.reaches(kind, id)
+    }
+
+    fn reaches(&self, kind: &str, id: &str) -> bool {
+        let Some(t) = self.types.get(kind) else { return false };
+        let Some(record) = self.store.get(kind, id) else { return false };
+        if let Some((a, b)) = &t.ends {
+            return [a, b].iter().all(|end| record.str_at(&[end.as_str()]).is_some_and(|e| self.reaches(end, e)));
+        }
+        if let Some(owner) = &t.owner {
+            return record.str_at(&[owner.as_str()]).is_some() && record.str_at(&[owner.as_str()]) == self.account_id.as_deref();
+        }
+        match &self.account {
+            Some((a, field)) if a == kind => record.str_at(&[field.as_str()]) == Some(self.caller.as_str()),
+            _ => true,
+        }
+    }
+
+    fn scoped(&mut self, cmd: &Map) -> Result<Value, String> {
+        let op = text(cmd, "op")?.to_string();
+        let kind = text(cmd, "type")?.to_string();
+        let t = self.types.get(&kind).cloned().ok_or_else(|| format!("the domain declares no record type `{kind}`"))?;
+        let mut cmd = cmd.clone();
+        if let Some(record) = cmd.get("record").and_then(Value::as_map) {
+            if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
+                return Err(format!("`{kind}` declares no field `{f}`"));
+            }
+            let platform_writes = [t.owner.as_deref(), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
+            if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
+                return Err(format!("a module writes `{kind}.{f}`, which only the platform writes"));
+            }
+        }
+        let not_found = || Ok(reply("not_found", vec![]));
+        match op.as_str() {
+            "create" => {
+                let mut record = cmd.get("record").and_then(Value::as_map).cloned().ok_or("create needs a `record` mapping")?;
+                if let Some(owner) = &t.owner {
+                    let id = self.account_id.clone().ok_or("the caller has no account, so no record can be owned")?;
+                    record.insert(owner.clone(), Value::Str(id));
+                }
+                if let Some((a, field)) = self.account.clone().filter(|(a, _)| *a == kind) {
+                    if let Some(id) = self.store.find(&a, &field, &self.caller)? {
+                        return Ok(reply("exists", vec![("id", Value::Str(id))]));
+                    }
+                    record.insert(field, Value::Str(self.caller.clone()));
+                }
+                if let Some((a, b)) = &t.ends {
+                    for end in [a, b] {
+                        let id = record.get(end).and_then(Value::as_str).ok_or_else(|| format!("a `{kind}` link names no `{end}`"))?;
+                        if !self.reaches(end, id) {
+                            return Err(format!("a `{kind}` link names the `{end}` {id}, which the caller cannot reach"));
+                        }
+                    }
+                }
+                cmd.insert("record".into(), Value::Map(record));
+                let out = self.store.command(&Value::Map(cmd))?;
+                if self.account.as_ref().is_some_and(|(a, _)| *a == kind) && out.str_at(&["outcome"]) == Some("created") {
+                    self.account_id = out.str_at(&["outputs", "id"]).map(String::from);
+                }
+                Ok(out)
+            }
+            "read" | "update" | "remove" => {
+                if !self.reaches(&kind, text(&cmd, "id")?) {
+                    return not_found();
+                }
+                self.store.command(&Value::Map(cmd))
+            }
+            "list" => {
+                let out = self.store.command(&Value::Map(cmd))?;
+                let rows = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter()
+                    .filter(|r| r.str_at(&["id"]).is_some_and(|id| self.reaches(&kind, id))).cloned().collect();
+                Ok(reply("listed", vec![("records", Value::List(rows))]))
+            }
+            other => Err(format!("unknown op `{other}`")),
+        }
+    }
+}
+
+impl Records for Scope {
+    fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
+        let cmd = from_canonical(command).map_err(|e| format!("the command is not canonical JSON: {}", e.0))?;
+        let out = self.scoped(cmd.as_map().ok_or("the command is not a mapping")?)?;
+        canonical_value(&out).map_err(|e| e.0)
+    }
+}
+
 impl Records for RecordStore {
     fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         let cmd = from_canonical(command).map_err(|e| format!("the command is not canonical JSON: {}", e.0))?;
@@ -303,5 +435,75 @@ mod tests {
         assert!(s.call(br#"{"op":"drop","type":"contact"}"#).is_err());
         assert!(s.call(br#"{"op":"read"}"#).is_err());
         assert!(s.call(b"not json").is_err());
+    }
+
+    // ---------- the run's scope ----------
+
+    fn types() -> HashMap<String, RecordType> {
+        let t = |fields: &[&str], owner: Option<&str>, ends: Option<(&str, &str)>| RecordType {
+            fields: fields.iter().map(|f| f.to_string()).collect(),
+            owner: owner.map(String::from),
+            ends: ends.map(|(a, b)| (a.to_string(), b.to_string())),
+        };
+        HashMap::from([
+            ("account".to_string(), t(&["sign_in_name"], None, None)),
+            ("contact".to_string(), t(&["account", "contact_name"], Some("account"), None)),
+            ("group".to_string(), t(&["account", "group_name"], Some("account"), None)),
+            ("group_membership".to_string(), t(&["contact", "group"], None, Some(("contact", "group")))),
+        ])
+    }
+
+    fn scope(path: &PathBuf, caller: &str) -> Scope {
+        Scope::new(RecordStore::open(path.clone()).unwrap(), types(), Some(("account".into(), "sign_in_name".into())), caller).unwrap()
+    }
+
+    fn sc(s: &mut Scope, cmd: &str) -> Result<String, String> {
+        s.call(cmd.as_bytes()).map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// ann signs in and adds Carol; bob signs in and adds Dave.
+    fn two_people(name: &str) -> PathBuf {
+        let path = tmp(name);
+        for (who, contact) in [("ann", "Carol"), ("bob", "Dave")] {
+            let mut s = scope(&path, who);
+            sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).unwrap();
+            sc(&mut s, &format!(r#"{{"op":"create","record":{{"contact_name":"{contact}"}},"type":"contact"}}"#)).unwrap();
+            s.store.commit().unwrap();
+        }
+        path
+    }
+
+    #[test]
+    fn the_platform_writes_the_owner_and_the_sign_in_name() {
+        let path = two_people("stamp");
+        let s = RecordStore::open(path).unwrap();
+        assert_eq!(s.get("account", "2").unwrap().str_at(&["sign_in_name"]), Some("bob"));
+        assert_eq!(s.get("contact", "2").unwrap().str_at(&["account"]), Some("2"));
+    }
+
+    #[test]
+    fn a_second_sign_in_reaches_the_same_account() {
+        let path = two_people("again");
+        let mut s = scope(&path, "ann");
+        assert_eq!(s.account_id.as_deref(), Some("1"));
+        assert_eq!(sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).unwrap(), r#"{"outcome":"exists","outputs":{"id":"1"}}"#);
+    }
+
+    #[test]
+    fn another_accounts_record_is_out_of_reach() {
+        let mut s = scope(&two_people("reach"), "ann");
+        assert_eq!(sc(&mut s, r#"{"id":"2","op":"read","type":"contact"}"#).unwrap(), r#"{"outcome":"not_found","outputs":{}}"#);
+        assert_eq!(sc(&mut s, r#"{"id":"2","op":"remove","type":"contact"}"#).unwrap(), r#"{"outcome":"not_found","outputs":{}}"#);
+        let listed = sc(&mut s, r#"{"op":"list","type":"contact","where":{}}"#).unwrap();
+        assert!(listed.contains("Carol") && !listed.contains("Dave"));
+        assert!(sc(&mut s, r#"{"id":"1/2","op":"create","record":{"contact":"2","group":"1"},"type":"group_membership"}"#).is_err());
+    }
+
+    #[test]
+    fn a_module_writes_only_declared_fields_and_never_the_owner() {
+        let mut s = scope(&two_people("fields"), "ann");
+        assert!(sc(&mut s, r#"{"op":"create","record":{"contact_name":"X","phone":"1"},"type":"contact"}"#).is_err());
+        assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"account":"2"},"type":"contact"}"#).is_err());
+        assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"invoice"}"#).is_err());
     }
 }
