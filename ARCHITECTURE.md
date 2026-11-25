@@ -184,11 +184,11 @@ run every run case, and serve the web edge:
 
 ```sh
 W=~/protocol-governed-computing-ri2
-B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BINDING_V0"' $W/snapshots/*/root.json)))
+B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BINDING"' $W/snapshots/*/root.json)))
 X=$W/pgc-ri2-execution/target/release
 D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
-$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE_V0.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
+$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
   --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
 $X/serve $B --modules $W/modules --state $W/state --evidence $W/evidence --fuel 100000000
 ```

@@ -1067,11 +1067,11 @@ mod tests {
     const OP: i64 = 100_003;
 
     fn snap(plan: Value) -> Snapshot {
-        let rows = [(1, "d::DBWF_W_V0"), (2, "d::DBIN_I_V0"), (3, "d::DBCC_A_V0"), (4, "d::DBTI_T_V0"), (5, "d::DBCC_B_V0"), (DONE, "done"), (GO, "go"), (OP, "op")];
+        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
-        Snapshot { identity: "x".into(), claimed: "platform::PPNP_X_V0".into(), artifacts, plan, names, words }
+        Snapshot { identity: "x".into(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words }
     }
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
@@ -1151,7 +1151,7 @@ mod tests {
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W_V0"), (2, "d::DBIN_I_V0"), (3, "d::DBCC_A_V0"), (4, "d::DBTI_T_V0"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
+        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -1160,20 +1160,20 @@ mod tests {
             if let Some(o) = owner { d.push(("object_owner", s(o))); }
             map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(d))])
         };
-        artifacts.insert("d::DPOT_ACCOUNT_V0".into(), ot("account", None));
-        artifacts.insert("d::DPOT_CONTACT_V0".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DBTI_T_V0".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
+        artifacts.insert("d::DPOT_ACCOUNT".into(), ot("account", None));
+        artifacts.insert("d::DPOT_CONTACT".into(), ot("contact", Some("account")));
+        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
             ("when", s("actor.name != ''")),
             ("refuses_with", s("Not authorized.")),
-            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT_V0")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
-            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT_V0"))])])),
+            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
+            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT"))])])),
         ]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
         let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
             ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
-        let snap = Snapshot { identity: "x".into(), claimed: "platform::PPNP_X_V0".into(), artifacts, plan, names, words };
+        let snap = Snapshot { identity: "x".into(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
         (snap, Places { modules: state.join("modules"), state: state.to_path_buf() })
     }
 
@@ -1205,14 +1205,14 @@ mod tests {
     }
 
     fn refused_by(r: &Ran, rule: &str) -> bool {
-        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBTI_T_V0#{rule}").as_str()) && r.path.is_empty()
+        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBTI_T#{rule}").as_str()) && r.path.is_empty()
             && r.says.as_deref() == Some("Not authorized.")
     }
 
     #[test]
     fn the_owner_reaches_their_own_record() {
         let r = ask(&two_accounts("own"), "ann", "1");
-        assert!(r.rules.contains(&("d::DBTI_T_V0#on_record".to_string(), true)));
+        assert!(r.rules.contains(&("d::DBTI_T#on_record".to_string(), true)));
         assert!(r.refused_by.is_none(), "the run goes on to its first step");
     }
 
@@ -1235,8 +1235,8 @@ mod tests {
     fn a_plan_that_checks_records_of_no_object_type_is_refused() {
         let (mut snap, _) = guarded(&two_accounts("plan"));
         assert!(snap.check_plan().is_ok());
-        snap.artifacts.remove("d::DPOT_CONTACT_V0");
-        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT_V0"));
+        snap.artifacts.remove("d::DPOT_CONTACT");
+        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT"));
     }
 
 }
