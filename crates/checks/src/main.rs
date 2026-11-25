@@ -1,6 +1,9 @@
 //! `check-component`: the component checks (D20). It runs one component against its declaration,
-//! read from a sealed snapshot. It writes one record, named by its digest. The generator writes a
-//! runtime binding only from a passing record, and construction never reads it (D20, AI-15).
+//! read from a sealed snapshot. It writes one record, named by its digest. The record's consequence
+//! is `admitted` when every check holds, and `refused_by_rule` otherwise. The detail of each run is a
+//! captured input: the tool writes it to its own file in the evidence folder, named by its digest, and
+//! the record lists that digest (3e §5.3). The generator writes a runtime binding only from an
+//! admitted record, and construction never reads it (D20, AI-15).
 //!
 //! A transform runs every run case that reaches it: a case reaches it when no rule stops it first
 //! (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
@@ -439,6 +442,14 @@ fn check() -> Result<bool, String> {
     };
 
     let passed = found.0.is_empty();
+    // each run's detail is a captured input, held in its own file and named by its digest (3e §5.3)
+    std::fs::create_dir_all(&a.evidence).map_err(|e| e.to_string())?;
+    let captured = captured.into_iter().map(|detail| {
+        let bytes = canonical(&map(vec![("captured_input", detail)])).map_err(|r| r.0)?;
+        let id = digest(&bytes);
+        std::fs::write(a.evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+        Ok(s(&id))
+    }).collect::<Result<Vec<Value>, String>>()?;
     let authority = |v: &Value| s(v.str_at(&["envelope", "governance", "authority"]).unwrap_or(""));
     let results = CHECKS.iter().map(|c| {
         let v: Vec<Value> = found.0.iter().filter(|(k, _)| k == c).map(|(_, d)| s(d)).collect();
@@ -447,7 +458,7 @@ fn check() -> Result<bool, String> {
     let record = map(vec![
         ("determinative", map(vec![
             ("record_type", s("component_check")),
-            ("consequence", s(if passed { "passed" } else { "failed" })),
+            ("consequence", s(if passed { "admitted" } else { "refused_by_rule" })),
             ("governing_ref", s(&a.component)),
             ("subject_ref", s(&module_digest)),
             ("input_ref", s(&snapshot.identity)),

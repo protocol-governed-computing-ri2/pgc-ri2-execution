@@ -27,7 +27,8 @@
 //! caller's name.
 //!
 //! It writes one `run_cases` record, named by its digest: the cases file by its sha256, the
-//! snapshot, each case's result, and the digest of each execution record's determinative part. Its
+//! snapshot, each case's result as the rule `case_<n>`, and the digest of each execution record's
+//! determinative part as a captured input. Its consequence is `admitted` when every case holds. Its
 //! observational part lists the file of each execution record, because those names hold the run's
 //! time. `tools/generator/derivation.py --runs` reads it for the verification measure.
 
@@ -121,7 +122,7 @@ fn go() -> Result<bool, String> {
         if case.get("given").is_some_and(|g| g.as_list().is_some()) {
             let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
             if let Some(record) = &record {
-                captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(determination_of(&evidence.join(format!("{record}.json")))?))]));
+                captured.push(Value::Str(determination_of(&evidence.join(format!("{record}.json")))?));
                 files.push(Value::Str(record.clone()));
             }
             results.push(case_result(number, wrong.clone()));
@@ -193,7 +194,7 @@ fn go() -> Result<bool, String> {
         }
         let short = &record[..12];
         let determination = determination_of(&evidence.join(format!("{record}.json")))?;
-        captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(determination))]));
+        captured.push(Value::Str(determination));
         files.push(Value::Str(record.clone()));
         results.push(case_result(number, wrong.clone()));
         if wrong.is_empty() {
@@ -226,12 +227,12 @@ fn go() -> Result<bool, String> {
     let record = map(vec![
         ("determinative", map(vec![
             ("record_type", s("run_cases")),
-            ("consequence", s(if ok { "passed" } else { "failed" })),
+            ("consequence", s(if ok { "admitted" } else { "refused_by_rule" })),
             ("governing_ref", s(&snap.claimed)),
             ("subject_ref", s(&cases_sha)),
             ("input_ref", s(&snap.identity)),
             ("closure", Value::List(Vec::new())),
-            ("rules_supplied", Value::List(all.iter().map(|c| s(&format!("case {}", match c.get("case") { Some(Value::Int(n)) => *n, _ => 0 }))).collect())),
+            ("rules_supplied", Value::List(all.iter().map(|c| s(&format!("case_{}", match c.get("case") { Some(Value::Int(n)) => *n, _ => 0 }))).collect())),
             ("results", Value::List(results)),
             ("resulting_state", s(&format!("{passed}_of_{}_pass", all.len()))),
             ("captured_inputs", Value::List(captured)),
@@ -498,7 +499,7 @@ fn map(pairs: Vec<(&str, Value)>) -> Value {
 
 fn case_result(number: i64, wrong: Vec<String>) -> Value {
     map(vec![
-        ("rule", Value::Str(format!("case {number}"))),
+        ("rule", Value::Str(format!("case_{number}"))),
         ("result", Value::Str(if wrong.is_empty() { "holds" } else { "violated" }.into())),
         ("violations", Value::List(wrong.into_iter().map(Value::Str).collect())),
     ])

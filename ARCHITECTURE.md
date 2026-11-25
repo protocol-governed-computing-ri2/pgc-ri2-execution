@@ -128,6 +128,12 @@ A store side effect's component check runs each input set on a scratch store tha
 `store`, for the set's `caller`, in the same scope and under the same grant. The store must then hold
 exactly the set's `after`.
 
+**Every check record fits the determination record's shape (EV-3).** A component check or a run of
+the run cases is `admitted` when every check or case holds, and `refused_by_rule` otherwise. Each
+run case is the rule `case_<n>`. A component check writes the detail of each run to its own file in
+the evidence folder, named by its digest, and its record lists those digests as captured inputs
+(`3e` §5.3). A `run_cases` record lists the digest of each execution record's determinative part.
+
 `run-cases` takes any number of planted modules. Each planted file names the case it kills, and the
 text the failure must show (`fails_with`), so the runtime's own refusal catches the defect.
 `tools/tests/plant_module.py` makes each planted module from the generated one, by one exact edit.
