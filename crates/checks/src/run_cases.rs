@@ -8,6 +8,14 @@
 //! The interaction boundary judges what a case shows. A planted-defect case runs the planted module
 //! in place of the component its file names.
 //!
+//! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
+//! for its own caller, and each must end in the outcome it expects. A request that names `as` keeps
+//! the identifier its run gives, and later requests write `@name` for it. Then the case's request
+//! runs, and the store must change exactly as the case's `changes` say: a created record holds at
+//! least the fields shown, an updated record changes exactly the fields shown, and nothing else
+//! changes. A planted file that names `kills` runs that case again with the planted module, and the
+//! case must then fail.
+//!
 //! It writes one `run_cases` record, named by its digest: the cases file by its sha256, the
 //! snapshot, each case's result, and the digest of each execution record's determinative part. Its
 //! observational part lists the file of each execution record, because those names hold the run's
@@ -95,10 +103,27 @@ fn go() -> Result<bool, String> {
     let cases = read_json(&PathBuf::from(cases))?;
     let (mut results, mut captured, mut files) = (Vec::new(), Vec::new(), Vec::new());
     let all = cases.get("run_cases").map(Value::list).unwrap_or(&[]).to_vec();
+    let domain = cases.str_at(&["domain"]).unwrap_or("").to_string();
     let mut passed = 0;
     for case in &all {
         let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
         let expect = case.get("expect").ok_or_else(|| format!("case {number} expects nothing"))?;
+        if case.get("given").is_some_and(|g| g.as_list().is_some()) {
+            let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, case, &HashMap::new())?;
+            if let Some(record) = &record {
+                captured.push(map(vec![("case", Value::Int(number)), ("record", Value::Str(determination_of(&evidence.join(format!("{record}.json")))?))]));
+                files.push(Value::Str(record.clone()));
+            }
+            results.push(case_result(number, wrong.clone()));
+            let short = record.as_deref().and_then(|r| r.get(..12)).unwrap_or("none").to_string();
+            if wrong.is_empty() {
+                passed += 1;
+                println!("ok   case {number}: {} · record {short}…", expect.str_at(&["outcome"]).unwrap_or(""));
+            } else {
+                println!("FAIL case {number}: {}", wrong.join("; "));
+            }
+            continue;
+        }
         let mut overrides = HashMap::new();
         let mut request = case.get("request").and_then(Value::as_map).cloned().unwrap_or_default();
         if case.str_at(&["runs_against"]) == Some("a planted defect") {
@@ -168,7 +193,20 @@ fn go() -> Result<bool, String> {
             println!("FAIL case {number}: {} · record {short}…", wrong.join("; "));
         }
     }
-    let ok = passed == all.len();
+    let mut ok = passed == all.len();
+    if let Some((p, component, module)) = &planted {
+        if let Some(Value::Int(n)) = p.get("kills") {
+            let case = all.iter().find(|c| c.get("case") == Some(&Value::Int(*n))).ok_or_else(|| format!("the planted defect kills case {n}, which the file lacks"))?;
+            let overrides = HashMap::from([(component.clone(), module.clone())]);
+            let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, case, &overrides)?;
+            if wrong.is_empty() {
+                ok = false;
+                println!("FAIL the planted defect in {component} ({}) passes case {n}", p.str_at(&["makes"]).unwrap_or(""));
+            } else {
+                println!("ok   the planted defect in {component} fails case {n}: {}", wrong.join("; "));
+            }
+        }
+    }
     let s = |x: &str| Value::Str(x.to_string());
     let record = map(vec![
         ("determinative", map(vec![
@@ -197,6 +235,130 @@ fn go() -> Result<bool, String> {
     println!("\n{passed} of {} cases pass their run on snapshot {}…", all.len(), &snap.identity[..12]);
     println!("record {id}");
     Ok(ok)
+}
+
+/// Replace each `@name` in `v` with the identifier the earlier request that named `as: name` got.
+fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
+    match v {
+        Value::Str(s) if s.contains('@') => Value::Str(s.split('/').map(|p| match p.strip_prefix('@') {
+            Some(name) => ids.get(name).cloned().unwrap_or_else(|| p.to_string()),
+            None => p.to_string(),
+        }).collect::<Vec<_>>().join("/")),
+        Value::List(l) => Value::List(l.iter().map(|x| resolve(x, ids)).collect()),
+        Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, x)| (k.clone(), resolve(x, ids))).collect())),
+        other => other.clone(),
+    }
+}
+
+/// The records a domain's store holds, by type and identifier.
+fn records(state: &Path, domain: &str) -> Result<Map, String> {
+    match std::fs::read(state.join(domain).join("records.json")) {
+        Ok(bytes) => Ok(from_canonical(&bytes).map_err(|r| r.0)?.get("records").and_then(Value::as_map).cloned().unwrap_or_default()),
+        Err(_) => Ok(Map::default()),
+    }
+}
+
+/// Every record that differs between two stores: (type, identifier, change, fields). A created
+/// record gives all its fields, an updated one the fields that changed.
+fn diff(before: &Map, after: &Map) -> Vec<(String, String, String, Map)> {
+    let mut out = Vec::new();
+    let types: std::collections::BTreeSet<&String> = before.0.iter().chain(after.0.iter()).map(|(k, _)| k).collect();
+    for t in types {
+        let b = before.get(t).and_then(Value::as_map).cloned().unwrap_or_default();
+        let a = after.get(t).and_then(Value::as_map).cloned().unwrap_or_default();
+        for (id, rec) in &a.0 {
+            match b.get(id) {
+                None => out.push((t.clone(), id.clone(), "created".into(), rec.as_map().cloned().unwrap_or_default())),
+                Some(old) if old != rec => {
+                    let old = old.as_map().cloned().unwrap_or_default();
+                    let changed = rec.as_map().cloned().unwrap_or_default().0.into_iter().filter(|(k, v)| old.get(k) != Some(v)).collect();
+                    out.push((t.clone(), id.clone(), "updated".into(), Map(changed)));
+                }
+                _ => {}
+            }
+        }
+        for (id, _) in b.0.iter().filter(|(id, _)| a.get(id).is_none()) {
+            out.push((t.clone(), id.clone(), "removed".into(), Map::default()));
+        }
+    }
+    out
+}
+
+/// Run one case of a domain that keeps records: its earlier requests, its request, and the check of
+/// what it changed. Gives what went wrong, and the case's execution record.
+#[allow(clippy::too_many_arguments)]
+fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel: u64, domain: &str, case: &Value,
+    overrides: &HashMap<String, pgc_ri2_host::Component>) -> Result<(Vec<String>, Option<String>), String> {
+    let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => 0 };
+    let expect = case.get("expect").ok_or("a case expects nothing")?;
+    let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&state);
+    std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    let places = Places { modules: modules.to_path_buf(), state: state.clone() };
+    let mut ids: HashMap<String, String> = HashMap::new();
+    let mut wrong = Vec::new();
+    let strings = |v: Option<&Value>, ids: &HashMap<String, String>| -> Map {
+        Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_))).collect())
+    };
+    for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
+        let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
+        let (ran, _) = serve(snap, host, &places, evidence, public, caller, &strings(g.get("request"), &ids), fuel, &HashMap::new())?;
+        let want = g.str_at(&["expect"]).unwrap_or("");
+        if ran.outcome != want {
+            wrong.push(format!("earlier request {} ({public} by {caller}) ends in {}, and expects {want}", i + 1, ran.outcome));
+            let _ = std::fs::remove_dir_all(&state);
+            return Ok((wrong, None));
+        }
+        if let Some(name) = g.str_at(&["as"]) {
+            let id = ran.path.iter().rev().find_map(|s| s.outputs.get("id").and_then(Value::as_str).map(String::from))
+                .ok_or_else(|| format!("case {number}: earlier request {} names `as: {name}`, and its run gives no id", i + 1))?;
+            ids.insert(name.to_string(), id);
+        }
+    }
+    let before = records(&state, domain)?;
+    let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
+    let (ran, record) = serve(snap, host, &places, evidence, public, caller, &strings(case.get("request"), &ids), fuel, overrides)?;
+    let after = records(&state, domain)?;
+    let _ = std::fs::remove_dir_all(&state);
+    let want = expect.str_at(&["outcome"]).unwrap_or("");
+    if ran.outcome != want {
+        wrong.push(format!("ends in {}, the case expects {want}{}", ran.outcome, ran.failure.as_ref().map(|f| format!(" ({f})")).unwrap_or_default()));
+    }
+    let class = expect.str_at(&["result_class"]).unwrap_or("");
+    if ran.result_class != class {
+        wrong.push(format!("gives class {}, the case expects {class}", ran.result_class));
+    }
+    if ran.refused_by.as_deref() != case.str_at(&["stops_at"]) {
+        wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
+    }
+    if let Some(gives) = expect.get("gives") {
+        let gives = canonical(&resolve(gives, &ids)).map_err(|r| r.0)?;
+        if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| canonical(v).ok().as_ref() == Some(&gives))) {
+            wrong.push("no step gives what the case gives".into());
+        }
+    }
+    let mut actual = diff(&before, &after);
+    for c in expect.get("changes").map(Value::list).unwrap_or(&[]) {
+        let c = resolve(c, &ids);
+        let (t, change) = (c.str_at(&["type"]).unwrap_or(""), c.str_at(&["change"]).unwrap_or(""));
+        let fields = c.get("record").and_then(Value::as_map).cloned().unwrap_or_default();
+        let hit = actual.iter().position(|(at, aid, ac, af)| at == t && ac == change && c.str_at(&["id"]).is_none_or(|id| id == aid)
+            && match change {
+                "created" => fields.0.iter().all(|(k, v)| af.get(k) == Some(v)),
+                "updated" => canonical(&Value::Map(fields.clone())).ok() == canonical(&Value::Map(af.clone())).ok(),
+                _ => true,
+            });
+        match hit {
+            Some(i) => {
+                actual.remove(i);
+            }
+            None => wrong.push(format!("the store shows no {change} {t} {}", c.str_at(&["id"]).unwrap_or(""))),
+        }
+    }
+    for (t, id, change, _) in actual {
+        wrong.push(format!("the store shows {change} {t} {id}, which the case does not name"));
+    }
+    Ok((wrong, Some(record)))
 }
 
 /// The digest of a record's determinative part. Two runs of one determination give the same digest,
