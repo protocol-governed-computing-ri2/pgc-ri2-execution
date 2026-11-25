@@ -78,6 +78,12 @@ the effect module gets the two primitives that write: one appends to the intents
 and one appends to the place the side effect is bound to. A transform gets no function at all. A
 module that imports anything else fails to start.
 
+**A record store is reached only through the platform's store module.** The host links one
+primitive, `pgc.record`, into that module alone. The runtime's record store (`crates/runtime/src/records.rs`)
+answers each command and stages every write. A run's writes commit whole, by a new file renamed over
+the old one, or not at all. The store assigns identifiers from a counter it keeps, so a replay
+assigns the same ones.
+
 ## 5. Six checks before a binding
 
 `check-component` runs one component against its declaration in a sealed snapshot, and writes one
@@ -148,6 +154,7 @@ crates/
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
+                 binary check-store: the platform's store module, end to end
     http/        binary serve: the web edge on 127.0.0.1
 ```
 
