@@ -76,6 +76,11 @@ pub struct Operation {
     pub inputs: Vec<(String, String)>,
     /// The name each actor declared in the operation's namespace is called by.
     pub actors: Vec<String>,
+    /// True when the ingress finds the caller's account, so the operation acts on the caller's own
+    /// records.
+    pub account: bool,
+    /// True when its intent declares no change, so a run of it only reads.
+    pub reads_only: bool,
 }
 
 /// Where a run reads modules and keeps state.
@@ -189,20 +194,63 @@ impl Snapshot {
             match a.str_at(&["envelope", "kind"]) {
                 Some("object_type") => {
                     let (object, owner) = self.object_type(id)?;
-                    let fields = list(a.get("declaration").unwrap_or(&Value::Int(0)), "fields").iter()
-                        .filter_map(|f| f.str_at(&["name"]).map(String::from)).collect();
-                    out.insert(object, records::RecordType { fields, owner, ends: None });
+                    let declared = list(a.get("declaration").unwrap_or(&Value::Int(0)), "fields");
+                    let name = |f: &Value| f.str_at(&["name"]).map(String::from);
+                    let fields = declared.iter().filter_map(name).collect();
+                    let required = declared.iter().filter(|f| f.get("required") == Some(&Value::Bool(true))).filter_map(name).collect();
+                    let unique = declared.iter().filter_map(|f| Some((name(f)?, f.str_at(&["unique_within"])?.to_string()))).collect();
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
                     let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.object_type(t)).map(|(o, _)| o);
                     let (from, to) = (end("from")?, end("to")?);
-                    out.insert(link.to_string(), records::RecordType { fields: vec![from.clone(), to.clone()], owner: None, ends: Some((from, to)) });
+                    let fields = vec![from.clone(), to.clone()];
+                    out.insert(link.to_string(), records::RecordType { required: fields.clone(), fields, owner: None, ends: Some((from, to)), unique: vec![] });
                 }
                 _ => {}
             }
         }
         Ok(out)
+    }
+
+    /// The changes a run of `workflow` may make (K2, K5), from its intent's `affects`. An object type
+    /// changes by its declared transition: one with no `from` creates a record, one that keeps its
+    /// state updates it, and one into a final state removes it. A link type is created when the
+    /// intent `adds` it, and removed when the intent `ends` it. An intent with no `affects` grants
+    /// nothing, so its run only reads.
+    fn grant(&self, workflow: &str) -> Result<records::Grant, String> {
+        let wf = *self.ids_of(workflow).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
+        let entry = self.workflows().into_iter().find(|w| int(w.get("workflow")) == wf).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
+        let intent = self.name(int(entry.get("intent")))?.to_string();
+        let declared = self.artifact(int(entry.get("intent")))?;
+        let mut grant = records::Grant::new();
+        for a in declared.at(&["declaration", "affects"]).map(Value::list).unwrap_or(&[]) {
+            let target = a.str_at(&["target"]).ok_or_else(|| format!("{intent} affects no target"))?;
+            let t = self.artifacts.get(target).ok_or_else(|| format!("the snapshot holds no {target}"))?;
+            let change = match t.str_at(&["envelope", "kind"]) {
+                Some("object_type") => {
+                    let to = a.str_at(&["to"]).ok_or_else(|| format!("{intent} changes {target} to no state"))?;
+                    let finals = t.at(&["declaration", "lifecycle", "final"]).map(Value::list).unwrap_or(&[]);
+                    match a.str_at(&["from"]) {
+                        None => "create",
+                        Some(from) if from == to => "update",
+                        Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) => "remove",
+                        Some(_) => "update",
+                    }
+                }
+                Some("link_type") => match a.str_at(&["link"]) {
+                    Some("adds") => "create",
+                    Some("ends") => "remove",
+                    _ => return Err(format!("{intent} changes the link {target}, and says neither adds nor ends")),
+                },
+                _ => return Err(format!("{intent} affects {target}, which is no object or link type")),
+            };
+            let name = t.str_at(&["declaration", "object"]).or_else(|| t.str_at(&["declaration", "link"]))
+                .ok_or_else(|| format!("{target} names no record type"))?;
+            grant.insert((name.to_string(), change));
+        }
+        Ok(grant)
     }
 
     /// The address of an identity the plan names.
@@ -414,7 +462,9 @@ impl Snapshot {
             }).collect();
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
-            out.push(Operation { operation: operation.to_string(), inputs, actors });
+            let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
+            let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.is_empty());
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only });
         }
         out
     }
@@ -551,8 +601,9 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
 /// serve. Every other request ends in a run, a refusal or a closure failure.
 #[allow(clippy::too_many_arguments)]
 /// The run's scope over the domain's records, for the caller.
-fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, ns: &str, caller: &str) -> Result<records::Scope, String> {
-    scope_at(snap, decl, state.join(ns).join("records.json"), ns, caller)
+fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &str, caller: &str) -> Result<records::Scope, String> {
+    let ns = workflow.split("::").next().unwrap_or("");
+    scope_at(snap, decl, state.join(ns).join("records.json"), workflow, caller)
 }
 
 /// The scope a run of `workflow` gives `caller` over the store at `path`: the same scope the
@@ -563,10 +614,11 @@ pub fn scope_for(snap: &Snapshot, workflow: &str, path: PathBuf, caller: &str) -
         .ok_or_else(|| format!("no operation runs {workflow}"))?;
     let auth = int(entry.get("authorization"));
     let decl = if auth != 0 { Some(snap.artifact(auth)?) } else { None };
-    scope_at(snap, decl, path, workflow.split("::").next().unwrap_or(""), caller)
+    scope_at(snap, decl, path, workflow, caller)
 }
 
-fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, ns: &str, caller: &str) -> Result<records::Scope, String> {
+fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str, caller: &str) -> Result<records::Scope, String> {
+    let ns = workflow.split("::").next().unwrap_or("");
     let store = records::RecordStore::open(path)?;
     let account = match decl.and_then(|d| d.at(&["declaration", "authorization", "account"])) {
         Some(a) => {
@@ -575,7 +627,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, ns: &str, call
         }
         None => None,
     };
-    records::Scope::new(store, snap.record_types(ns)?, account, caller)
+    records::Scope::new(store, snap.record_types(ns)?, account, caller, snap.grant(workflow)?)
 }
 
 /// True when the caller's account owns every record the ingress's `on_record` names. An unknown
@@ -626,13 +678,20 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     };
     let mut scope = slot.into_inner();
     if reached && log && scope.is_none() {
-        match open_scope(snap, None, &places_at.state, &ns, caller) {
+        match open_scope(snap, None, &places_at.state, &ran.workflow, caller) {
             Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
             Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
         }
     }
     let Some(scope) = scope else { return Ok(ran) };
     let mut sc = scope.borrow_mut();
+    // a faulty module may break a declared rule that no single command shows; the store commits
+    // only when the whole store keeps every rule
+    if ran.failure.is_none() && ran.refused_by.is_none() {
+        if let Err(e) = sc.check() {
+            ran = stop(ran, None, format!("the record store breaks a declared rule: {e}"));
+        }
+    }
     if ran.failure.is_some() || ran.refused_by.is_some() {
         sc.store.discard();
     }
@@ -725,7 +784,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         let decl = snap.artifact(auth)?;
         if let Some(account) = decl.at(&["declaration", "authorization", "account"]) {
             let rule = format!("{ingress}#account");
-            let opened = match open_scope(snap, Some(decl), &places_at.state, &ns, caller) {
+            let opened = match open_scope(snap, Some(decl), &places_at.state, &ran.workflow, caller) {
                 Ok(s) => s,
                 Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
             };
@@ -853,7 +912,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                         }
                         Some(STORE_RECORDS) => {
                             if scope.is_none() {
-                                match open_scope(snap, None, &places_at.state, &ns, caller) {
+                                match open_scope(snap, None, &places_at.state, &ran.workflow, caller) {
                                     Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
                                     Err(e) => return Ok(stop(ran, Some(record), e)),
                                 }

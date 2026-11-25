@@ -1,4 +1,4 @@
-//! `run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]`:
+//! `run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...`:
 //! run every run case of a domain end to end through the runtime, each on fresh state, and judge
 //! what it gave against what the case expects. Each run writes its execution record.
 //!
@@ -13,8 +13,10 @@
 //! the identifier its run gives, and later requests write `@name` for it. Then the case's request
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
-//! changes. A planted file that names `kills` runs that case again with the planted module, and the
-//! case must then fail.
+//! changes. A case's `gives_each` names, for each field, the values the records a step gives hold,
+//! in order. A planted file that names `kills` runs that case again with the planted module, and the
+//! case must then fail. When the file names `fails_with`, the failure must show that text, so the
+//! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
 //! entry names the case's operation and outcome, and exactly the records the case changed. The log
@@ -38,7 +40,7 @@ use std::time::Instant;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]";
+const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...";
 
 fn main() {
     std::process::exit(match go() {
@@ -72,12 +74,12 @@ fn kept(state: &Path) -> usize {
 
 fn go() -> Result<bool, String> {
     let a: Vec<String> = std::env::args().skip(1).collect();
-    let (mut plain, mut flags, mut planted) = (Vec::new(), HashMap::new(), None);
+    let (mut plain, mut flags, mut given) = (Vec::new(), HashMap::new(), Vec::new());
     let mut i = 0;
     while i < a.len() {
         match a[i].as_str() {
             "--planted" => {
-                planted = Some((PathBuf::from(a.get(i + 1).ok_or(USAGE)?), PathBuf::from(a.get(i + 2).ok_or(USAGE)?)));
+                given.push((PathBuf::from(a.get(i + 1).ok_or(USAGE)?), PathBuf::from(a.get(i + 2).ok_or(USAGE)?)));
                 i += 3;
             }
             f if f.starts_with("--") => {
@@ -97,15 +99,13 @@ fn go() -> Result<bool, String> {
     let modules = PathBuf::from(flag("modules")?);
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
-    let planted = match planted {
-        Some((file, wasm)) => {
-            let p = read_json(&file)?;
-            let bytes = std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
-            let component = p.str_at(&["component"]).ok_or_else(|| format!("{} names no component", file.display()))?.to_string();
-            Some((p, component, host.load(&bytes)?))
-        }
-        None => None,
-    };
+    let mut planted = Vec::new();
+    for (file, wasm) in given {
+        let p = read_json(&file)?;
+        let bytes = std::fs::read(&wasm).map_err(|e| format!("{}: {e}", wasm.display()))?;
+        let component = p.str_at(&["component"]).ok_or_else(|| format!("{} names no component", file.display()))?.to_string();
+        planted.push((p, component, host.load(&bytes)?));
+    }
     let started = Instant::now();
     let cases_sha = digest(&std::fs::read(&cases).map_err(|e| format!("{cases}: {e}"))?);
     let cases = read_json(&PathBuf::from(cases))?;
@@ -137,8 +137,8 @@ fn go() -> Result<bool, String> {
         let mut overrides = HashMap::new();
         let mut request = case.get("request").and_then(Value::as_map).cloned().unwrap_or_default();
         if case.str_at(&["runs_against"]) == Some("a planted defect") {
-            match &planted {
-                Some((p, component, module)) if p.get("case") == Some(&Value::Int(number)) => {
+            match planted.iter().find(|(p, _, _)| p.get("case") == Some(&Value::Int(number))) {
+                Some((p, component, module)) => {
                     overrides.insert(component.clone(), module.clone());
                     request = p.get("request").and_then(Value::as_map).cloned().unwrap_or_default();
                 }
@@ -204,16 +204,21 @@ fn go() -> Result<bool, String> {
         }
     }
     let mut ok = passed == all.len();
-    if let Some((p, component, module)) = &planted {
+    for (p, component, module) in &planted {
         if let Some(Value::Int(n)) = p.get("kills") {
             let case = all.iter().find(|c| c.get("case") == Some(&Value::Int(*n))).ok_or_else(|| format!("the planted defect kills case {n}, which the file lacks"))?;
             let overrides = HashMap::from([(component.clone(), module.clone())]);
             let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &overrides)?;
+            let shown = wrong.join("; ");
+            let makes = p.str_at(&["makes"]).unwrap_or("");
             if wrong.is_empty() {
                 ok = false;
-                println!("FAIL the planted defect in {component} ({}) passes case {n}", p.str_at(&["makes"]).unwrap_or(""));
+                println!("FAIL the planted defect in {component} ({makes}) passes case {n}");
+            } else if p.str_at(&["fails_with"]).is_some_and(|f| !shown.contains(f)) {
+                ok = false;
+                println!("FAIL the planted defect in {component} ({makes}) fails case {n} without {:?}: {shown}", p.str_at(&["fails_with"]).unwrap_or(""));
             } else {
-                println!("ok   the planted defect in {component} fails case {n}: {}", wrong.join("; "));
+                println!("ok   the planted defect in {component} fails case {n}: {shown}");
             }
         }
     }
@@ -432,6 +437,17 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
         let gives = canonical(&resolve(gives, &ids)).map_err(|r| r.0)?;
         if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| canonical(v).ok().as_ref() == Some(&gives))) {
             wrong.push("no step gives what the case gives".into());
+        }
+    }
+    // `gives_each`: for each field it names, the records a step gives hold exactly these values, in
+    // order. It checks a list whose other fields, such as a time, differ from run to run
+    if let Some(Value::Map(each)) = expect.get("gives_each") {
+        let holds = |records: &Value| each.0.iter().all(|(field, want)| {
+            let got: Vec<Value> = records.as_list().unwrap_or(&[]).iter().map(|r| r.get(field).cloned().unwrap_or(Value::Int(0))).collect();
+            Some(got.as_slice()) == want.as_list()
+        });
+        if !ran.path.iter().any(|s| s.outputs.get("records").is_some_and(holds)) {
+            wrong.push(format!("no step gives records whose fields hold {}", String::from_utf8_lossy(&canonical(&Value::Map(each.clone())).map_err(|r| r.0)?)));
         }
     }
     let mut actual = diff(&before, &after);

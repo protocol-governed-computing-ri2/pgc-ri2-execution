@@ -9,6 +9,17 @@
 //! numbers is drawn as a chart, marking its largest value. The page loads nothing from the network
 //! and runs no script.
 //!
+//! **A domain that keeps each caller's records gets a page per person,** `/home?caller=<name>`. The
+//! server builds it from the snapshot alone, and holds no code for any one domain:
+//!
+//! - each operation that finds the caller's account, takes no input and only reads is a view. The
+//!   page runs every view for the caller and shows what it gives as a table, or its refusal;
+//! - every other operation is a form that carries the caller's name, and its answer links back to
+//!   the page.
+//!
+//! Every view and every form runs a declared operation through the runtime, so the page reaches the
+//! records only as the operation's own rules allow.
+//!
 //! The server answers only a request whose `Host` names this server, and takes a post only when its
 //! `Origin`, if any, is this server. So a page on another site can't make a browser run an
 //! operation here.
@@ -123,8 +134,9 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let (method, target, head, body) = read_request(&mut stream)?;
     let (status, page) = if !own(edge, &method, &head) {
         ("403 Forbidden", layout("Not allowed", "<p>This server answers only its own pages.</p>"))
-    } else { match (method.as_str(), target.as_str()) {
+    } else { match (method.as_str(), target.split_once('?').map_or(target.as_str(), |(p, _)| p)) {
         ("GET", "/") => ("200 OK", front(edge)),
+        ("GET", "/home") => ("200 OK", home(edge, &decode(target.split_once("caller=").map_or("", |(_, c)| c.split('&').next().unwrap_or(""))))),
         ("POST", "/run") => ("200 OK", run(edge, &form(&body))),
         ("GET", _) | ("POST", _) => ("404 Not Found", layout("Not found", "<p>No such page. <a href=\"/\">Back</a></p>")),
         _ => ("405 Method Not Allowed", layout("Not allowed", "<p>The boundary answers GET and POST.</p>")),
@@ -180,8 +192,82 @@ fn words(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
+/// The query string that opens `caller`'s page.
+fn query(caller: &str) -> String {
+    caller.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
+}
+
+/// One value as table text. A digest shows its first 12 characters.
+fn cell(v: &Value) -> String {
+    match v {
+        Value::Str(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => format!("{}…", &s[..12]),
+        Value::Str(s) => esc(s),
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => (if *b { "holds" } else { "fails" }).to_string(),
+        Value::List(l) => l.iter().map(cell).collect::<Vec<_>>().join(", "),
+        Value::Map(m) => m.0.iter().map(|(_, x)| cell(x)).collect::<Vec<_>>().join(" "),
+    }
+}
+
+/// The records a step gives, as a table: one row per record, one column per field, `id` first.
+fn table(records: &[Value]) -> String {
+    if records.is_empty() {
+        return "<p class=\"lead\">None yet.</p>".into();
+    }
+    let mut cols: Vec<String> = Vec::new();
+    for r in records {
+        for (k, _) in r.as_map().map(|m| m.0.as_slice()).unwrap_or(&[]) {
+            if !cols.contains(k) {
+                cols.push(k.clone());
+            }
+        }
+    }
+    cols.sort_by_key(|c| c != "id");
+    let head: String = cols.iter().map(|c| format!("<th>{}</th>", esc(&words(c)))).collect();
+    let rows: String = records.iter().map(|r| format!("<tr>{}</tr>", cols.iter().map(|c| format!("<td>{}</td>", r.get(c).map(cell).unwrap_or_default())).collect::<String>())).collect();
+    format!("<div class=\"scroll\"><table><tr>{head}</tr>{rows}</table></div>")
+}
+
+/// The operation's public name as a heading: `webmail.list_contacts` reads "List contacts".
+fn titled(operation: &str) -> String {
+    words(operation.rsplit('.').next().unwrap_or(operation))
+}
+
+/// A person's page: every view, run for the caller, then a form for every other operation.
+fn home(edge: &Edge, caller: &str) -> String {
+    if caller.trim().is_empty() {
+        return layout("Your page", "<p class=\"bad\">Give your name first. <a href=\"/\">Back</a></p>");
+    }
+    let ops: Vec<_> = edge.snap.operations().into_iter().filter(|o| o.account).collect();
+    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>, a name the platform takes on trust. <a href=\"/\">Change</a></p>", esc(caller));
+    for op in ops.iter().filter(|o| o.reads_only && o.inputs.is_empty()) {
+        body.push_str(&format!("<section><h2>{}</h2>", esc(&titled(&op.operation))));
+        match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &op.operation, caller, &Map::default(), edge.fuel, &HashMap::new()) {
+            Ok((ran, _)) if ran.result_class == "accepted" => {
+                let given = ran.path.iter().rev().find_map(|s| s.outputs.get("records").and_then(Value::as_list).map(<[Value]>::to_vec));
+                body.push_str(&table(&given.unwrap_or_default()));
+            }
+            Ok((ran, _)) => body.push_str(&format!("<p class=\"says\">{}</p>", esc(ran.says.as_deref().or(ran.failure.as_deref()).unwrap_or(&ran.outcome)))),
+            Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
+        }
+        body.push_str("</section>");
+    }
+    for op in ops.iter().filter(|o| !(o.reads_only && o.inputs.is_empty())) {
+        let fields: String = op.inputs.iter().map(|(input, hint)| format!(
+            "<label>{}<input name=\"in.{}\"><small>{}</small></label>", esc(&words(input)), esc(input), esc(hint))).collect();
+        body.push_str(&format!(
+            "<form method=\"post\" action=\"/run\"><h2>{}</h2><input type=\"hidden\" name=\"operation\" value=\"{}\"><input type=\"hidden\" name=\"caller\" value=\"{}\">{fields}<button>{}</button></form>",
+            esc(&titled(&op.operation)), esc(&op.operation), esc(caller), esc(&titled(&op.operation))
+        ));
+    }
+    layout("Your page", &body)
+}
+
 fn front(edge: &Edge) -> String {
     let mut body = String::from("<p class=\"lead\">Each form runs one operation through the sealed snapshot. Your name is taken on trust.</p>");
+    if edge.snap.operations().iter().any(|o| o.account) {
+        body.push_str("<form method=\"get\" action=\"/home\"><h2>Open your page</h2><label>Your name<input name=\"caller\" required autocomplete=\"off\"></label><button>Open</button></form>");
+    }
     for op in edge.snap.operations() {
         let list = format!("actors-{}", esc(&op.operation));
         let options: String = op.actors.iter().map(|a| format!("<option value=\"{}\">", esc(a))).collect();
@@ -217,7 +303,12 @@ fn run(edge: &Edge, fields: &[(String, String)]) -> String {
         Ok((ran, record)) => shown(&ran, &record),
         Err(e) => format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e)),
     };
-    layout(&operation, &format!("{body}<p><a href=\"/\">Run another</a></p>"))
+    let back = if edge.snap.operations().iter().any(|o| o.operation == operation && o.account) {
+        format!("<p><a href=\"/home?caller={}\">Back to your page</a></p>", query(&get("caller")))
+    } else {
+        "<p><a href=\"/\">Run another</a></p>".to_string()
+    };
+    layout(&operation, &format!("{body}{back}"))
 }
 
 fn shown(ran: &Ran, record: &str) -> String {
@@ -284,6 +375,6 @@ button{{background:var(--accent);color:var(--bg);border:0;border-radius:6px;padd
 .lead,.record{{color:var(--muted)}}.outcome{{font-size:1.2rem}}.refused strong,.bad{{color:var(--bad)}}.accepted strong{{color:var(--accent)}}.says{{font-size:1.1rem}}
 .list{{color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}}.k{{color:var(--muted);margin-right:8px}}
 svg{{width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}}polyline{{fill:none;stroke:var(--accent);stroke-width:2}}circle{{fill:var(--bad)}}text{{fill:var(--fg);font:12px system-ui,sans-serif}}
-table{{border-collapse:collapse;width:100%;font-size:.9rem}}td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line)}}a{{color:var(--accent)}}
+section{{margin:16px 0 24px}}.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line)}}a{{color:var(--accent)}}
 </style></head><body><main><h1>{t}</h1>{body}</main></body></html>"#, t = esc(title))
 }

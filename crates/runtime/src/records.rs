@@ -6,6 +6,10 @@
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
 //! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
 //!   that file over the store. A run that never commits leaves the file as it was (SM-7a).
+//! - **A guard beside the store names its last commit.** Before the rename, a commit writes
+//!   `records.guard`: the digest of the store before it and after it. The store opens only when its
+//!   digest is one of the two, so a store changed outside the runtime is refused. A store that does
+//!   not exist yet must have no guard.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
 //!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17).
@@ -20,6 +24,7 @@
 //! | `update` | `type`, `id`, `record`: the fields to change | `updated` with `record`, or `not_found` |
 //! | `remove` | `type`, `id` | `removed`, or `not_found` |
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
+//! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
 //!
 //! A malformed command is an error, which stops the module with a trap.
 //!
@@ -28,6 +33,9 @@
 //!
 //! - **It knows only the declared types and fields.** A command that names another type, or writes a
 //!   field its type does not declare, is an error.
+//! - **It grants only the changes the run's operation declares (K2, K5).** Each create, update or
+//!   remove must be one the operation's intent names in its `affects`. Any other write is an error,
+//!   so an operation that declares no change can only read.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
 //!   A new owned record takes the caller's account in its owner field. A module never names either.
 //! - **The caller reaches only their own records.** A record another account owns reads as
@@ -35,15 +43,21 @@
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
 
 use pgc_ri2_host::Records;
-use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
-use std::collections::HashMap;
+use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Value};
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
+
+/// The changes a run may make: each record type, with each of `create`, `update` and `remove` that
+/// its operation's intent declares.
+pub type Grant = BTreeSet<(String, &'static str)>;
 
 pub struct RecordStore {
     path: PathBuf,
     data: Value,
     /// The store as it was opened, so a run can discard its changes and name what it changed.
     opened: Value,
+    /// The digest of the store's file as it was opened, or `none` when it did not exist.
+    on_disk: String,
     staged: bool,
 }
 
@@ -68,16 +82,37 @@ fn by_id(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl RecordStore {
-    /// Open a domain's store. A store that does not exist yet starts empty.
+    /// Open a domain's store. A store that does not exist yet starts empty. An error when the store
+    /// differs from both digests its guard names.
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
-        let data = match std::fs::read(&path) {
-            Ok(bytes) => from_canonical(&bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?,
+        let (data, on_disk) = match std::fs::read(&path) {
+            Ok(bytes) => (from_canonical(&bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?, digest(&bytes)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))]))
+                (Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))])), "none".to_string())
             }
             Err(e) => return Err(format!("{}: {e}", path.display())),
         };
-        Ok(RecordStore { path, opened: data.clone(), data, staged: false })
+        let guard = path.with_extension("guard");
+        let known = match std::fs::read(&guard) {
+            Ok(bytes) => {
+                let g = from_canonical(&bytes).map_err(|e| format!("{}: {}", guard.display(), e.0))?;
+                [g.str_at(&["before"]), g.str_at(&["after"])].contains(&Some(on_disk.as_str()))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => on_disk == "none",
+            Err(e) => return Err(format!("{}: {e}", guard.display())),
+        };
+        if !known {
+            return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
+        }
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false })
+    }
+
+    /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
+    /// a guard that names it, as a commit would.
+    pub fn begin(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+        let guard = Value::Map(Map(vec![("after".into(), Value::Str(digest(bytes))), ("before".into(), Value::Str("none".into()))]));
+        std::fs::write(path.with_extension("guard"), canonical_value(&guard).map_err(|e| e.0)?).map_err(|e| e.to_string())?;
+        std::fs::write(path, bytes).map_err(|e| e.to_string())
     }
 
     /// True when a command changed the copy in memory since the last commit.
@@ -94,10 +129,18 @@ impl RecordStore {
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let next = self.path.with_extension("next");
-        std::fs::write(&next, &bytes).map_err(|e| e.to_string())?;
-        std::fs::File::open(&next).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
-        std::fs::rename(&next, &self.path).map_err(|e| e.to_string())?;
+        let after = digest(&bytes);
+        let guard = Value::Map(Map(vec![("after".into(), Value::Str(after.clone())), ("before".into(), Value::Str(self.on_disk.clone()))]));
+        let replace = |path: &PathBuf, bytes: &[u8]| -> Result<(), String> {
+            let next = path.with_extension("next");
+            std::fs::write(&next, bytes).map_err(|e| e.to_string())?;
+            std::fs::File::open(&next).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+            std::fs::rename(&next, path).map_err(|e| e.to_string())
+        };
+        replace(&self.path.with_extension("guard"), &canonical_value(&guard).map_err(|e| e.0)?)?;
+        replace(&self.path, &bytes)?;
+        self.on_disk = after;
+        self.opened = self.data.clone();
         self.staged = false;
         Ok(())
     }
@@ -269,6 +312,10 @@ pub struct RecordType {
     pub owner: Option<String>,
     /// For a link: the record types at its two ends. Each end's field is named after its type.
     pub ends: Option<(String, String)>,
+    /// Every field a record must hold.
+    pub required: Vec<String>,
+    /// Each field that must be unique, and within what: `owner` or `service`.
+    pub unique: Vec<(String, String)>,
 }
 
 /// A run's view of the store: the caller's records, and only the declared types and fields.
@@ -280,16 +327,54 @@ pub struct Scope {
     caller: String,
     /// The caller's account, once it exists.
     pub account_id: Option<String>,
+    grant: Grant,
 }
 
 impl Scope {
-    /// Scope `store` to `caller`, finding the caller's account when `account` is declared.
-    pub fn new(store: RecordStore, types: HashMap<String, RecordType>, account: Option<(String, String)>, caller: &str) -> Result<Scope, String> {
+    /// Scope `store` to `caller`, finding the caller's account when `account` is declared. The run
+    /// may make only the changes `grant` names.
+    pub fn new(store: RecordStore, types: HashMap<String, RecordType>, account: Option<(String, String)>, caller: &str, grant: Grant) -> Result<Scope, String> {
         let account_id = match &account {
             Some((kind, field)) => store.find(kind, field, caller)?,
             None => None,
         };
-        Ok(Scope { store, types, account, caller: caller.to_string(), account_id })
+        Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant })
+    }
+
+    /// Check the whole store against the declared rules before it commits: each record holds its
+    /// required fields, each unique field is unique within its owner or the service, and each link
+    /// joins two records that exist. The message names no value, since a value may be content.
+    pub fn check(&self) -> Result<(), String> {
+        let mut kinds: Vec<&String> = self.types.keys().collect();
+        kinds.sort();
+        for kind in kinds {
+            let t = &self.types[kind];
+            let mut seen = std::collections::HashSet::new();
+            for (id, record) in self.store.table(kind).0 {
+                if let Some(f) = t.required.iter().find(|f| record.get(f).is_none_or(|v| v.as_str() == Some(""))) {
+                    return Err(format!("`{kind}` {id} holds no `{f}`, which it requires"));
+                }
+                if let Some((a, b)) = &t.ends {
+                    for end in [a, b] {
+                        if record.str_at(&[end.as_str()]).is_none_or(|e| self.store.get(end, e).is_none()) {
+                            return Err(format!("the `{kind}` link {id} names a `{end}` that does not exist"));
+                        }
+                    }
+                }
+                for (field, within) in &t.unique {
+                    let owner = match (within.as_str(), &t.owner) {
+                        ("owner", Some(o)) => record.str_at(&[o.as_str()]).unwrap_or("").to_string(),
+                        _ => String::new(),
+                    };
+                    if let Some(v) = record.get(field) {
+                        if !seen.insert((field.clone(), owner, canonical_value(v).map_err(|e| e.0)?)) {
+                            return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// True when the caller may reach the record of type `kind` and identifier `id`.
@@ -314,8 +399,18 @@ impl Scope {
 
     fn scoped(&mut self, cmd: &Map) -> Result<Value, String> {
         let op = text(cmd, "op")?.to_string();
+        if op == "log" {
+            let log = map(&self.store.data).get("log").map(Value::list).unwrap_or(&[]).to_vec();
+            let own = log.into_iter().rev().filter(|e| e.str_at(&["account"]).is_some() && e.str_at(&["account"]) == self.account_id.as_deref()).collect();
+            return Ok(reply("listed", vec![("records", Value::List(own))]));
+        }
         let kind = text(cmd, "type")?.to_string();
         let t = self.types.get(&kind).cloned().ok_or_else(|| format!("the domain declares no record type `{kind}`"))?;
+        if let Some(change) = ["create", "update", "remove"].into_iter().find(|c| *c == op) {
+            if !self.grant.contains(&(kind.clone(), change)) {
+                return Err(format!("the operation declares no {change} of `{kind}`"));
+            }
+        }
         let mut cmd = cmd.clone();
         if let Some(record) = cmd.get("record").and_then(Value::as_map) {
             if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
@@ -490,6 +585,8 @@ mod tests {
             fields: fields.iter().map(|f| f.to_string()).collect(),
             owner: owner.map(String::from),
             ends: ends.map(|(a, b)| (a.to_string(), b.to_string())),
+            required: fields.iter().map(|f| f.to_string()).collect(),
+            unique: if fields.contains(&"contact_name") { vec![("contact_name".to_string(), "owner".to_string())] } else { vec![] },
         };
         HashMap::from([
             ("account".to_string(), t(&["sign_in_name"], None, None)),
@@ -499,8 +596,17 @@ mod tests {
         ])
     }
 
+    /// Every change to every type.
+    fn all() -> Grant {
+        types().into_keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect()
+    }
+
+    fn granted(path: &PathBuf, caller: &str, grant: Grant) -> Scope {
+        Scope::new(RecordStore::open(path.clone()).unwrap(), types(), Some(("account".into(), "sign_in_name".into())), caller, grant).unwrap()
+    }
+
     fn scope(path: &PathBuf, caller: &str) -> Scope {
-        Scope::new(RecordStore::open(path.clone()).unwrap(), types(), Some(("account".into(), "sign_in_name".into())), caller).unwrap()
+        granted(path, caller, all())
     }
 
     fn sc(s: &mut Scope, cmd: &str) -> Result<String, String> {
@@ -553,7 +659,65 @@ mod tests {
         assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"invoice"}"#).is_err());
     }
 
+    #[test]
+    fn a_run_makes_only_the_changes_its_operation_declares() {
+        let path = two_people("grant");
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update")]));
+        assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).unwrap().contains("updated"));
+        let refused = sc(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#).unwrap_err();
+        assert_eq!(refused, "the operation declares no remove of `contact`");
+        assert!(sc(&mut s, r#"{"op":"create","record":{"group_name":"Work"},"type":"group"}"#).is_err());
+        assert!(sc(&mut s, r#"{"id":"1/1","op":"create","record":{"contact":"1","group":"1"},"type":"group_membership"}"#).is_err());
+    }
+
+    #[test]
+    fn an_operation_that_declares_no_change_only_reads() {
+        let path = two_people("read");
+        let mut s = granted(&path, "ann", Grant::new());
+        assert!(sc(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#).unwrap().contains("Carol"));
+        assert!(sc(&mut s, r#"{"op":"list","type":"contact","where":{}}"#).unwrap().contains("Carol"));
+        assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).is_err());
+        assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).is_err());
+    }
+
+    #[test]
+    fn the_check_finds_a_broken_rule_and_names_no_value() {
+        let path = two_people("check");
+        let mut s = scope(&path, "ann");
+        assert_eq!(s.check(), Ok(()));
+        sc(&mut s, r#"{"op":"create","record":{"contact_name":"Carol"},"type":"contact"}"#).unwrap();
+        let e = s.check().unwrap_err();
+        assert!(e.contains("contact_name") && !e.contains("Carol"));
+        s.store.discard();
+        sc(&mut s, r#"{"op":"create","record":{"group_name":"Work"},"type":"group"}"#).unwrap();
+        sc(&mut s, r#"{"id":"1/1","op":"create","record":{"contact":"1","group":"1"},"type":"group_membership"}"#).unwrap();
+        sc(&mut s, r#"{"id":"1","op":"remove","type":"group"}"#).unwrap();
+        assert!(s.check().unwrap_err().contains("names a `group` that does not exist"));
+    }
+
+    #[test]
+    fn a_store_changed_outside_the_runtime_is_refused() {
+        let path = two_people("guard");
+        assert!(RecordStore::open(path.clone()).is_ok());
+        let edited = String::from_utf8(std::fs::read(&path).unwrap()).unwrap().replace("Carol", "Mallory");
+        std::fs::write(&path, edited).unwrap();
+        assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
+        std::fs::remove_file(&path).unwrap();
+        assert!(RecordStore::open(path).is_err());
+    }
+
     // ---------- the request log ----------
+
+    #[test]
+    fn a_caller_reads_only_their_own_log_entries_newest_first() {
+        let path = two_people("own-log");
+        let mut s = scope(&path, "ann");
+        for (account, operation) in [("1", "first"), ("2", "bob's"), ("1", "second")] {
+            s.store.append_log(Value::Map(Map(vec![("account".into(), Value::Str(account.into())), ("operation".into(), Value::Str(operation.into()))])));
+        }
+        let listed = sc(&mut s, r#"{"op":"log"}"#).unwrap();
+        assert_eq!(listed, r#"{"outcome":"listed","outputs":{"records":[{"account":"1","operation":"second"},{"account":"1","operation":"first"}]}}"#);
+    }
 
     #[test]
     fn a_log_entry_commits_with_the_changes_and_a_discard_keeps_only_the_entry() {

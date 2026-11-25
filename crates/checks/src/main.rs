@@ -513,13 +513,13 @@ fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component
             let dir = scratch()?;
             let path = dir.join("records.json");
             if let Some(b) = &before {
-                std::fs::write(&path, b).map_err(|e| e.to_string())?;
+                pgc_ri2_runtime::records::RecordStore::begin(&path, b)?;
             }
             let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller)?));
             let records: Rc<RefCell<dyn Records>> = scope.clone();
             let run = host.run_with_store(component, &request, a.fuel, &Door { platform: platform.clone(), records });
             if let Run::Reply { bytes, .. } = &run {
-                if from_canonical(bytes).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).is_some_and(|o| declared(&o)) {
+                if from_canonical(bytes).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).is_some_and(|o| declared(&o)) && scope.borrow().check().is_ok() {
                     scope.borrow_mut().store.commit()?;
                 }
             }

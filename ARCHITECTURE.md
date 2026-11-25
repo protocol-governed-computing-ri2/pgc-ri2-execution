@@ -97,15 +97,27 @@ gives every run one scope over the domain's store, `state/<domain>/records.json`
 - **The caller reaches only their own records.** Another account's record reads as `not_found`, and
   a list leaves it out.
 - **A module writes only the types and fields the domain declares.** Anything else stops the run.
+- **A run makes only the changes its operation declares (K2, K5).** The runtime grants each create,
+  update and remove that the intent's `affects` names. An object type changes by its declared
+  transition, and a link type as the intent `adds` or `ends` it. Any other write stops the run, so
+  an operation that declares no change only reads.
+- **The store keeps every declared rule when it commits.** Before the commit, the runtime checks the
+  whole store: each required field holds a value, each unique field is unique within its owner or
+  the service, and each link joins two records that exist. A breach stops the run. Its message names
+  no value.
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
+- **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
+  store's digest before and after it. A store whose digest is neither stops the run before any step,
+  so a store changed outside the runtime never runs.
 
 **The runtime keeps a domain's request log (C-5, platform C13),** when the domain profile names a
 `request_log`. At the end of every run that reached the domain, it appends one entry to the log in
 the domain's store. The entry names the caller's account, the operation, how the run ended, each
 decision, the records the run changed by their identifiers, and the request by its digest. A run
 that ends in a declared outcome commits its changes with its entry. Any other run discards its
-changes and commits only the entry. A request refused before the domain runs leaves no entry.
+changes and commits only the entry. A request refused before the domain runs leaves no entry. A
+module reads the caller's own entries, newest first, through the door's `log` command.
 
 **The execution record holds no content (C-5).** It names the caller and each request entry as a
 captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
@@ -113,7 +125,12 @@ checker that knows a value can match two requests. `run-cases` checks every reco
 writes: it names each entry by digest, and holds no value the requests sent and no caller's name.
 
 A store side effect's component check runs each input set on a scratch store that holds the set's
-`store`, for the set's `caller`, in the same scope. The store must then hold exactly the set's `after`.
+`store`, for the set's `caller`, in the same scope and under the same grant. The store must then hold
+exactly the set's `after`.
+
+`run-cases` takes any number of planted modules. Each planted file names the case it kills, and the
+text the failure must show (`fails_with`), so the runtime's own refusal catches the defect.
+`tools/tests/plant_module.py` makes each planted module from the generated one, by one exact edit.
 
 ## 5. Six checks before a binding
 
@@ -139,7 +156,11 @@ catch it.
 - **the host:** loading, linking and running a module under fuel;
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
-- **the web edge:** one form per operation, on this host only.
+- **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
+  records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
+  alone. It runs each view, an operation that finds the caller's account, takes no input and only
+  reads, and shows what it gives as a table. Every other operation is a form that carries the
+  caller's name. The page reaches the records only through declared operations.
 
 **It never:**
 
