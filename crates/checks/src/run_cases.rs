@@ -433,6 +433,11 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     if ran.refused_by.as_deref() != case.str_at(&["stops_at"]) {
         wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
     }
+    if let Some(message) = expect.str_at(&["shows", "message"]) {
+        if ran.says.as_deref() != Some(message) {
+            wrong.push(format!("says {:?}, the case shows {message:?}", ran.says.as_deref().unwrap_or("nothing")));
+        }
+    }
     if let Some(gives) = expect.get("gives") {
         let gives = canonical(&resolve(gives, &ids)).map_err(|r| r.0)?;
         if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| canonical(v).ok().as_ref() == Some(&gives))) {

@@ -961,6 +961,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         if end != 0 {
             ran.outcome = snap.name(end)?.to_string();
             ran.result_class = class_of(&ran.outcome);
+            // the egress gives the sentence a person sees for this outcome, when it declares one (P-3)
+            let egress = int(entry.get("egress"));
+            if ran.says.is_none() && egress != 0 {
+                ran.says = snap.artifact(egress)?.at(&["declaration", "result_classes"]).map(Value::list).unwrap_or(&[]).iter()
+                    .find(|c| c.str_at(&["outcome"]) == Some(ran.outcome.as_str())).and_then(|c| c.str_at(&["says"])).map(String::from);
+            }
             // the run ended in a declared outcome; `run` commits its writes, whole
             return Ok(ran);
         }
