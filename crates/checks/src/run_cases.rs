@@ -10,10 +10,12 @@
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
 //! for its own caller, and each must end in the outcome it expects. A request that names `as` keeps
-//! the identifier its run gives, and later requests write `@name` for it. Then the case's request
+//! the identifier its run gives, and later requests write `@name` for it. A run that creates several
+//! records gives each other one's identifier under its type, and later requests write
+//! `@name.<type>` for it. Then the case's request
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
-//! changes. A case's `gives_each` names, for each field, the values the records a step gives hold,
+//! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
 //! in order. A planted file that names `kills` runs that case again with the planted module, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
@@ -359,12 +361,22 @@ fn diff(before: &Map, after: &Map) -> Vec<(String, String, String, Map)> {
     out
 }
 
+/// True when `text` holds `value` as a whole word: no letter, digit or underscore touches either
+/// end. So the value `accepted` is found in `"accepted"` and in `was accepted.`, and never inside
+/// `participant_accepted` or `unaccepted`.
+fn holds_word(text: &str, value: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(value).any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + value.len()..].chars().next()))
+}
+
 /// What an execution record shows of content: each value the run was sent, or the caller's name,
 /// that its bytes hold, and each entry its `captured_inputs` fail to name by digest.
 fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut wrong: Vec<String> = values.iter().filter(|v| text.contains(v.as_str())).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
+    // every record names its run's outcome and result class, so a value equal to one is vocabulary
+    let named = |v: &str| v == ran.outcome || v == ran.result_class;
+    let mut wrong: Vec<String> = values.iter().filter(|v| !named(v) && holds_word(&text, v)).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
     let parsed = from_canonical(&bytes).map_err(|r| r.0)?;
     let captured: Vec<&str> = parsed.at(&["determinative", "captured_inputs"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
     let mut want = vec![captured_input("caller", &Value::Str(caller.to_string()))?];
@@ -433,9 +445,14 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             return Ok((wrong, None));
         }
         if let Some(name) = g.str_at(&["as"]) {
-            let id = ran.path.iter().rev().find_map(|s| s.outputs.get("id").and_then(Value::as_str).map(String::from))
+            let step = ran.path.iter().rev().find(|s| s.outputs.get("id").and_then(Value::as_str).is_some())
                 .ok_or_else(|| format!("case {number}: earlier request {} names `as: {name}`, and its run gives no id", i + 1))?;
-            ids.insert(name.to_string(), id);
+            // a request that creates several records gives each other one's identifier under its type
+            for (k, v) in &step.outputs.0 {
+                if let Some(id) = v.as_str() {
+                    ids.insert(if k == "id" { name.to_string() } else { format!("{name}.{k}") }, id.to_string());
+                }
+            }
         }
     }
     let before = records(&state, domain)?;
@@ -452,13 +469,18 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
         if log.len() != reached {
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
-        for v in content.iter().filter(|v| log_text.contains(v.as_str())) {
+        // each entry names its run's outcome and result class, so a value equal to one is vocabulary
+        let named = |v: &str| log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
+        for v in content.iter().filter(|v| !named(v) && holds_word(&log_text, v)) {
             wrong.push(format!("the request log holds the content {v:?}"));
         }
         if !ran.path.is_empty() {
             let last = log.last().cloned().unwrap_or(Value::Map(Map::default()));
             if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
                 wrong.push("the last log entry names another operation or outcome".into());
+            }
+            if last.get("account").is_none() && last.str_at(&["caller"]) != Some(pgc_ri2_runtime::captured_input("caller", &Value::Str(caller.into()))?.as_str()) {
+                wrong.push("the last log entry names neither an account nor the caller who asked".into());
             }
             let mut named: Vec<(String, String, String)> = last.get("changed").map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| (c.str_at(&["type"]).unwrap_or("").into(), c.str_at(&["id"]).unwrap_or("").into(), c.str_at(&["change"]).unwrap_or("").into())).collect();
@@ -480,6 +502,14 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     }
     if ran.refused_by.as_deref() != case.str_at(&["stops_at"]) {
         wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
+    }
+    // `announces`: the events the run announced, by identity, in order
+    if let Some(want) = expect.get("announces") {
+        let got: Vec<Value> = ran.announced.iter().filter_map(|e| e.get("event").cloned()).collect();
+        if Some(got.as_slice()) != want.as_list() {
+            let names: Vec<&str> = got.iter().filter_map(Value::as_str).collect();
+            wrong.push(format!("announces [{}], and the case expects other events", names.join(", ")));
+        }
     }
     if let Some(message) = expect.str_at(&["shows", "message"]) {
         if ran.says.as_deref() != Some(message) {

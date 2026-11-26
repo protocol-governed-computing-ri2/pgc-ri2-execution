@@ -136,6 +136,8 @@ pub struct Ran {
     pub request: Map,
     /// The digest of the operation, the caller and the request together.
     pub interaction_digest: String,
+    /// Each event the run announced (O-4), as `{event, carries}`, by event identity.
+    pub announced: Vec<Value>,
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -227,7 +229,8 @@ impl Snapshot {
 
     /// The changes a run of `workflow` may make (K2, K5), from its intent's `affects`. An object type
     /// changes by its declared transition: one with no `from` creates a record, one that keeps its
-    /// state updates it, and one into a final state removes it. A link type is created when the
+    /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
+    /// a field stays, and a transition into a final state updates it. A link type is created when the
     /// intent `adds` it, and removed when the intent `ends` it. An intent with no `affects` grants
     /// nothing, so its run only reads.
     fn grant(&self, workflow: &str) -> Result<records::Grant, String> {
@@ -243,10 +246,12 @@ impl Snapshot {
                 Some("object_type") => {
                     let to = a.str_at(&["to"]).ok_or_else(|| format!("{intent} changes {target} to no state"))?;
                     let finals = t.at(&["declaration", "lifecycle", "final"]).map(Value::list).unwrap_or(&[]);
+                    let kept_in_field = t.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[])
+                        .iter().any(|f| f.str_at(&["role"]) == Some("lifecycle"));
                     match a.str_at(&["from"]) {
                         None => "create",
                         Some(from) if from == to => "update",
-                        Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) => "remove",
+                        Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) && !kept_in_field => "remove",
                         Some(_) => "update",
                     }
                 }
@@ -262,6 +267,28 @@ impl Snapshot {
             grant.insert((name.to_string(), change));
         }
         Ok(grant)
+    }
+
+    /// Each event `workflow` names in `announces`, by identity, with the identifier of each record
+    /// it carries, from the records the run changed. An event announces only when the run changed
+    /// a record of every state it carries.
+    fn announced(&self, workflow: &str, changed: &[Value]) -> Vec<Value> {
+        let mut events: Vec<&str> = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"]))
+            .map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+        events.sort();
+        let mut out = Vec::new();
+        'event: for id in events {
+            let Some(a) = self.artifacts.get(id) else { continue };
+            let mut carried = Vec::new();
+            for (state, _) in a.at(&["declaration", "carries"]).and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
+                match changed.iter().find(|c| c.str_at(&["type"]) == Some(state.as_str())).and_then(|c| c.str_at(&["id"])) {
+                    Some(record) => carried.push(map(vec![("record", s(record)), ("state", s(&state))])),
+                    None => continue 'event,
+                }
+            }
+            out.push(map(vec![("carries", Value::List(carried)), ("event", s(id))]));
+        }
+        out
     }
 
     /// The address of an identity the plan names.
@@ -759,7 +786,7 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
 /// Run one request through the plan, then settle its store: a run that ends in a declared outcome
 /// keeps its changes, and any other run discards them. When the domain keeps a request log and the
 /// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
-/// account, the operation, how the run ended, each decision, the records the run changed and the
+/// account, or in a domain with no accounts the digest of the caller's name, the operation, how the run ended, each decision, the records the run changed and the
 /// request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
@@ -789,6 +816,8 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     }
     if ran.failure.is_some() || ran.refused_by.is_some() {
         sc.store.discard();
+    } else {
+        ran.announced = snap.announced(&ran.workflow, &sc.store.changes());
     }
     if reached && log {
         let mut entry = vec![
@@ -800,8 +829,10 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             ("request", s(&ran.interaction_digest)),
             ("result_class", s(&ran.result_class)),
         ];
-        if let Some(account) = &sc.account_id {
-            entry.push(("account", s(account)));
+        match &sc.account_id {
+            Some(account) => entry.push(("account", s(account))),
+            // a domain with no accounts names who asked by the digest its execution record captures
+            None => entry.push(("caller", s(&captured_input("caller", &s(caller))?))),
         }
         sc.store.append_log(map(entry));
     }
@@ -841,7 +872,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
-        request_digest, interaction_digest, request: request.clone() };
+        request_digest, interaction_digest, request: request.clone(), announced: Vec::new() };
 
     // the authorization, before the entries
     let auth = int(entry.get("authorization"));
@@ -1140,7 +1171,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("resulting_state", s(&resulting_state)),
             ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
-        ])),
+        ].into_iter().chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
         ("observational", map(vec![
             ("occurred_at", s(&now_ms())),
             ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
