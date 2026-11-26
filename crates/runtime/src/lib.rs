@@ -212,14 +212,21 @@ impl Snapshot {
                     let fields = declared.iter().filter_map(name).collect();
                     let required = declared.iter().filter(|f| f.get("required") == Some(&Value::Bool(true))).filter_map(name).collect();
                     let unique = declared.iter().filter_map(|f| Some((name(f)?, f.str_at(&["unique_within"])?.to_string()))).collect();
-                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique });
+                    // an identity of named fields, and how two identities compare (S1)
+                    let identity = match a.at(&["declaration", "identified_by"]) {
+                        Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(String::from).collect(),
+                        _ => Vec::new(),
+                    };
+                    let loose = a.str_at(&["declaration", "same_when"]) == Some("ignoring_case_and_repeated_spaces");
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
                     let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.object_type(t)).map(|(o, _)| o);
                     let (from, to) = (end("from")?, end("to")?);
                     let fields = vec![from.clone(), to.clone()];
-                    out.insert(link.to_string(), records::RecordType { required: fields.clone(), fields, owner: None, ends: Some((from, to)), unique: vec![] });
+                    let cardinality = a.str_at(&["declaration", "cardinality"]).map(String::from);
+                    out.insert(link.to_string(), records::RecordType { required: fields.clone(), fields, ends: Some((from, to)), cardinality, ..Default::default() });
                 }
                 _ => {}
             }
