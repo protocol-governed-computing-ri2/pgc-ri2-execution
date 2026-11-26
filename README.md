@@ -42,7 +42,7 @@ $X/run <snapshot> <operation> --caller "<name>" --state <dir> --evidence <dir> -
 $X/serve <snapshot> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
-Runbook sections 8b and 8c give each command in full, with the planted-defect and platform options.
+Runbook sections 7 and 9e give each command in full, with the planted-defect and platform options.
 
 ## What it reads, and what it produces
 
