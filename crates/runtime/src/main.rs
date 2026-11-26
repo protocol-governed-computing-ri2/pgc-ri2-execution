@@ -20,7 +20,7 @@ fn main() {
 }
 
 fn go() -> Result<i32, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags, mut request) = (Vec::new(), HashMap::new(), Map::default());
     let mut i = 0;
     while i < a.len() {

@@ -45,7 +45,38 @@ pub mod records;
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
 use pgc_ri2_host::{Component, Door, Effects, Host, Run, Target};
-use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
+use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, signature, Map, Value};
+
+/// The operator's public key this node trusts, from `--trust <public key file>`.
+static TRUST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Take `--trust <public key file>` out of a binary's arguments, and trust the key it holds. Each
+/// binary calls it first, and parses the rest as before.
+pub fn take_trust(args: Vec<String>) -> Result<Vec<String>, String> {
+    let mut rest = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--trust" {
+            let file = it.next().ok_or("--trust needs a public key file")?;
+            let key = signature::read_public(Path::new(&file))?;
+            TRUST.set(key).map_err(|_| "--trust is given twice".to_string())?;
+        } else {
+            rest.push(a);
+        }
+    }
+    Ok(rest)
+}
+
+/// Acceptance checks 1 to 5, and the operator's signature when the claimed profile asks for one
+/// (A-7, A-15): every node verifies the signed snapshot before it runs anything from it.
+pub fn verified(dir: &Path) -> Result<accept::Checked, String> {
+    let checked = accept::check(dir)?;
+    if signature::required(&checked.profile) {
+        let trusted = TRUST.get().ok_or_else(|| format!("{} asks for a signed snapshot: give --trust <public key file>", checked.claimed))?;
+        signature::verify(dir, trusted)?;
+    }
+    Ok(checked)
+}
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -156,7 +187,7 @@ impl Snapshot {
     /// Read a snapshot after acceptance checks 1 to 5, with its addresses and its execution plan,
     /// and check the plan.
     pub fn open(dir: &Path) -> Result<Snapshot, String> {
-        let checked = accept::check(dir)?;
+        let checked = verified(dir)?;
         let artifacts = accept::artifacts(dir)?.into_iter().collect();
         let projection = |name: &str| -> Result<Value, String> {
             let leaf = accept::leaf(dir, name).map_err(|e| format!("{e}; the claimed profile must select the {name} projection (D21)"))?;

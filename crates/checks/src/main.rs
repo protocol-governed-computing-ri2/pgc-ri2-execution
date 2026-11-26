@@ -69,7 +69,7 @@ fn main() {
 }
 
 fn args() -> Result<Args, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut fuel, mut evidence, mut planted, mut platform, mut inputs, mut plain) = (None, None, None, None, None, Vec::new());
     let mut i = 0;
     let next = |i: usize| a.get(i).cloned().ok_or(USAGE.to_string());
@@ -257,7 +257,7 @@ fn replied(found: &mut Found, label: &str, run: Run, fuel: u64) -> Option<(Vec<u
 fn check() -> Result<bool, String> {
     let a = args()?;
     let started = Instant::now();
-    let snapshot = accept::check(&a.snapshot)?;
+    let snapshot = pgc_ri2_runtime::verified(&a.snapshot)?;
     let (kind, artifact_value) = artifact(&a.snapshot, &a.component)?;
     let kind = kind.unwrap_or_default();
     let side_effect = match kind.as_str() {

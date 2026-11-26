@@ -87,7 +87,7 @@ fn kept(state: &Path) -> usize {
 }
 
 fn go() -> Result<bool, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags, mut given) = (Vec::new(), HashMap::new(), Vec::new());
     let mut i = 0;
     while i < a.len() {
