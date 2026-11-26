@@ -75,10 +75,18 @@ Every component is a core WebAssembly module with one interface: it exports `mem
 metering and deterministic arithmetic, on a fresh instance each time.
 
 **A side effect reaches the world only through the platform.** The host links one function into a
-domain side effect, `pgc.mutate_external`, and that function runs the platform's effect module. Only
-the effect module gets the two primitives that write: one appends to the intents-and-receipts log,
-and one appends to the place the side effect is bound to. A transform gets no function at all. A
-module that imports anything else fails to start.
+domain side effect: the one its step's door serves. `pgc.mutate_external` runs the platform's effect
+module, which writes an intent, hands the entry to the bound place and writes a receipt.
+`pgc.observe_external` runs the platform's observing module, which asks the bound place one question
+and gives back its answer. Only those two modules get the primitives that reach a place. A
+transform gets no function at all. A module that imports anything else fails to start.
+
+**A place is a local file or a mail server.** The side effect's `effect` names what its place
+`reaches`. A local file takes one line per entry. A mail server is one mailbox, which the runtime
+opens from its secrets file, `state/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
+mail crate reads the mailbox over IMAP and sends over SMTP, both under TLS. A change the server may
+have taken without saying so ends `unknown`, gets no receipt, and is reconciled at the next start: a
+send by looking for its message id in the sent folder, a mark by reading the message's marks.
 
 **A record store is reached only through the platform's store module.** The host links one
 primitive, `pgc.record`, into that module alone. The runtime's record store (`crates/runtime/src/records.rs`)
@@ -210,10 +218,12 @@ door. Try the name `someone else`, and the ingress refuses it by its own rule, w
 ```
 crates/
     host/        crate pgc-ri2-host: load, link and run a module under fuel
+    mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store module, end to end
+                 binary stand-in: a stand-in mail server, for an offline run
     http/        binary serve: the web edge on 127.0.0.1
 ```
 

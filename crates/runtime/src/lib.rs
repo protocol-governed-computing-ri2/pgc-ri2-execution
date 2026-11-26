@@ -24,9 +24,11 @@
 //!   condition language.
 //! - **A component step** runs the module the plan names, loaded from the snapshot's component leaf
 //!   and checked against the digest its binding names.
-//! - **A side effect** reaches the world only through the platform's effect module (D23). The log
-//!   lives at `<state>/platform/intents_and_receipts`, and the bound place at
-//!   `<state>/<namespace>/<place>`.
+//! - **A side effect** reaches the world only through the platform's doors (D23): the effect module
+//!   to change it, the observing module to read it. The log lives at
+//!   `<state>/platform/intents_and_receipts`. The side effect's `effect` names what its place
+//!   `reaches`. A local place is the file `<state>/<namespace>/<place>`. A mail server is the mailbox
+//!   its secrets file `<state>/<namespace>/<place>.secrets` declares ([`outside`]).
 //! - **A run that cannot go on stops with a closure failure** (EN-9): a component that runs out of
 //!   fuel where its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a
 //!   step with no module, or a rule that faults. The run still writes a full record (EV-3).
@@ -38,10 +40,11 @@
 //! Before any run, the runtime reconciles every intent that has no receipt. Each run writes two
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
+pub mod outside;
 pub mod records;
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
-use pgc_ri2_host::{Component, Door, Effects, Host, Run};
+use pgc_ri2_host::{Component, Door, Effects, Host, Run, Target};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
@@ -58,6 +61,7 @@ const BUDGET_EXHAUSTED: &str = "budget_exhausted";
 
 /// The imports a domain side effect may name, each served by one platform capability (D23, M6).
 const MUTATE_EXTERNAL: &str = "mutate_external";
+const OBSERVE_EXTERNAL: &str = "observe_external";
 const STORE_RECORDS: &str = "store_records";
 
 pub struct Snapshot {
@@ -85,6 +89,9 @@ pub struct Operation {
     pub account: bool,
     /// True when its intent declares no change, so a run of it only reads.
     pub reads_only: bool,
+    /// What its side effect asks an outside system, when it reaches one: `list`, `open`, `mark` or
+    /// `send`.
+    pub asks: Option<String>,
 }
 
 /// Where a run keeps state. Modules come only from the snapshot's component leaves.
@@ -482,9 +489,26 @@ impl Snapshot {
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
             let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.is_empty());
-            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only });
+            let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
+                .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, asks });
         }
         out
+    }
+
+    /// The secrets file of the one mailbox a step of the plan reaches, under `state`, when any step
+    /// reaches a mail server.
+    pub fn mailbox(&self, state: &Path) -> Option<PathBuf> {
+        for w in self.workflows() {
+            let ns = self.name(int(w.get("workflow"))).ok()?.split("::").next().unwrap_or("").to_string();
+            for step in list(w, "steps") {
+                let place = int(step.at(&["handler", "place"]));
+                if place != 0 && reaches(self, int(step.at(&["handler", "component"]))).ok().as_deref() == Some("mail_server") {
+                    return Some(state.join(&ns).join(format!("{}.secrets", self.name(place).ok()?)));
+                }
+            }
+        }
+        None
     }
 
     fn workflows(&self) -> &[Value] {
@@ -569,8 +593,29 @@ fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
     std::fs::write(&path, lines[start..].join("\n") + "\n").map_err(|e| e.to_string())
 }
 
-/// Every place a step of the plan writes to, under `state`.
-fn places(snap: &Snapshot, state: &Path) -> Result<Vec<PathBuf>, String> {
+/// What a side effect's place reaches, as its `effect` declares it.
+fn reaches(snap: &Snapshot, component: i64) -> Result<String, String> {
+    let c = snap.artifact(component)?;
+    c.str_at(&["declaration", "effect", "reaches"]).map(String::from)
+        .ok_or_else(|| format!("{} declares no outside system its effect reaches", snap.name(component).unwrap_or("its component")))
+}
+
+/// The place a side effect is bound to: a local file, or the mailbox its secrets file declares.
+fn target_of(snap: &Snapshot, state: &Path, ns: &str, component: i64, place: i64) -> Result<Target, String> {
+    let name = snap.name(place)?;
+    match reaches(snap, component)?.as_str() {
+        "local_place" => Ok(Target::File(state.join(ns).join(name))),
+        "mail_server" => {
+            let mailbox = outside::Mailbox::open(&state.join(ns).join(format!("{name}.secrets")))?;
+            Ok(Target::Outside(Rc::new(RefCell::new(mailbox))))
+        }
+        other => Err(format!("{} reaches {other}, which this runtime does not reach", snap.name(component)?)),
+    }
+}
+
+/// Every place a step of the plan changes, under `state`, with what it reaches: `local_place` or
+/// `mail_server`.
+fn places(snap: &Snapshot, state: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     for w in snap.workflows() {
         let ns = snap.name(int(w.get("workflow")))?.split("::").next().unwrap_or("").to_string();
@@ -578,28 +623,49 @@ fn places(snap: &Snapshot, state: &Path) -> Result<Vec<PathBuf>, String> {
             let place = int(step.at(&["handler", "place"]));
             let capability = snap.name(int(step.at(&["handler", "effect", "capability"]))).unwrap_or("");
             if place != 0 && snap.serves(capability) == Some(MUTATE_EXTERNAL) {
-                out.push(state.join(&ns).join(snap.name(place)?));
+                let r = reaches(snap, int(step.at(&["handler", "component"])))?;
+                let at = state.join(&ns).join(snap.name(place)?);
+                out.push((r.clone(), if r == "mail_server" { at.with_file_name(format!("{}.secrets", snap.name(place)?)) } else { at }));
             }
         }
     }
     Ok(out)
 }
 
-/// Write a receipt for every intent the log holds without one. The intent's entry is `mutated`
-/// when a place the plan writes to holds a line that carries the intent's id, and `not_mutated`
-/// otherwise. Gives the intents it reconciled.
+/// Write a receipt for every intent the log holds without one, and give the intents it reconciled.
+///
+/// - An entry for a local place is `mutated` when a place the plan writes to holds a line that
+///   carries the intent's id, and `not_mutated` otherwise.
+/// - An entry for a mail server asks that mailbox: a send is `mutated` when the sent folder holds
+///   its message id, and a mark when the message has the state it asked for. When the mailbox cannot
+///   answer now, the intent stays open for the next start.
 pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     let log = state.join("platform").join("intents_and_receipts");
     let lines: Vec<Value> = std::fs::read_to_string(&log).unwrap_or_default().lines()
         .map(|l| from_canonical(l.as_bytes()).map_err(|r| format!("{}: {}", log.display(), r.0))).collect::<Result<_, _>>()?;
     let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt")).map(|l| int(l.get("intent"))).collect();
-    let held: Vec<i64> = places(snap, state)?.iter().flat_map(|p| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+    let all = places(snap, state)?;
+    let held: Vec<i64> = all.iter().filter(|(r, _)| r == "local_place").flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
         .filter_map(|l| from_canonical(l.as_bytes()).ok()).map(|v| int(v.get("intent"))).collect();
+    let mailboxes: Vec<&PathBuf> = all.iter().filter(|(r, _)| r == "mail_server").map(|(_, p)| p).collect();
     let mut done = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let id = (i + 1) as i64;
         if l.str_at(&["record"]) == Some("intent") && !receipted.contains(&id) {
-            let outcome = if held.contains(&id) { "mutated" } else { "not_mutated" };
+            let entry = l.get("entry").cloned().unwrap_or(Value::Map(Map::default()));
+            let outcome = if entry.get("asks").is_some() {
+                let [secrets] = mailboxes.as_slice() else { continue };
+                let Ok(mailbox) = outside::Mailbox::open(secrets) else { continue };
+                match outside::holds(&mailbox, &entry, id) {
+                    Some(true) => "mutated",
+                    Some(false) => "not_mutated",
+                    None => continue,
+                }
+            } else if held.contains(&id) {
+                "mutated"
+            } else {
+                "not_mutated"
+            };
             let receipt = canonical(&map(vec![("intent", Value::Int(id)), ("outcome", s(outcome)), ("reconciled", Value::Bool(true)), ("record", s("receipt"))])).map_err(|r| r.0)?;
             let mut f = std::fs::OpenOptions::new().append(true).open(&log).map_err(|e| e.to_string())?;
             f.write_all(&receipt).and_then(|_| f.write_all(b"\n")).map_err(|e| e.to_string())?;
@@ -930,14 +996,20 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                         Err(e) => return Ok(stop(ran, Some(record), e)),
                     };
                     match snap.serves(&capability) {
-                        Some(MUTATE_EXTERNAL) => {
+                        Some(door @ (MUTATE_EXTERNAL | OBSERVE_EXTERNAL)) => {
+                            let target = match target_of(snap, &places_at.state, &ns, component_addr, int(handler.get("place"))) {
+                                Ok(t) => t,
+                                Err(e) => return Ok(stop(ran, Some(record), e)),
+                            };
                             let effects = Effects {
                                 platform,
+                                serves: door.to_string(),
                                 log: places_at.state.join("platform").join("intents_and_receipts"),
-                                target: places_at.state.join(&ns).join(snap.name(int(handler.get("place")))?),
+                                target,
                                 target_refuses: false,
                             };
-                            for p in [&effects.log, &effects.target] {
+                            std::fs::create_dir_all(places_at.state.join("platform")).map_err(|e| e.to_string())?;
+                            if let Target::File(p) = &effects.target {
                                 std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
                             }
                             host.run_effect(&module_now, &request_bytes, fuel, &effects)

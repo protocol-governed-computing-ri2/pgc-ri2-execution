@@ -22,6 +22,12 @@
 //! entry names the case's operation and outcome, and exactly the records the case changed. The log
 //! holds no content.
 //!
+//! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
+//! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
+//! server that holds the given mailbox, through a secrets file at `<state>/<domain>/<place>.secrets`
+//! (C6-6). The execution record must hold none of the mailbox's content and none of the request's
+//! values (C6-5).
+//!
 //! **Every execution record of such a case holds no content (C-5).** Its `captured_inputs` name the
 //! caller and each entry sent by digest, and its bytes hold no value the requests sent and no
 //! caller's name.
@@ -35,6 +41,7 @@
 mod json;
 
 use pgc_ri2_host::Host;
+use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
 use pgc_ri2_runtime::{captured_input, reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
@@ -59,7 +66,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Lines kept in every bound place under `state`: every file outside `platform/`.
+/// Lines kept in every bound place under `state`: every file outside `platform/`, except a
+/// mailbox's secrets file.
 fn kept(state: &Path) -> usize {
     let mut n = 0;
     for ns in std::fs::read_dir(state).into_iter().flatten().flatten() {
@@ -67,6 +75,9 @@ fn kept(state: &Path) -> usize {
             continue;
         }
         for f in std::fs::read_dir(ns.path()).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "secrets") {
+                continue;
+            }
             n += std::fs::read_to_string(f.path()).unwrap_or_default().lines().count();
         }
     }
@@ -158,6 +169,17 @@ fn go() -> Result<bool, String> {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         let places = Places { state: state.clone() };
+        let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
+        let server = match mailbox {
+            Some(m) => {
+                let (server, account) = stand_in(m.get("given").unwrap_or(&Value::Map(Map::default())))?;
+                let place = m.str_at(&["place"]).ok_or_else(|| format!("case {number}: its mailbox names no place"))?;
+                std::fs::create_dir_all(state.join(&domain)).map_err(|e| e.to_string())?;
+                std::fs::write(state.join(&domain).join(format!("{place}.secrets")), account.text()).map_err(|e| e.to_string())?;
+                Some(server)
+            }
+            None => None,
+        };
         reconcile(&snap, &state)?;
         let caller = case.str_at(&["caller"]).unwrap_or("");
         let public = case.str_at(&["public_name"]).unwrap_or("");
@@ -187,6 +209,29 @@ fn go() -> Result<bool, String> {
         if let Some(gives) = expect.get("gives") {
             if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| v == gives)) {
                 wrong.push("no step gives what the case gives".into());
+            }
+        }
+        if let (Some(m), Some(server)) = (mailbox, &server) {
+            if let Some(after) = m.get("after") {
+                let now = stand_in_state(server);
+                for key in ["inbox", "sent"] {
+                    if let Some(want) = after.get(key) {
+                        if now.get(key) != Some(want) {
+                            wrong.push(format!("the mailbox's {key} is not what the case expects after"));
+                        }
+                    }
+                }
+            }
+            let bytes = std::fs::read_to_string(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
+            let mut content: Vec<String> = request.0.iter().filter_map(|(_, v)| v.as_str().map(String::from)).collect();
+            for msg in m.at(&["given", "inbox"]).map(Value::list).unwrap_or(&[]) {
+                content.extend(["from", "subject", "text"].iter().filter_map(|k| msg.str_at(&[k]).map(String::from)));
+            }
+            // a short value counts only as a whole JSON string; a longer one anywhere
+            for c in content.iter().map(|c| c.trim()).filter(|c| c.len() >= 3) {
+                if bytes.contains(&format!("\"{c}\"")) || (c.len() >= 8 && bytes.contains(c)) {
+                    wrong.push(format!("the execution record holds {c:?}, which is content"));
+                }
             }
         }
         let keeps = expect.str_at(&["keeps"]).unwrap_or("");

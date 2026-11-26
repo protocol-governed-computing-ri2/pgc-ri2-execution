@@ -10,6 +10,9 @@
 //! stores, through the platform capability that serves its import (D23):
 //!
 //! - **through the effect module** (`mutate_external`), against a scratch log and place;
+//! - **through either door to a mail server**, when its `effect` reaches `mail_server`, against a
+//!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
+//!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
 //! - **through the store module** (`store_records`), against a scratch record store that holds the
 //!   set's `store`, for the set's `caller`, in the scope a run gives that caller. The run commits when
 //!   its reply names a declared outcome, and the store must then hold exactly the set's `after`. A set
@@ -27,8 +30,9 @@
 //! | identity | The record names the module by its digest, a planted module differs from it, and the platform's module is the one its `PBCS` binds |
 
 mod json;
+mod mail_sets;
 
-use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run};
+use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run, Target};
 use pgc_ri2_runtime::{scope_for, Snapshot};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::cell::RefCell;
@@ -330,6 +334,9 @@ fn check() -> Result<bool, String> {
     let (ran, of) = if side_effect && serves == "store_records" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         store_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
+    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some("mail_server") {
+        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
+        mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
     } else if side_effect {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
@@ -344,9 +351,10 @@ fn check() -> Result<bool, String> {
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let dir = scratch()?;
-                let effects = Effects { platform: platform.clone(), log: dir.join("intents_and_receipts"), target: dir.join("place"), target_refuses: refuses };
+                let place = dir.join("place");
+                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses };
                 let run = host.run_effect(&component, &request, a.fuel, &effects);
-                let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&effects.target).unwrap_or_default());
+                let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&place).unwrap_or_default());
                 runs.push((run, stores));
                 let _ = std::fs::remove_dir_all(&dir);
             }
