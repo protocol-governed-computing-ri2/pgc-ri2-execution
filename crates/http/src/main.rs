@@ -27,6 +27,10 @@
 //! - At first start the secrets file is missing, so the front page asks for the person's name, Gmail
 //!   address and app password, and writes the file, readable by its owner alone. The values never
 //!   enter a request, a record or the snapshot.
+//! - Gmail takes only an app password, 16 letters, so the page refuses any other password and
+//!   says where to make one.
+//! - When the inbox cannot be listed, the page offers to set the mailbox up again, which deletes
+//!   the secrets file.
 //! - After that, the front page is the inbox: one page of messages, newest first, each linking to
 //!   the message. A message shows its text and a form for each mark. A form sends a message.
 //! - Every view and every form runs a declared operation through the runtime, with the name the
@@ -153,6 +157,7 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     } else { match (method.as_str(), target.split_once('?').map_or(target.as_str(), |(p, _)| p)) {
         ("GET", "/") if mail_ops(edge).is_some() => ("200 OK", inbox(edge, &param(&target, "page"))),
         ("POST", "/setup") if mail_ops(edge).is_some() => ("200 OK", setup(edge, &form(&body))),
+        ("POST", "/reset") if mail_ops(edge).is_some() => ("200 OK", reset(edge)),
         ("GET", "/message") if mail_ops(edge).is_some() => ("200 OK", message(edge, &param(&target, "message"))),
         ("GET", "/") => ("200 OK", front(edge)),
         ("GET", "/home") => ("200 OK", home(edge, &decode(target.split_once("caller=").map_or("", |(_, c)| c.split('&').next().unwrap_or(""))))),
@@ -191,7 +196,7 @@ fn setup_form(note: &str) -> String {
     layout("Set up your mailbox", &format!("{note}<p class=\"lead\">Give these once. The platform keeps them in a secrets file on this machine, readable by you alone, and never in a request, a record or the snapshot.</p>\
 <form method=\"post\" action=\"/setup\"><label>Your name<input name=\"name\" required autocomplete=\"name\"></label>\
 <label>Gmail address<input name=\"address\" type=\"email\" required autocomplete=\"email\"></label>\
-<label>App password<input name=\"password\" type=\"password\" required autocomplete=\"off\"><small>Google Account → Security → 2-Step Verification → App passwords. IMAP must be on in Gmail's settings.</small></label>\
+<label>App password<input name=\"password\" type=\"password\" required autocomplete=\"off\"><small>16 letters from https://myaccount.google.com/apppasswords, which needs 2-Step Verification on. Your regular Gmail password does not work here. IMAP must be on in Gmail's settings.</small></label>\
 <button>Save</button></form>"))
 }
 
@@ -206,10 +211,28 @@ fn setup(edge: &Edge, fields: &[(String, String)]) -> String {
         return setup_form("<p class=\"bad\">Give a name, a Gmail address and an app password.</p>");
     }
     let account = Account::gmail(&name, &address, &password);
+    if account.password.len() != 16 || !account.password.chars().all(|c| c.is_ascii_alphabetic()) {
+        return setup_form("<p class=\"bad\">Gmail takes an app password: 16 letters, which Google shows in groups of four. Your regular Gmail password does not work here. Make one at https://myaccount.google.com/apppasswords.</p>");
+    }
     match write_secrets(&ops.secrets, &account.text()) {
         Ok(()) => layout("Mailbox set up", "<p class=\"says\">The mailbox is set up.</p><p><a href=\"/\">Open your inbox</a></p>"),
         Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be written: {}</p>", esc(&e))),
     }
+}
+
+/// Delete the secrets file, so the next page asks for the mailbox again.
+fn reset(edge: &Edge) -> String {
+    let ops = mail_ops(edge).expect("the route checks for a mailbox");
+    match std::fs::remove_file(&ops.secrets) {
+        Ok(()) => setup_form("<p class=\"says\">The saved mailbox is deleted.</p>"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => setup_form(""),
+        Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be deleted: {}</p>", esc(&e.to_string()))),
+    }
+}
+
+/// The form that sets the mailbox up again.
+fn set_up_again() -> String {
+    "<form method=\"post\" action=\"/reset\" class=\"inline\"><button>Set up again</button></form><p class=\"lead\">This deletes the saved name, address and app password.</p>".into()
 }
 
 /// Write the secrets file, readable and writable by its owner alone.
@@ -276,7 +299,10 @@ fn inbox(edge: &Edge, page: &str) -> String {
                 body.push_str(&format!("<p>Page {n} · {}</p>", nav.join(" · ")));
             }
         }
-        Ok((ran, _)) => body.push_str(&says(&ran)),
+        Ok((ran, _)) => {
+            body.push_str(&says(&ran));
+            body.push_str(&set_up_again());
+        }
         Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
     }
     let fields = "<label>To<input name=\"in.to\" required><small>One or more addresses, separated by commas</small></label><label>Subject<input name=\"in.subject\"></label><label>Text<textarea name=\"in.text\" rows=\"6\"></textarea></label>";
