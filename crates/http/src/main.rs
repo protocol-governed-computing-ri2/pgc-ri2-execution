@@ -231,7 +231,7 @@ fn table(records: &[Value]) -> String {
     format!("<div class=\"scroll\"><table><tr>{head}</tr>{rows}</table></div>")
 }
 
-/// The operation's public name as a heading: `webmail.list_contacts` reads "List contacts".
+/// The operation's public name as a heading: `address_book.list_contacts` reads "List contacts".
 fn titled(operation: &str) -> String {
     words(operation.rsplit('.').next().unwrap_or(operation))
 }
