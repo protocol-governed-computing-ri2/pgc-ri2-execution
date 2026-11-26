@@ -5,11 +5,14 @@
 //! the record lists that digest (3e §5.3). The generator writes a runtime binding only from an
 //! admitted record, and construction never reads it (D20, AI-15).
 //!
-//! A transform runs every run case that reaches it: a case reaches it when no rule stops it first
-//! (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
+//! A transform runs every run case that reaches it: a case reaches it when it runs the intent of the
+//! transform's workflow, and no rule stops it first (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
 //! stores, through the platform capability that serves its import (D23):
 //!
 //! - **through the effect module** (`mutate_external`), against a scratch log and place;
+//! - **through either door to a mail server**, when its `effect` reaches `mail_server`, against a
+//!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
+//!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
 //! - **through the store module** (`store_records`), against a scratch record store that holds the
 //!   set's `store`, for the set's `caller`, in the scope a run gives that caller. The run commits when
 //!   its reply names a declared outcome, and the store must then hold exactly the set's `after`. A set
@@ -27,8 +30,9 @@
 //! | identity | The record names the module by its digest, a planted module differs from it, and the platform's module is the one its `PBCS` binds |
 
 mod json;
+mod mail_sets;
 
-use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run};
+use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run, Target};
 use pgc_ri2_runtime::{scope_for, Snapshot};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::cell::RefCell;
@@ -65,7 +69,7 @@ fn main() {
 }
 
 fn args() -> Result<Args, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut fuel, mut evidence, mut planted, mut platform, mut inputs, mut plain) = (None, None, None, None, None, Vec::new());
     let mut i = 0;
     let next = |i: usize| a.get(i).cloned().ok_or(USAGE.to_string());
@@ -253,7 +257,7 @@ fn replied(found: &mut Found, label: &str, run: Run, fuel: u64) -> Option<(Vec<u
 fn check() -> Result<bool, String> {
     let a = args()?;
     let started = Instant::now();
-    let snapshot = accept::check(&a.snapshot)?;
+    let snapshot = pgc_ri2_runtime::verified(&a.snapshot)?;
     let (kind, artifact_value) = artifact(&a.snapshot, &a.component)?;
     let kind = kind.unwrap_or_default();
     let side_effect = match kind.as_str() {
@@ -330,6 +334,9 @@ fn check() -> Result<bool, String> {
     let (ran, of) = if side_effect && serves == "store_records" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         store_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
+    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some("mail_server") {
+        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
+        mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
     } else if side_effect {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
@@ -344,9 +351,10 @@ fn check() -> Result<bool, String> {
             let mut runs = Vec::new();
             for _ in 0..2 {
                 let dir = scratch()?;
-                let effects = Effects { platform: platform.clone(), log: dir.join("intents_and_receipts"), target: dir.join("place"), target_refuses: refuses };
+                let place = dir.join("place");
+                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses };
                 let run = host.run_effect(&component, &request, a.fuel, &effects);
-                let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&effects.target).unwrap_or_default());
+                let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&place).unwrap_or_default());
                 runs.push((run, stores));
                 let _ = std::fs::remove_dir_all(&dir);
             }
@@ -390,8 +398,10 @@ fn check() -> Result<bool, String> {
         (captured.len(), n)
     } else {
         let cases = read_json(&a.cases)?;
+        // a case reaches the transform when it runs the workflow's own intent and no rule stops it
+        let intent = workflow.str_at(&["declaration", "intent"]);
         let reached: Vec<Value> = cases.get("run_cases").map(Value::list).unwrap_or(&[]).iter()
-            .filter(|c| c.get("stops_at").is_none()).cloned().collect();
+            .filter(|c| c.get("stops_at").is_none() && c.str_at(&["intent"]) == intent).cloned().collect();
         let mut ran = 0;
         for case in &reached {
             let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };

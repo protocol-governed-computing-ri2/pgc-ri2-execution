@@ -1,4 +1,4 @@
-//! `run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...`:
+//! `run-cases <snapshot> <cases.json> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...`:
 //! run every run case of a domain end to end through the runtime, each on fresh state, and judge
 //! what it gave against what the case expects. Each run writes its execution record.
 //!
@@ -10,10 +10,12 @@
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
 //! for its own caller, and each must end in the outcome it expects. A request that names `as` keeps
-//! the identifier its run gives, and later requests write `@name` for it. Then the case's request
+//! the identifier its run gives, and later requests write `@name` for it. A run that creates several
+//! records gives each other one's identifier under its type, and later requests write
+//! `@name.<type>` for it. Then the case's request
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
-//! changes. A case's `gives_each` names, for each field, the values the records a step gives hold,
+//! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
 //! in order. A planted file that names `kills` runs that case again with the planted module, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
@@ -21,6 +23,12 @@
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
 //! entry names the case's operation and outcome, and exactly the records the case changed. The log
 //! holds no content.
+//!
+//! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
+//! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
+//! server that holds the given mailbox, through a secrets file at `<state>/<domain>/<place>.secrets`
+//! (C6-6). The execution record must hold none of the mailbox's content and none of the request's
+//! values (C6-5).
 //!
 //! **Every execution record of such a case holds no content (C-5).** Its `captured_inputs` name the
 //! caller and each entry sent by digest, and its bytes hold no value the requests sent and no
@@ -35,13 +43,14 @@
 mod json;
 
 use pgc_ri2_host::Host;
+use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
 use pgc_ri2_runtime::{captured_input, reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --modules <dir> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...";
+const USAGE: &str = "usage: run-cases <snapshot> <cases.json> --evidence <dir> --fuel <units> [--planted <planted.json> <planted.wasm>]...";
 
 fn main() {
     std::process::exit(match go() {
@@ -59,7 +68,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Lines kept in every bound place under `state`: every file outside `platform/`.
+/// Lines kept in every bound place under `state`: every file outside `platform/`, except a
+/// mailbox's secrets file.
 fn kept(state: &Path) -> usize {
     let mut n = 0;
     for ns in std::fs::read_dir(state).into_iter().flatten().flatten() {
@@ -67,6 +77,9 @@ fn kept(state: &Path) -> usize {
             continue;
         }
         for f in std::fs::read_dir(ns.path()).into_iter().flatten().flatten() {
+            if f.path().extension().is_some_and(|e| e == "secrets") {
+                continue;
+            }
             n += std::fs::read_to_string(f.path()).unwrap_or_default().lines().count();
         }
     }
@@ -74,7 +87,7 @@ fn kept(state: &Path) -> usize {
 }
 
 fn go() -> Result<bool, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags, mut given) = (Vec::new(), HashMap::new(), Vec::new());
     let mut i = 0;
     while i < a.len() {
@@ -97,7 +110,9 @@ fn go() -> Result<bool, String> {
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open(&PathBuf::from(snapshot))?;
     let host = Host::default();
-    let modules = PathBuf::from(flag("modules")?);
+    if let Some(k) = flags.keys().find(|k| !["evidence", "fuel"].contains(&k.as_str())) {
+        return Err(format!("--{k} is not a flag of run-cases. {USAGE}"));
+    }
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     let mut planted = Vec::new();
@@ -120,7 +135,7 @@ fn go() -> Result<bool, String> {
         let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };
         let expect = case.get("expect").ok_or_else(|| format!("case {number} expects nothing"))?;
         if case.get("given").is_some_and(|g| g.as_list().is_some()) {
-            let (wrong, record) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
+            let (wrong, record) = stateful(&snap, &host, &evidence, fuel, &domain, keeps, case, &HashMap::new())?;
             if let Some(record) = &record {
                 captured.push(Value::Str(determination_of(&evidence.join(format!("{record}.json")))?));
                 files.push(Value::Str(record.clone()));
@@ -155,7 +170,18 @@ fn go() -> Result<bool, String> {
         let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-        let places = Places { modules: modules.clone(), state: state.clone() };
+        let places = Places { state: state.clone() };
+        let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
+        let server = match mailbox {
+            Some(m) => {
+                let (server, account) = stand_in(m.get("given").unwrap_or(&Value::Map(Map::default())))?;
+                let place = m.str_at(&["place"]).ok_or_else(|| format!("case {number}: its mailbox names no place"))?;
+                std::fs::create_dir_all(state.join(&domain)).map_err(|e| e.to_string())?;
+                std::fs::write(state.join(&domain).join(format!("{place}.secrets")), account.text()).map_err(|e| e.to_string())?;
+                Some(server)
+            }
+            None => None,
+        };
         reconcile(&snap, &state)?;
         let caller = case.str_at(&["caller"]).unwrap_or("");
         let public = case.str_at(&["public_name"]).unwrap_or("");
@@ -187,6 +213,29 @@ fn go() -> Result<bool, String> {
                 wrong.push("no step gives what the case gives".into());
             }
         }
+        if let (Some(m), Some(server)) = (mailbox, &server) {
+            if let Some(after) = m.get("after") {
+                let now = stand_in_state(server);
+                for key in ["inbox", "sent"] {
+                    if let Some(want) = after.get(key) {
+                        if now.get(key) != Some(want) {
+                            wrong.push(format!("the mailbox's {key} is not what the case expects after"));
+                        }
+                    }
+                }
+            }
+            let bytes = std::fs::read_to_string(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
+            let mut content: Vec<String> = request.0.iter().filter_map(|(_, v)| v.as_str().map(String::from)).collect();
+            for msg in m.at(&["given", "inbox"]).map(Value::list).unwrap_or(&[]) {
+                content.extend(["from", "subject", "text"].iter().filter_map(|k| msg.str_at(&[k]).map(String::from)));
+            }
+            // a short value counts only as a whole JSON string; a longer one anywhere
+            for c in content.iter().map(|c| c.trim()).filter(|c| c.len() >= 3) {
+                if bytes.contains(&format!("\"{c}\"")) || (c.len() >= 8 && bytes.contains(c)) {
+                    wrong.push(format!("the execution record holds {c:?}, which is content"));
+                }
+            }
+        }
         let keeps = expect.str_at(&["keeps"]).unwrap_or("");
         let want_lines = if keeps.contains("appended") { 1 } else if keeps == "nothing" { 0 } else { lines };
         if lines != want_lines {
@@ -209,7 +258,7 @@ fn go() -> Result<bool, String> {
         if let Some(Value::Int(n)) = p.get("kills") {
             let case = all.iter().find(|c| c.get("case") == Some(&Value::Int(*n))).ok_or_else(|| format!("the planted defect kills case {n}, which the file lacks"))?;
             let overrides = HashMap::from([(component.clone(), module.clone())]);
-            let (wrong, _) = stateful(&snap, &host, &modules, &evidence, fuel, &domain, keeps, case, &overrides)?;
+            let (wrong, _) = stateful(&snap, &host, &evidence, fuel, &domain, keeps, case, &overrides)?;
             let shown = wrong.join("; ");
             let makes = p.str_at(&["makes"]).unwrap_or("");
             if wrong.is_empty() {
@@ -312,12 +361,22 @@ fn diff(before: &Map, after: &Map) -> Vec<(String, String, String, Map)> {
     out
 }
 
+/// True when `text` holds `value` as a whole word: no letter, digit or underscore touches either
+/// end. So the value `accepted` is found in `"accepted"` and in `was accepted.`, and never inside
+/// `participant_accepted` or `unaccepted`.
+fn holds_word(text: &str, value: &str) -> bool {
+    let part = |c: Option<char>| c.is_some_and(|c| c.is_alphanumeric() || c == '_');
+    text.match_indices(value).any(|(at, _)| !part(text[..at].chars().next_back()) && !part(text[at + value.len()..].chars().next()))
+}
+
 /// What an execution record shows of content: each value the run was sent, or the caller's name,
 /// that its bytes hold, and each entry its `captured_inputs` fail to name by digest.
 fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
-    let mut wrong: Vec<String> = values.iter().filter(|v| text.contains(v.as_str())).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
+    // every record names its run's outcome and result class, so a value equal to one is vocabulary
+    let named = |v: &str| v == ran.outcome || v == ran.result_class;
+    let mut wrong: Vec<String> = values.iter().filter(|v| !named(v) && holds_word(&text, v)).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
     let parsed = from_canonical(&bytes).map_err(|r| r.0)?;
     let captured: Vec<&str> = parsed.at(&["determinative", "captured_inputs"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
     let mut want = vec![captured_input("caller", &Value::Str(caller.to_string()))?];
@@ -358,14 +417,14 @@ fn content_of(case: &Value) -> Vec<String> {
 /// Run one case of a domain that keeps records: its earlier requests, its request, and the check of
 /// what it changed. Gives what went wrong, and the case's execution record.
 #[allow(clippy::too_many_arguments)]
-fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel: u64, domain: &str, keeps: bool, case: &Value,
+fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &str, keeps: bool, case: &Value,
     overrides: &HashMap<String, pgc_ri2_host::Component>) -> Result<(Vec<String>, Option<String>), String> {
     let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => 0 };
     let expect = case.get("expect").ok_or("a case expects nothing")?;
     let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-    let places = Places { modules: modules.to_path_buf(), state: state.clone() };
+    let places = Places { state: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);
@@ -386,9 +445,14 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
             return Ok((wrong, None));
         }
         if let Some(name) = g.str_at(&["as"]) {
-            let id = ran.path.iter().rev().find_map(|s| s.outputs.get("id").and_then(Value::as_str).map(String::from))
+            let step = ran.path.iter().rev().find(|s| s.outputs.get("id").and_then(Value::as_str).is_some())
                 .ok_or_else(|| format!("case {number}: earlier request {} names `as: {name}`, and its run gives no id", i + 1))?;
-            ids.insert(name.to_string(), id);
+            // a request that creates several records gives each other one's identifier under its type
+            for (k, v) in &step.outputs.0 {
+                if let Some(id) = v.as_str() {
+                    ids.insert(if k == "id" { name.to_string() } else { format!("{name}.{k}") }, id.to_string());
+                }
+            }
         }
     }
     let before = records(&state, domain)?;
@@ -405,13 +469,18 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
         if log.len() != reached {
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
-        for v in content.iter().filter(|v| log_text.contains(v.as_str())) {
+        // each entry names its run's outcome and result class, so a value equal to one is vocabulary
+        let named = |v: &str| log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
+        for v in content.iter().filter(|v| !named(v) && holds_word(&log_text, v)) {
             wrong.push(format!("the request log holds the content {v:?}"));
         }
         if !ran.path.is_empty() {
             let last = log.last().cloned().unwrap_or(Value::Map(Map::default()));
             if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
                 wrong.push("the last log entry names another operation or outcome".into());
+            }
+            if last.get("account").is_none() && last.str_at(&["caller"]) != Some(pgc_ri2_runtime::captured_input("caller", &Value::Str(caller.into()))?.as_str()) {
+                wrong.push("the last log entry names neither an account nor the caller who asked".into());
             }
             let mut named: Vec<(String, String, String)> = last.get("changed").map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| (c.str_at(&["type"]).unwrap_or("").into(), c.str_at(&["id"]).unwrap_or("").into(), c.str_at(&["change"]).unwrap_or("").into())).collect();
@@ -433,6 +502,14 @@ fn stateful(snap: &Snapshot, host: &Host, modules: &Path, evidence: &Path, fuel:
     }
     if ran.refused_by.as_deref() != case.str_at(&["stops_at"]) {
         wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
+    }
+    // `announces`: the events the run announced, by identity, in order
+    if let Some(want) = expect.get("announces") {
+        let got: Vec<Value> = ran.announced.iter().filter_map(|e| e.get("event").cloned()).collect();
+        if Some(got.as_slice()) != want.as_list() {
+            let names: Vec<&str> = got.iter().filter_map(Value::as_str).collect();
+            wrong.push(format!("announces [{}], and the case expects other events", names.join(", ")));
+        }
     }
     if let Some(message) = expect.str_at(&["shows", "message"]) {
         if ran.says.as_deref() != Some(message) {

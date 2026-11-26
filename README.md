@@ -20,6 +20,7 @@ sealed snapshot + request → run · serve → outcome + execution record
 | Crate | Holds |
 |---|---|
 | `crates/host` | Loads a core WebAssembly module, checks its imports, and runs it in `wasmi` under fuel |
+| `crates/mail` | Reads a mailbox over IMAP and sends over SMTP, both under TLS, and serves a stand-in mail server for run cases |
 | `crates/checks` | `check-component`, the six checks of one component, and `run-cases`, which runs every run case of a domain end to end |
 | `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address |
 | `crates/http` | `serve`: a web page on 127.0.0.1 that runs each operation through the runtime |
@@ -36,19 +37,23 @@ cargo test
 ```sh
 X=target/release
 $X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
-$X/run-cases <snapshot> <run_cases.json> --modules <dir> --evidence <dir> --fuel <n>
-$X/run <snapshot> <operation> --caller "<name>" --modules <dir> --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
+$X/run <snapshot> <operation> --caller "<name>" --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/serve <snapshot> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
-Runbook sections 8b and 8c give each command in full, with the planted-defect and platform options.
+Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a
+signed manifest only when the operator's signature holds under that key (`SPECIFICATION.md` §5 in
+`pgc-ri2-snapshot`).
+
+Runbook sections 7 and 9e give each command in full, with the planted-defect and platform options.
 
 ## What it reads, and what it produces
 
 | Reads | From |
 |---|---|
 | The execution plan and addresses | The sealed snapshot |
-| Each module | `modules/<digest>.wasm`, by the digest its binding names |
+| Each module | The snapshot's component leaf, checked against the digest its binding names |
 
 | Produces | Where |
 |---|---|
@@ -63,5 +68,6 @@ Runbook sections 8b and 8c give each command in full, with the planted-defect an
 | `wasmi` | Runs core WebAssembly modules deterministically, and stops each run when its fuel runs out |
 | `pgc-ri2-snapshot-format` | Reads a sealed snapshot, and writes canonical records |
 | `pgc-ri2-conditions` | Evaluates a domain's rules and an ingress's authorization |
+| `rustls`, `webpki-roots` | TLS to a mail server, and the roots that check its certificate |
 
 The web edge uses the standard library's TCP listener.

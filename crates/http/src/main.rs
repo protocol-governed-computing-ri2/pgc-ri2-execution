@@ -1,4 +1,4 @@
-//! `serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [--port <n>]`:
+//! `serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]`:
 //! the interaction boundary for people, over HTTP (C7-1).
 //!
 //! The server listens on 127.0.0.1 only, as the platform's interaction binding requires
@@ -20,6 +20,22 @@
 //! Every view and every form runs a declared operation through the runtime, so the page reaches the
 //! records only as the operation's own rules allow.
 //!
+//! **A domain that reaches a mailbox gets a mail page** (platform ledger C6-3, C6-4). The server
+//! finds the mailbox's secrets file in the snapshot's plan, and each operation's role by what its
+//! side effect `asks`: `list`, `open`, `mark` or `send`.
+//!
+//! - At first start the secrets file is missing, so the front page asks for the person's name, Gmail
+//!   address and app password, and writes the file, readable by its owner alone. The values never
+//!   enter a request, a record or the snapshot.
+//! - Gmail takes only an app password, 16 letters, so the page refuses any other password and
+//!   says where to make one.
+//! - When the inbox cannot be listed, the page offers to set the mailbox up again, which deletes
+//!   the secrets file.
+//! - After that, the front page is the inbox: one page of messages, newest first, each linking to
+//!   the message. A message shows its text and a form for each mark. A form sends a message.
+//! - Every view and every form runs a declared operation through the runtime, with the name the
+//!   person gave as the caller.
+//!
 //! The server answers only a request whose `Host` names this server, and takes a post only when its
 //! `Origin`, if any, is this server. So a page on another site can't make a browser run an
 //! operation here.
@@ -30,10 +46,11 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 use pgc_ri2_host::Host;
+use pgc_ri2_mail::Account;
 use pgc_ri2_runtime::{reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 
-const USAGE: &str = "usage: serve <snapshot> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
+const USAGE: &str = "usage: serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
 
 struct Edge {
     port: u16,
@@ -55,7 +72,7 @@ fn main() {
 }
 
 fn go() -> Result<(), String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags) = (Vec::new(), HashMap::new());
     let mut i = 0;
     while i < a.len() {
@@ -69,12 +86,15 @@ fn go() -> Result<(), String> {
     }
     let [snapshot] = <[String; 1]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
+    if let Some(k) = flags.keys().find(|k| !["state", "evidence", "fuel", "port"].contains(&k.as_str())) {
+        return Err(format!("--{k} is not a flag of serve. {USAGE}"));
+    }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
     let edge = Edge {
         port,
         snap: Snapshot::open(&PathBuf::from(&snapshot))?,
         host: Host::default(),
-        places: Places { modules: flag("modules")?.into(), state: flag("state")?.into() },
+        places: Places { state: flag("state")?.into() },
         evidence: flag("evidence")?.into(),
         fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?,
     };
@@ -135,6 +155,10 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let (status, page) = if !own(edge, &method, &head) {
         ("403 Forbidden", layout("Not allowed", "<p>This server answers only its own pages.</p>"))
     } else { match (method.as_str(), target.split_once('?').map_or(target.as_str(), |(p, _)| p)) {
+        ("GET", "/") if mail_ops(edge).is_some() => ("200 OK", inbox(edge, &param(&target, "page"))),
+        ("POST", "/setup") if mail_ops(edge).is_some() => ("200 OK", setup(edge, &form(&body))),
+        ("POST", "/reset") if mail_ops(edge).is_some() => ("200 OK", reset(edge)),
+        ("GET", "/message") if mail_ops(edge).is_some() => ("200 OK", message(edge, &param(&target, "message"))),
         ("GET", "/") => ("200 OK", front(edge)),
         ("GET", "/home") => ("200 OK", home(edge, &decode(target.split_once("caller=").map_or("", |(_, c)| c.split('&').next().unwrap_or(""))))),
         ("POST", "/run") => ("200 OK", run(edge, &form(&body))),
@@ -144,6 +168,177 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
     stream.write_all(head.as_bytes())?;
     stream.write_all(page.as_bytes())
+}
+
+/// One parameter of a target's query string, decoded.
+fn param(target: &str, name: &str) -> String {
+    target.split_once('?').map_or("", |(_, q)| q).split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| decode(v))).unwrap_or_default()
+}
+
+/// The operations a mail page runs, by what each asks the mailbox, when the snapshot reaches one.
+struct MailOps {
+    list: String,
+    open: String,
+    mark: String,
+    send: String,
+    secrets: PathBuf,
+}
+
+fn mail_ops(edge: &Edge) -> Option<MailOps> {
+    let secrets = edge.snap.mailbox(&edge.places.state)?;
+    let ops = edge.snap.operations();
+    let find = |asks: &str| ops.iter().find(|o| o.asks.as_deref() == Some(asks)).map(|o| o.operation.clone());
+    Some(MailOps { list: find("list")?, open: find("open")?, mark: find("mark")?, send: find("send")?, secrets })
+}
+
+/// The first-start form: the person's name, Gmail address and app password.
+fn setup_form(note: &str) -> String {
+    layout("Set up your mailbox", &format!("{note}<p class=\"lead\">Give these once. The platform keeps them in a secrets file on this machine, readable by you alone, and never in a request, a record or the snapshot.</p>\
+<form method=\"post\" action=\"/setup\"><label>Your name<input name=\"name\" required autocomplete=\"name\"></label>\
+<label>Gmail address<input name=\"address\" type=\"email\" required autocomplete=\"email\"></label>\
+<label>App password<input name=\"password\" type=\"password\" required autocomplete=\"off\"><small>16 letters from https://myaccount.google.com/apppasswords, which needs 2-Step Verification on. Your regular Gmail password does not work here. IMAP must be on in Gmail's settings.</small></label>\
+<button>Save</button></form>"))
+}
+
+fn setup(edge: &Edge, fields: &[(String, String)]) -> String {
+    let ops = mail_ops(edge).expect("the route checks for a mailbox");
+    if ops.secrets.exists() {
+        return layout("Set up your mailbox", "<p class=\"bad\">The mailbox is already set up. Delete its secrets file to set it up again.</p><p><a href=\"/\">Inbox</a></p>");
+    }
+    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+    let (name, address, password) = (get("name"), get("address"), get("password"));
+    if name.is_empty() || !address.contains('@') || password.is_empty() || [&name, &address, &password].iter().any(|v| v.contains('\n')) {
+        return setup_form("<p class=\"bad\">Give a name, a Gmail address and an app password.</p>");
+    }
+    let account = Account::gmail(&name, &address, &password);
+    if account.password.len() != 16 || !account.password.chars().all(|c| c.is_ascii_alphabetic()) {
+        return setup_form("<p class=\"bad\">Gmail takes an app password: 16 letters, which Google shows in groups of four. Your regular Gmail password does not work here. Make one at https://myaccount.google.com/apppasswords.</p>");
+    }
+    match write_secrets(&ops.secrets, &account.text()) {
+        Ok(()) => layout("Mailbox set up", "<p class=\"says\">The mailbox is set up.</p><p><a href=\"/\">Open your inbox</a></p>"),
+        Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be written: {}</p>", esc(&e))),
+    }
+}
+
+/// Delete the secrets file, so the next page asks for the mailbox again.
+fn reset(edge: &Edge) -> String {
+    let ops = mail_ops(edge).expect("the route checks for a mailbox");
+    match std::fs::remove_file(&ops.secrets) {
+        Ok(()) => setup_form("<p class=\"says\">The saved mailbox is deleted.</p>"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => setup_form(""),
+        Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be deleted: {}</p>", esc(&e.to_string()))),
+    }
+}
+
+/// The form that sets the mailbox up again.
+fn set_up_again() -> String {
+    "<form method=\"post\" action=\"/reset\" class=\"inline\"><button>Set up again</button></form><p class=\"lead\">This deletes the saved name, address and app password.</p>".into()
+}
+
+/// Write the secrets file, readable and writable by its owner alone.
+fn write_secrets(path: &std::path::Path, text: &str) -> Result<(), String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    std::fs::create_dir_all(path.parent().expect("a secrets file sits in a folder")).map_err(|e| e.to_string())?;
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
+    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
+}
+
+/// The person's name from the secrets file, which every mail operation runs as.
+fn owner(ops: &MailOps) -> Option<String> {
+    Account::read(&ops.secrets).ok().map(|a| a.name)
+}
+
+fn says(ran: &Ran) -> String {
+    format!("<p class=\"says\">{}</p>", esc(ran.says.as_deref().or(ran.failure.as_deref()).unwrap_or(&words(&ran.outcome))))
+}
+
+fn flag(v: Option<&Value>) -> bool {
+    matches!(v, Some(Value::Bool(true)))
+}
+
+/// One form that runs a mail operation as the owner.
+fn mail_form(operation: &str, caller: &str, hidden: &[(&str, &str)], fields: &str, button: &str, class: &str) -> String {
+    let hidden: String = hidden.iter().map(|(k, v)| format!("<input type=\"hidden\" name=\"in.{}\" value=\"{}\">", esc(k), esc(v))).collect();
+    format!("<form method=\"post\" action=\"/run\" class=\"{class}\"><input type=\"hidden\" name=\"operation\" value=\"{}\"><input type=\"hidden\" name=\"caller\" value=\"{}\">{hidden}{fields}<button>{}</button></form>",
+            esc(operation), esc(caller), esc(button))
+}
+
+/// The inbox: one page of messages, newest first, and the form that sends a message.
+fn inbox(edge: &Edge, page: &str) -> String {
+    let ops = mail_ops(edge).expect("the route checks for a mailbox");
+    let Some(caller) = owner(&ops) else { return setup_form("") };
+    let mut request = Map::default();
+    request.insert("page".into(), Value::Str(page.to_string()));
+    let mut body = format!("<p class=\"lead\">{}</p>", esc(&caller));
+    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &ops.list, &caller, &request, edge.fuel, &HashMap::new()) {
+        Ok((ran, _)) if ran.result_class == "accepted" => {
+            let out = ran.path.iter().rev().find(|s| s.outputs.get("messages").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
+            let messages = out.get("messages").and_then(Value::as_list).unwrap_or(&[]);
+            if messages.is_empty() {
+                body.push_str("<p class=\"lead\">The inbox is empty.</p>");
+            } else {
+                let rows: String = messages.iter().map(|m| {
+                    let s = |k: &str| m.str_at(&[k]).unwrap_or("").to_string();
+                    let marks = [(!flag(m.get("seen")), "unread"), (flag(m.get("flagged")), "flagged"), (flag(m.get("attachment")), "attachment")]
+                        .iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect::<Vec<_>>().join(" · ");
+                    let weight = if flag(m.get("seen")) { "" } else { " class=\"unread\"" };
+                    format!("<tr{weight}><td>{}</td><td><a href=\"/message?message={}\">{}</a><br><small>{}</small></td><td><small>{}</small></td></tr>",
+                            esc(&s("from")), query(&s("message")), esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into())), esc(&marks), esc(&s("date")))
+                }).collect();
+                body.push_str(&format!("<div class=\"scroll\"><table><tr><th>From</th><th>Subject</th><th>Date</th></tr>{rows}</table></div>"));
+            }
+            let n: usize = page.parse().unwrap_or(1).max(1);
+            let mut nav = Vec::new();
+            if n > 1 {
+                nav.push(format!("<a href=\"/?page={}\">Newer</a>", n - 1));
+            }
+            if flag(out.get("more")) {
+                nav.push(format!("<a href=\"/?page={}\">Older</a>", n + 1));
+            }
+            if !nav.is_empty() {
+                body.push_str(&format!("<p>Page {n} · {}</p>", nav.join(" · ")));
+            }
+        }
+        Ok((ran, _)) => {
+            body.push_str(&says(&ran));
+            body.push_str(&set_up_again());
+        }
+        Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
+    }
+    let fields = "<label>To<input name=\"in.to\" required><small>One or more addresses, separated by commas</small></label><label>Subject<input name=\"in.subject\"></label><label>Text<textarea name=\"in.text\" rows=\"6\"></textarea></label>";
+    body.push_str(&format!("<h2>Send a message</h2>{}", mail_form(&ops.send, &caller, &[], fields, "Send", "")));
+    layout("Inbox", &body)
+}
+
+/// One message, and a form for each mark.
+fn message(edge: &Edge, id: &str) -> String {
+    let ops = mail_ops(edge).expect("the route checks for a mailbox");
+    let Some(caller) = owner(&ops) else { return setup_form("") };
+    let mut request = Map::default();
+    request.insert("message".into(), Value::Str(id.to_string()));
+    let mut body = String::from("<p><a href=\"/\">Inbox</a></p>");
+    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &ops.open, &caller, &request, edge.fuel, &HashMap::new()) {
+        Ok((ran, _)) if ran.result_class == "accepted" => {
+            let out = ran.path.iter().rev().find(|s| s.outputs.get("subject").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
+            let s = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or("").to_string();
+            body.push_str(&format!("<h2>{}</h2><p><span class=\"k\">From</span>{}</p><p><span class=\"k\">To</span>{}</p><p><span class=\"k\">Date</span>{}</p>",
+                                   esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into())), esc(&s("from")), esc(&s("to")), esc(&s("date"))));
+            if flag(out.get("has_text")) {
+                body.push_str(&format!("<pre>{}</pre>", esc(&s("text"))));
+            } else {
+                body.push_str("<p class=\"says\">This message has no plain text, so the page cannot show it yet.</p>");
+            }
+            if flag(out.get("attachment")) {
+                body.push_str("<p class=\"lead\">It carries an attachment, which this page does not show.</p>");
+            }
+            let marks = [(!flag(out.get("seen")), "read"), (flag(out.get("seen")), "unread"), (!flag(out.get("flagged")), "flagged"), (flag(out.get("flagged")), "unflagged")];
+            let forms: String = marks.iter().filter(|(offer, _)| *offer).map(|(_, m)| mail_form(&ops.mark, &caller, &[("message", id), ("mark", m)], "", &format!("Mark {m}"), "inline")).collect();
+            body.push_str(&format!("<div class=\"marks\">{forms}</div>"));
+        }
+        Ok((ran, _)) => body.push_str(&says(&ran)),
+        Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
+    }
+    layout("Message", &body)
 }
 
 fn decode(s: &str) -> String {
@@ -228,7 +423,7 @@ fn table(records: &[Value]) -> String {
     format!("<div class=\"scroll\"><table><tr>{head}</tr>{rows}</table></div>")
 }
 
-/// The operation's public name as a heading: `webmail.list_contacts` reads "List contacts".
+/// The operation's public name as a heading: `address_book.list_contacts` reads "List contacts".
 fn titled(operation: &str) -> String {
     words(operation.rsplit('.').next().unwrap_or(operation))
 }
@@ -303,7 +498,13 @@ fn run(edge: &Edge, fields: &[(String, String)]) -> String {
         Ok((ran, record)) => shown(&ran, &record),
         Err(e) => format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e)),
     };
-    let back = if edge.snap.operations().iter().any(|o| o.operation == operation && o.account) {
+    let back = if let Some(m) = mail_ops(edge) {
+        let id = fields.iter().find(|(k, _)| k == "in.message").map(|(_, v)| v.clone()).filter(|_| operation == m.mark);
+        match id {
+            Some(id) => format!("<p><a href=\"/message?message={}\">Back to the message</a> · <a href=\"/\">Inbox</a></p>", query(&id)),
+            None => "<p><a href=\"/\">Inbox</a></p>".to_string(),
+        }
+    } else if edge.snap.operations().iter().any(|o| o.operation == operation && o.account) {
         format!("<p><a href=\"/home?caller={}\">Back to your page</a></p>", query(&get("caller")))
     } else {
         "<p><a href=\"/\">Run another</a></p>".to_string()
@@ -370,11 +571,12 @@ fn layout(title: &str, body: &str) -> String {
 body{{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px 16px}}main{{max-width:720px;margin:0 auto}}
 h1{{font-size:1.4rem;margin:0 0 16px}}h2{{font-size:1.1rem;margin:0 0 12px}}h3{{font-size:1rem;margin:20px 0 8px}}small{{color:var(--muted);font-weight:normal}}
 form{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin:16px 0}}label{{display:block;margin:0 0 12px}}
-input{{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
+input,textarea{{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
 button{{background:var(--accent);color:var(--bg);border:0;border-radius:6px;padding:8px 18px;font:inherit;cursor:pointer}}
 .lead,.record{{color:var(--muted)}}.outcome{{font-size:1.2rem}}.refused strong,.bad{{color:var(--bad)}}.accepted strong{{color:var(--accent)}}.says{{font-size:1.1rem}}
 .list{{color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}}.k{{color:var(--muted);margin-right:8px}}
 svg{{width:100%;height:auto;background:var(--card);border:1px solid var(--line);border-radius:8px}}polyline{{fill:none;stroke:var(--accent);stroke-width:2}}circle{{fill:var(--bad)}}text{{fill:var(--fg);font:12px system-ui,sans-serif}}
-section{{margin:16px 0 24px}}.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line)}}a{{color:var(--accent)}}
+section{{margin:16px 0 24px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;font:inherit}}
+.marks{{display:flex;flex-wrap:wrap;gap:8px}}form.inline{{display:inline;padding:0;border:0;margin:0;background:none}}tr.unread td{{font-weight:600}}.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line)}}a{{color:var(--accent)}}
 </style></head><body><main><h1>{t}</h1>{body}</main></body></html>"#, t = esc(title))
 }

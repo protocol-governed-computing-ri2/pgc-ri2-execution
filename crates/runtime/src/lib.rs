@@ -22,10 +22,13 @@
 //!   the run ends in a declared outcome, and a refusal or a closure failure commits nothing.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
 //!   condition language.
-//! - **A component step** runs the module the plan names, loaded from the module store by digest.
-//! - **A side effect** reaches the world only through the platform's effect module (D23). The log
-//!   lives at `<state>/platform/intents_and_receipts`, and the bound place at
-//!   `<state>/<namespace>/<place>`.
+//! - **A component step** runs the module the plan names, loaded from the snapshot's component leaf
+//!   and checked against the digest its binding names.
+//! - **A side effect** reaches the world only through the platform's doors (D23): the effect module
+//!   to change it, the observing module to read it. The log lives at
+//!   `<state>/platform/intents_and_receipts`. The side effect's `effect` names what its place
+//!   `reaches`. A local place is the file `<state>/<namespace>/<place>`. A mail server is the mailbox
+//!   its secrets file `<state>/<namespace>/<place>.secrets` declares ([`outside`]).
 //! - **A run that cannot go on stops with a closure failure** (EN-9): a component that runs out of
 //!   fuel where its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a
 //!   step with no module, or a rule that faults. The run still writes a full record (EV-3).
@@ -37,11 +40,43 @@
 //! Before any run, the runtime reconciles every intent that has no receipt. Each run writes two
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
+pub mod outside;
 pub mod records;
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
-use pgc_ri2_host::{Component, Door, Effects, Host, Run};
-use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
+use pgc_ri2_host::{Component, Door, Effects, Host, Run, Target};
+use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, signature, Map, Value};
+
+/// The operator's public key this node trusts, from `--trust <public key file>`.
+static TRUST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Take `--trust <public key file>` out of a binary's arguments, and trust the key it holds. Each
+/// binary calls it first, and parses the rest as before.
+pub fn take_trust(args: Vec<String>) -> Result<Vec<String>, String> {
+    let mut rest = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        if a == "--trust" {
+            let file = it.next().ok_or("--trust needs a public key file")?;
+            let key = signature::read_public(Path::new(&file))?;
+            TRUST.set(key).map_err(|_| "--trust is given twice".to_string())?;
+        } else {
+            rest.push(a);
+        }
+    }
+    Ok(rest)
+}
+
+/// Acceptance checks 1 to 5, and the operator's signature when the claimed profile asks for one
+/// (A-7, A-15): every node verifies the signed snapshot before it runs anything from it.
+pub fn verified(dir: &Path) -> Result<accept::Checked, String> {
+    let checked = accept::check(dir)?;
+    if signature::required(&checked.profile) {
+        let trusted = TRUST.get().ok_or_else(|| format!("{} asks for a signed snapshot: give --trust <public key file>", checked.claimed))?;
+        signature::verify(dir, trusted)?;
+    }
+    Ok(checked)
+}
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -57,10 +92,14 @@ const BUDGET_EXHAUSTED: &str = "budget_exhausted";
 
 /// The imports a domain side effect may name, each served by one platform capability (D23, M6).
 const MUTATE_EXTERNAL: &str = "mutate_external";
+const OBSERVE_EXTERNAL: &str = "observe_external";
 const STORE_RECORDS: &str = "store_records";
 
 pub struct Snapshot {
     pub identity: String,
+    /// The folder the snapshot was accepted from. The runtime loads each module from its component
+    /// leaf here, and from nowhere else (RP2).
+    pub dir: PathBuf,
     /// The profile the snapshot claims.
     pub claimed: String,
     artifacts: HashMap<String, Value>,
@@ -81,11 +120,13 @@ pub struct Operation {
     pub account: bool,
     /// True when its intent declares no change, so a run of it only reads.
     pub reads_only: bool,
+    /// What its side effect asks an outside system, when it reaches one: `list`, `open`, `mark` or
+    /// `send`.
+    pub asks: Option<String>,
 }
 
-/// Where a run reads modules and keeps state.
+/// Where a run keeps state. Modules come only from the snapshot's component leaves.
 pub struct Places {
-    pub modules: PathBuf,
     pub state: PathBuf,
 }
 
@@ -126,6 +167,8 @@ pub struct Ran {
     pub request: Map,
     /// The digest of the operation, the caller and the request together.
     pub interaction_digest: String,
+    /// Each event the run announced (O-4), as `{event, carries}`, by event identity.
+    pub announced: Vec<Value>,
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -144,7 +187,7 @@ impl Snapshot {
     /// Read a snapshot after acceptance checks 1 to 5, with its addresses and its execution plan,
     /// and check the plan.
     pub fn open(dir: &Path) -> Result<Snapshot, String> {
-        let checked = accept::check(dir)?;
+        let checked = verified(dir)?;
         let artifacts = accept::artifacts(dir)?.into_iter().collect();
         let projection = |name: &str| -> Result<Value, String> {
             let leaf = accept::leaf(dir, name).map_err(|e| format!("{e}; the claimed profile must select the {name} projection (D21)"))?;
@@ -160,8 +203,9 @@ impl Snapshot {
             }
             names.insert(a, n);
         }
-        let snap = Snapshot { identity: checked.identity, claimed: checked.claimed, artifacts, plan, names, words };
+        let snap = Snapshot { identity: checked.identity, dir: dir.to_path_buf(), claimed: checked.claimed, artifacts, plan, names, words };
         snap.check_plan().map_err(|e| format!("the execution plan does not hold: {e}"))?;
+        snap.requirements_met(&Host::default())?;
         Ok(snap)
     }
 
@@ -199,14 +243,21 @@ impl Snapshot {
                     let fields = declared.iter().filter_map(name).collect();
                     let required = declared.iter().filter(|f| f.get("required") == Some(&Value::Bool(true))).filter_map(name).collect();
                     let unique = declared.iter().filter_map(|f| Some((name(f)?, f.str_at(&["unique_within"])?.to_string()))).collect();
-                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique });
+                    // an identity of named fields, and how two identities compare (S1)
+                    let identity = match a.at(&["declaration", "identified_by"]) {
+                        Some(Value::List(l)) => l.iter().filter_map(Value::as_str).map(String::from).collect(),
+                        _ => Vec::new(),
+                    };
+                    let loose = a.str_at(&["declaration", "same_when"]) == Some("ignoring_case_and_repeated_spaces");
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
                     let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.object_type(t)).map(|(o, _)| o);
                     let (from, to) = (end("from")?, end("to")?);
                     let fields = vec![from.clone(), to.clone()];
-                    out.insert(link.to_string(), records::RecordType { required: fields.clone(), fields, owner: None, ends: Some((from, to)), unique: vec![] });
+                    let cardinality = a.str_at(&["declaration", "cardinality"]).map(String::from);
+                    out.insert(link.to_string(), records::RecordType { required: fields.clone(), fields, ends: Some((from, to)), cardinality, ..Default::default() });
                 }
                 _ => {}
             }
@@ -216,7 +267,8 @@ impl Snapshot {
 
     /// The changes a run of `workflow` may make (K2, K5), from its intent's `affects`. An object type
     /// changes by its declared transition: one with no `from` creates a record, one that keeps its
-    /// state updates it, and one into a final state removes it. A link type is created when the
+    /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
+    /// a field stays, and a transition into a final state updates it. A link type is created when the
     /// intent `adds` it, and removed when the intent `ends` it. An intent with no `affects` grants
     /// nothing, so its run only reads.
     fn grant(&self, workflow: &str) -> Result<records::Grant, String> {
@@ -232,10 +284,12 @@ impl Snapshot {
                 Some("object_type") => {
                     let to = a.str_at(&["to"]).ok_or_else(|| format!("{intent} changes {target} to no state"))?;
                     let finals = t.at(&["declaration", "lifecycle", "final"]).map(Value::list).unwrap_or(&[]);
+                    let kept_in_field = t.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[])
+                        .iter().any(|f| f.str_at(&["role"]) == Some("lifecycle"));
                     match a.str_at(&["from"]) {
                         None => "create",
                         Some(from) if from == to => "update",
-                        Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) => "remove",
+                        Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) && !kept_in_field => "remove",
                         Some(_) => "update",
                     }
                 }
@@ -253,12 +307,48 @@ impl Snapshot {
         Ok(grant)
     }
 
+    /// Each event `workflow` names in `announces`, by identity, with the identifier of each record
+    /// it carries, from the records the run changed. An event announces only when the run changed
+    /// a record of every state it carries.
+    fn announced(&self, workflow: &str, changed: &[Value]) -> Vec<Value> {
+        let mut events: Vec<&str> = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"]))
+            .map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+        events.sort();
+        let mut out = Vec::new();
+        'event: for id in events {
+            let Some(a) = self.artifacts.get(id) else { continue };
+            let mut carried = Vec::new();
+            for (state, _) in a.at(&["declaration", "carries"]).and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
+                match changed.iter().find(|c| c.str_at(&["type"]) == Some(state.as_str())).and_then(|c| c.str_at(&["id"])) {
+                    Some(record) => carried.push(map(vec![("record", s(record)), ("state", s(&state))])),
+                    None => continue 'event,
+                }
+            }
+            out.push(map(vec![("carries", Value::List(carried)), ("event", s(id))]));
+        }
+        out
+    }
+
     /// The address of an identity the plan names.
     fn ids_of(&self, identity: &str) -> Option<&i64> {
         self.names.iter().find(|(a, n)| **a < WORDS && n.as_str() == identity).map(|(a, _)| a)
     }
 
     /// The import a platform capability serves.
+    /// Each component leaf's module imports only what this host provides. The modules declare what
+    /// the snapshot needs of a runtime, and a runtime that lacks an import refuses the snapshot
+    /// before anything runs (RP3).
+    fn requirements_met(&self, host: &Host) -> Result<(), String> {
+        let root = from_canonical(&std::fs::read(self.dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+        for leaf in root.get("leaves").map(Value::list).unwrap_or(&[]).iter().filter(|l| l.str_at(&["type"]) == Some("component")) {
+            let name = leaf.str_at(&["name"]).unwrap_or("");
+            let path = pgc_ri2_snapshot_format::leaf_path("component", name, None).map_err(|r| r.0)?;
+            let bytes = std::fs::read(self.dir.join(path)).map_err(|e| format!("the component leaf of {name}: {e}"))?;
+            unmet(name, &host.load(&bytes)?)?;
+        }
+        Ok(())
+    }
+
     fn serves(&self, capability: &str) -> Option<&str> {
         self.artifacts.get(capability).and_then(|a| a.str_at(&["declaration", "serves"]))
     }
@@ -464,9 +554,26 @@ impl Snapshot {
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
             let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.is_empty());
-            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only });
+            let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
+                .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, asks });
         }
         out
+    }
+
+    /// The secrets file of the one mailbox a step of the plan reaches, under `state`, when any step
+    /// reaches a mail server.
+    pub fn mailbox(&self, state: &Path) -> Option<PathBuf> {
+        for w in self.workflows() {
+            let ns = self.name(int(w.get("workflow"))).ok()?.split("::").next().unwrap_or("").to_string();
+            for step in list(w, "steps") {
+                let place = int(step.at(&["handler", "place"]));
+                if place != 0 && reaches(self, int(step.at(&["handler", "component"]))).ok().as_deref() == Some("mail_server") {
+                    return Some(state.join(&ns).join(format!("{}.secrets", self.name(place).ok()?)));
+                }
+            }
+        }
+        None
     }
 
     fn workflows(&self) -> &[Value] {
@@ -503,11 +610,22 @@ fn said(expr: &str) -> Option<String> {
     parse(expr).and_then(|n| eval(&n, &Rc::new(Env::Nil), &Ctx::new(Vec::new(), V::Map(Rc::new(Vec::new()))))).ok().map(|v| text_of(&v))
 }
 
-/// Load a module from the store by its digest, and refuse bytes whose digest differs.
-fn module(host: &Host, store: &Path, digest_named: &str) -> Result<Component, String> {
-    let bytes = std::fs::read(store.join(format!("{digest_named}.wasm"))).map_err(|_| format!("the module store holds no module {digest_named}"))?;
+/// Refuse a module that imports anything this host does not provide.
+fn unmet(name: &str, component: &Component) -> Result<(), String> {
+    let missing: Vec<String> = component.imports().into_iter().filter(|i| !pgc_ri2_host::PROVIDES.contains(&i.as_str())).collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(format!("the snapshot requires {} of a runtime for {name}, and this runtime provides only {}", missing.join(", "), pgc_ri2_host::PROVIDES.join(", ")))
+}
+
+/// Load the module a component's leaf holds, and refuse bytes whose digest differs from the one its
+/// binding names. Acceptance at `open` checked every listed leaf; this read checks the bytes again.
+fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> Result<Component, String> {
+    let path = pgc_ri2_snapshot_format::leaf_path("component", component, None).map_err(|r| r.0)?;
+    let bytes = std::fs::read(snap.dir.join(&path)).map_err(|_| format!("the snapshot holds no component leaf for {component}"))?;
     if digest(&bytes) != digest_named {
-        return Err(format!("the module store holds bytes under {digest_named} whose digest is {}", digest(&bytes)));
+        return Err(format!("the component leaf of {component} holds bytes with digest {}, and its binding names {digest_named}", digest(&bytes)));
     }
     host.load(&bytes)
 }
@@ -540,8 +658,29 @@ fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
     std::fs::write(&path, lines[start..].join("\n") + "\n").map_err(|e| e.to_string())
 }
 
-/// Every place a step of the plan writes to, under `state`.
-fn places(snap: &Snapshot, state: &Path) -> Result<Vec<PathBuf>, String> {
+/// What a side effect's place reaches, as its `effect` declares it.
+fn reaches(snap: &Snapshot, component: i64) -> Result<String, String> {
+    let c = snap.artifact(component)?;
+    c.str_at(&["declaration", "effect", "reaches"]).map(String::from)
+        .ok_or_else(|| format!("{} declares no outside system its effect reaches", snap.name(component).unwrap_or("its component")))
+}
+
+/// The place a side effect is bound to: a local file, or the mailbox its secrets file declares.
+fn target_of(snap: &Snapshot, state: &Path, ns: &str, component: i64, place: i64) -> Result<Target, String> {
+    let name = snap.name(place)?;
+    match reaches(snap, component)?.as_str() {
+        "local_place" => Ok(Target::File(state.join(ns).join(name))),
+        "mail_server" => {
+            let mailbox = outside::Mailbox::open(&state.join(ns).join(format!("{name}.secrets")))?;
+            Ok(Target::Outside(Rc::new(RefCell::new(mailbox))))
+        }
+        other => Err(format!("{} reaches {other}, which this runtime does not reach", snap.name(component)?)),
+    }
+}
+
+/// Every place a step of the plan changes, under `state`, with what it reaches: `local_place` or
+/// `mail_server`.
+fn places(snap: &Snapshot, state: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     for w in snap.workflows() {
         let ns = snap.name(int(w.get("workflow")))?.split("::").next().unwrap_or("").to_string();
@@ -549,28 +688,49 @@ fn places(snap: &Snapshot, state: &Path) -> Result<Vec<PathBuf>, String> {
             let place = int(step.at(&["handler", "place"]));
             let capability = snap.name(int(step.at(&["handler", "effect", "capability"]))).unwrap_or("");
             if place != 0 && snap.serves(capability) == Some(MUTATE_EXTERNAL) {
-                out.push(state.join(&ns).join(snap.name(place)?));
+                let r = reaches(snap, int(step.at(&["handler", "component"])))?;
+                let at = state.join(&ns).join(snap.name(place)?);
+                out.push((r.clone(), if r == "mail_server" { at.with_file_name(format!("{}.secrets", snap.name(place)?)) } else { at }));
             }
         }
     }
     Ok(out)
 }
 
-/// Write a receipt for every intent the log holds without one. The intent's entry is `mutated`
-/// when a place the plan writes to holds a line that carries the intent's id, and `not_mutated`
-/// otherwise. Gives the intents it reconciled.
+/// Write a receipt for every intent the log holds without one, and give the intents it reconciled.
+///
+/// - An entry for a local place is `mutated` when a place the plan writes to holds a line that
+///   carries the intent's id, and `not_mutated` otherwise.
+/// - An entry for a mail server asks that mailbox: a send is `mutated` when the sent folder holds
+///   its message id, and a mark when the message has the state it asked for. When the mailbox cannot
+///   answer now, the intent stays open for the next start.
 pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     let log = state.join("platform").join("intents_and_receipts");
     let lines: Vec<Value> = std::fs::read_to_string(&log).unwrap_or_default().lines()
         .map(|l| from_canonical(l.as_bytes()).map_err(|r| format!("{}: {}", log.display(), r.0))).collect::<Result<_, _>>()?;
     let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt")).map(|l| int(l.get("intent"))).collect();
-    let held: Vec<i64> = places(snap, state)?.iter().flat_map(|p| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+    let all = places(snap, state)?;
+    let held: Vec<i64> = all.iter().filter(|(r, _)| r == "local_place").flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
         .filter_map(|l| from_canonical(l.as_bytes()).ok()).map(|v| int(v.get("intent"))).collect();
+    let mailboxes: Vec<&PathBuf> = all.iter().filter(|(r, _)| r == "mail_server").map(|(_, p)| p).collect();
     let mut done = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let id = (i + 1) as i64;
         if l.str_at(&["record"]) == Some("intent") && !receipted.contains(&id) {
-            let outcome = if held.contains(&id) { "mutated" } else { "not_mutated" };
+            let entry = l.get("entry").cloned().unwrap_or(Value::Map(Map::default()));
+            let outcome = if entry.get("asks").is_some() {
+                let [secrets] = mailboxes.as_slice() else { continue };
+                let Ok(mailbox) = outside::Mailbox::open(secrets) else { continue };
+                match outside::holds(&mailbox, &entry, id) {
+                    Some(true) => "mutated",
+                    Some(false) => "not_mutated",
+                    None => continue,
+                }
+            } else if held.contains(&id) {
+                "mutated"
+            } else {
+                "not_mutated"
+            };
             let receipt = canonical(&map(vec![("intent", Value::Int(id)), ("outcome", s(outcome)), ("reconciled", Value::Bool(true)), ("record", s("receipt"))])).map_err(|r| r.0)?;
             let mut f = std::fs::OpenOptions::new().append(true).open(&log).map_err(|e| e.to_string())?;
             f.write_all(&receipt).and_then(|_| f.write_all(b"\n")).map_err(|e| e.to_string())?;
@@ -664,7 +824,7 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
 /// Run one request through the plan, then settle its store: a run that ends in a declared outcome
 /// keeps its changes, and any other run discards them. When the domain keeps a request log and the
 /// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
-/// account, the operation, how the run ended, each decision, the records the run changed and the
+/// account, or in a domain with no accounts the digest of the caller's name, the operation, how the run ended, each decision, the records the run changed and the
 /// request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
@@ -683,7 +843,13 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
         }
     }
-    let Some(scope) = scope else { return Ok(ran) };
+    // a domain that keeps no records announces only the events that carry nothing
+    let Some(scope) = scope else {
+        if ran.failure.is_none() && ran.refused_by.is_none() {
+            ran.announced = snap.announced(&ran.workflow, &[]);
+        }
+        return Ok(ran);
+    };
     let mut sc = scope.borrow_mut();
     // a faulty module may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
@@ -694,6 +860,8 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     }
     if ran.failure.is_some() || ran.refused_by.is_some() {
         sc.store.discard();
+    } else {
+        ran.announced = snap.announced(&ran.workflow, &sc.store.changes());
     }
     if reached && log {
         let mut entry = vec![
@@ -705,8 +873,10 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             ("request", s(&ran.interaction_digest)),
             ("result_class", s(&ran.result_class)),
         ];
-        if let Some(account) = &sc.account_id {
-            entry.push(("account", s(account)));
+        match &sc.account_id {
+            Some(account) => entry.push(("account", s(account))),
+            // a domain with no accounts names who asked by the digest its execution record captures
+            None => entry.push(("caller", s(&captured_input("caller", &s(caller))?))),
         }
         sc.store.append_log(map(entry));
     }
@@ -746,7 +916,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
-        request_digest, interaction_digest, request: request.clone() };
+        request_digest, interaction_digest, request: request.clone(), announced: Vec::new() };
 
     // the authorization, before the entries
     let auth = int(entry.get("authorization"));
@@ -884,7 +1054,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
             let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
-                None => match module(host, &places_at.modules, &bound) {
+                None => match module(host, snap, &component, &bound) {
                     Ok(m) => m,
                     Err(e) => return Ok(stop(ran, Some(record), e)),
                 },
@@ -896,19 +1066,25 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     ran.closure.insert(capability.clone());
                     let effect_module = effect.str_at(&["module"]).unwrap_or("").to_string();
                     record.effect_module = Some(effect_module.clone());
-                    let platform = match module(host, &places_at.modules, &effect_module) {
+                    let platform = match module(host, snap, &capability, &effect_module) {
                         Ok(m) => m,
                         Err(e) => return Ok(stop(ran, Some(record), e)),
                     };
                     match snap.serves(&capability) {
-                        Some(MUTATE_EXTERNAL) => {
+                        Some(door @ (MUTATE_EXTERNAL | OBSERVE_EXTERNAL)) => {
+                            let target = match target_of(snap, &places_at.state, &ns, component_addr, int(handler.get("place"))) {
+                                Ok(t) => t,
+                                Err(e) => return Ok(stop(ran, Some(record), e)),
+                            };
                             let effects = Effects {
                                 platform,
+                                serves: door.to_string(),
                                 log: places_at.state.join("platform").join("intents_and_receipts"),
-                                target: places_at.state.join(&ns).join(snap.name(int(handler.get("place")))?),
+                                target,
                                 target_refuses: false,
                             };
-                            for p in [&effects.log, &effects.target] {
+                            std::fs::create_dir_all(places_at.state.join("platform")).map_err(|e| e.to_string())?;
+                            if let Target::File(p) = &effects.target {
                                 std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
                             }
                             host.run_effect(&module_now, &request_bytes, fuel, &effects)
@@ -1039,7 +1215,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("resulting_state", s(&resulting_state)),
             ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
-        ])),
+        ].into_iter().chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
         ("observational", map(vec![
             ("occurred_at", s(&now_ms())),
             ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
@@ -1067,11 +1243,11 @@ mod tests {
     const OP: i64 = 100_003;
 
     fn snap(plan: Value) -> Snapshot {
-        let rows = [(1, "d::DBWF_W_V0"), (2, "d::DBIN_I_V0"), (3, "d::DBCC_A_V0"), (4, "d::DBTI_T_V0"), (5, "d::DBCC_B_V0"), (DONE, "done"), (GO, "go"), (OP, "op")];
+        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
-        Snapshot { identity: "x".into(), claimed: "platform::PPNP_X_V0".into(), artifacts, plan, names, words }
+        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words }
     }
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
@@ -1151,7 +1327,7 @@ mod tests {
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W_V0"), (2, "d::DBIN_I_V0"), (3, "d::DBCC_A_V0"), (4, "d::DBTI_T_V0"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
+        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -1160,21 +1336,36 @@ mod tests {
             if let Some(o) = owner { d.push(("object_owner", s(o))); }
             map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(d))])
         };
-        artifacts.insert("d::DPOT_ACCOUNT_V0".into(), ot("account", None));
-        artifacts.insert("d::DPOT_CONTACT_V0".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DBTI_T_V0".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
+        artifacts.insert("d::DPOT_ACCOUNT".into(), ot("account", None));
+        artifacts.insert("d::DPOT_CONTACT".into(), ot("contact", Some("account")));
+        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
             ("when", s("actor.name != ''")),
             ("refuses_with", s("Not authorized.")),
-            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT_V0")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
-            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT_V0"))])])),
+            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
+            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT"))])])),
         ]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
         let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
             ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
-        let snap = Snapshot { identity: "x".into(), claimed: "platform::PPNP_X_V0".into(), artifacts, plan, names, words };
-        (snap, Places { modules: state.join("modules"), state: state.to_path_buf() })
+        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
+        (snap, Places { state: state.to_path_buf() })
+    }
+
+    /// A module that imports what this host does not provide asks for another runtime (RP3).
+    #[test]
+    fn a_module_with_an_unknown_import_is_refused() {
+        let mut wasm = b"\0asm\x01\0\0\0".to_vec();
+        wasm.extend([0x01, 0x04, 0x01, 0x60, 0x00, 0x00]);
+        wasm.extend([0x02, 0x10, 0x01, 0x03]);
+        wasm.extend(b"pgc");
+        wasm.push(0x08);
+        wasm.extend(b"teleport");
+        wasm.extend([0x00, 0x00]);
+        let host = Host::default();
+        let why = unmet("d::DBCS_X", &host.load(&wasm).unwrap()).unwrap_err();
+        assert!(why.contains("requires pgc.teleport of a runtime for d::DBCS_X"), "{why}");
     }
 
     /// ann holds account 1 and contact 1. bob holds account 2 and contact 2.
@@ -1205,14 +1396,14 @@ mod tests {
     }
 
     fn refused_by(r: &Ran, rule: &str) -> bool {
-        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBTI_T_V0#{rule}").as_str()) && r.path.is_empty()
+        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBTI_T#{rule}").as_str()) && r.path.is_empty()
             && r.says.as_deref() == Some("Not authorized.")
     }
 
     #[test]
     fn the_owner_reaches_their_own_record() {
         let r = ask(&two_accounts("own"), "ann", "1");
-        assert!(r.rules.contains(&("d::DBTI_T_V0#on_record".to_string(), true)));
+        assert!(r.rules.contains(&("d::DBTI_T#on_record".to_string(), true)));
         assert!(r.refused_by.is_none(), "the run goes on to its first step");
     }
 
@@ -1235,8 +1426,8 @@ mod tests {
     fn a_plan_that_checks_records_of_no_object_type_is_refused() {
         let (mut snap, _) = guarded(&two_accounts("plan"));
         assert!(snap.check_plan().is_ok());
-        snap.artifacts.remove("d::DPOT_CONTACT_V0");
-        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT_V0"));
+        snap.artifacts.remove("d::DPOT_CONTACT");
+        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT"));
     }
 
 }

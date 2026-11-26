@@ -14,6 +14,10 @@ name = "run-cases"
 path = "src/run_cases.rs"
 
 [[bin]]
+name = "stand-in"
+path = "src/stand_in.rs"
+
+[[bin]]
 name = "check-store"
 path = "src/check_store.rs"
 
@@ -25,3 +29,5 @@ pgc-ri2-host = { path = "../host" }
 pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
 # Declared need: run-cases runs each run case end to end through the runtime.
 pgc-ri2-runtime = { path = "../runtime" }
+# Declared need: a mail side effect's input sets run against the stand-in mail server (C6-6).
+pgc-ri2-mail = { path = "../mail" }

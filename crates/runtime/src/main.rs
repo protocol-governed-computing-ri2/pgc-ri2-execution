@@ -1,4 +1,4 @@
-//! `run <snapshot> <operation> --caller <name> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]`:
+//! `run <snapshot> <operation> --caller <name> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]`:
 //! reconcile any intent without a receipt, run one request, and print what it gave.
 
 use pgc_ri2_host::Host;
@@ -7,7 +7,7 @@ use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --modules <dir> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]";
+const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --state <dir> --evidence <dir> --fuel <units> [<input>=<value>...]";
 
 fn main() {
     std::process::exit(match go() {
@@ -20,7 +20,7 @@ fn main() {
 }
 
 fn go() -> Result<i32, String> {
-    let a: Vec<String> = std::env::args().skip(1).collect();
+    let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags, mut request) = (Vec::new(), HashMap::new(), Map::default());
     let mut i = 0;
     while i < a.len() {
@@ -38,7 +38,10 @@ fn go() -> Result<i32, String> {
     let [snapshot, operation] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open(&PathBuf::from(snapshot))?;
-    let places = Places { modules: flag("modules")?.into(), state: flag("state")?.into() };
+    if let Some(k) = flags.keys().find(|k| !["caller", "state", "evidence", "fuel"].contains(&k.as_str())) {
+        return Err(format!("--{k} is not a flag of run. {USAGE}"));
+    }
+    let places = Places { state: flag("state")?.into() };
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     for id in reconcile(&snap, &places.state)? {
         println!("reconciled intent {id}");

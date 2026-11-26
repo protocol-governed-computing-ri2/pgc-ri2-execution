@@ -36,7 +36,7 @@ snapshot, and it reaches the world only through the platform's effect module.
                          │  http      the web edge on 127.0.0.1      │
                          └───────────────────────────────────────────┘
                                               ▲
-                     modules/<digest>.wasm ───┘   loaded by the digest a binding names
+      the snapshot's component leaves ───┘   checked against the digest a binding names
 ```
 
 Notice the order. **A module is checked before any binding names it**, and the runtime loads it only
@@ -75,10 +75,18 @@ Every component is a core WebAssembly module with one interface: it exports `mem
 metering and deterministic arithmetic, on a fresh instance each time.
 
 **A side effect reaches the world only through the platform.** The host links one function into a
-domain side effect, `pgc.mutate_external`, and that function runs the platform's effect module. Only
-the effect module gets the two primitives that write: one appends to the intents-and-receipts log,
-and one appends to the place the side effect is bound to. A transform gets no function at all. A
-module that imports anything else fails to start.
+domain side effect: the one its step's door serves. `pgc.mutate_external` runs the platform's effect
+module, which writes an intent, hands the entry to the bound place and writes a receipt.
+`pgc.observe_external` runs the platform's observing module, which asks the bound place one question
+and gives back its answer. Only those two modules get the primitives that reach a place. A
+transform gets no function at all. A module that imports anything else fails to start.
+
+**A place is a local file or a mail server.** The side effect's `effect` names what its place
+`reaches`. A local file takes one line per entry. A mail server is one mailbox, which the runtime
+opens from its secrets file, `state/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
+mail crate reads the mailbox over IMAP and sends over SMTP, both under TLS. A change the server may
+have taken without saying so ends `unknown`, gets no receipt, and is reconciled at the next start: a
+send by looking for its message id in the sent folder, a mark by reading the message's marks.
 
 **A record store is reached only through the platform's store module.** The host links one
 primitive, `pgc.record`, into that module alone. The runtime's record store (`crates/runtime/src/records.rs`)
@@ -121,7 +129,7 @@ module reads the caller's own entries, newest first, through the door's `log` co
 
 **The execution record holds no content (C-5).** It names the caller and each request entry as a
 captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
-checker that knows a value can match two requests. `run-cases` checks every record a webmail case
+checker that knows a value can match two requests. `run-cases` checks every record a address_book case
 writes: it names each entry by digest, and holds no value the requests sent and no caller's name.
 
 A store side effect's component check runs each input set on a scratch store that holds the set's
@@ -171,7 +179,8 @@ catch it.
 **It never:**
 
 - **holds content.** Every rule, workflow and binding comes from the sealed snapshot.
-- **loads a module by name or path.** It loads `modules/<digest>.wasm`, by the digest a binding names.
+- **loads a module from outside the snapshot.** It loads each module from its component leaf, and
+  checks it against the digest its binding names.
 - **lets a component touch the world directly.** Only the platform's effect module writes.
 - **runs without a record.** A refusal, a closure failure and a success each write one.
 - **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
@@ -184,13 +193,13 @@ run every run case, and serve the web edge:
 
 ```sh
 W=~/protocol-governed-computing-ri2
-B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BINDING_V0"' $W/snapshots/*/root.json)))
+B=$W/snapshots/$(basename $(dirname $(grep -l '"proposal":"COLLATZ_CONJECTURE_BINDING"' $W/snapshots/*/root.json)))
 X=$W/pgc-ri2-execution/target/release
 D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
-$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE_V0.json --modules $W/modules --evidence $W/evidence --fuel 100000000 \
-  --planted $K/PLANTED_LOOP.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
-$X/serve $B --modules $W/modules --state $W/state --evidence $W/evidence --fuel 100000000
+$X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --evidence $W/evidence --fuel 100000000 \
+  --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
+$X/serve $B --state $W/state --evidence $W/evidence --fuel 100000000
 ```
 
 Open `http://127.0.0.1:7879/`, give the name `collatz user` and a start number, and run it. The page
@@ -209,10 +218,12 @@ door. Try the name `someone else`, and the ingress refuses it by its own rule, w
 ```
 crates/
     host/        crate pgc-ri2-host: load, link and run a module under fuel
+    mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store module, end to end
+                 binary stand-in: a stand-in mail server, for an offline run
     http/        binary serve: the web edge on 127.0.0.1
 ```
 
@@ -241,7 +252,7 @@ request from a foreign `Origin` it must refuse.
 
 ## 11. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/RI-2_ARCHITECTURE_DISCUSSION.md`: the determination contract
+- `pgc-ri2-transformation/doc/DESIGN.md`: the determination contract
   (Part III), closure at execution (§12), and the implementation set.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
-- `.github/process/RUNBOOK.md`, sections 8b and 8c: building, checking and running components.
+- `.github/process/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.

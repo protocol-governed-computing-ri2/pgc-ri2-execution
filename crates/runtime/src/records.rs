@@ -316,6 +316,18 @@ pub struct RecordType {
     pub required: Vec<String>,
     /// Each field that must be unique, and within what: `owner` or `service`.
     pub unique: Vec<(String, String)>,
+    /// The fields whose values together identify a record, when the object type names them. No two
+    /// records of the type, of one owner, hold the same identity.
+    pub identity: Vec<String>,
+    /// Whether two identities compare ignoring letter case and repeated spaces (`same_when`).
+    pub loose: bool,
+    /// For a link: `one_to_one`, `one_to_many` or `many_to_many`.
+    pub cardinality: Option<String>,
+}
+
+/// A value as an identity compares it: as it is, or ignoring letter case and repeated spaces.
+fn same(v: &str, loose: bool) -> String {
+    if loose { v.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase() } else { v.to_string() }
 }
 
 /// A run's view of the store: the caller's records, and only the declared types and fields.
@@ -342,8 +354,9 @@ impl Scope {
     }
 
     /// Check the whole store against the declared rules before it commits: each record holds its
-    /// required fields, each unique field is unique within its owner or the service, and each link
-    /// joins two records that exist. The message names no value, since a value may be content.
+    /// required fields, each unique field is unique within its owner or the service, no two records
+    /// share an identity, each link joins two records that exist, and each link keeps its
+    /// cardinality. The message names no value, since a value may be content.
     pub fn check(&self) -> Result<(), String> {
         let mut kinds: Vec<&String> = self.types.keys().collect();
         kinds.sort();
@@ -360,6 +373,26 @@ impl Scope {
                             return Err(format!("the `{kind}` link {id} names a `{end}` that does not exist"));
                         }
                     }
+                    // one to many: each record at the `to` end has one link; one to one: so does each
+                    // record at the `from` end
+                    let single: &[&String] = match t.cardinality.as_deref() {
+                        Some("one_to_one") => &[a, b],
+                        Some("one_to_many") => &[b],
+                        _ => &[],
+                    };
+                    for end in single {
+                        if !seen.insert((format!("link end {end}"), String::new(), record.str_at(&[end.as_str()]).unwrap_or("").to_string())) {
+                            return Err(format!("a `{end}` holds two `{kind}` links, and the link is {}", t.cardinality.as_deref().unwrap_or("")));
+                        }
+                    }
+                }
+                if !t.identity.is_empty() {
+                    let owner = t.owner.as_ref().and_then(|o| record.str_at(&[o.as_str()])).unwrap_or("").to_string();
+                    let key: Vec<String> = t.identity.iter().map(|f| same(record.str_at(&[f.as_str()]).unwrap_or(""), t.loose)).collect();
+                    if !seen.insert(("identity".to_string(), owner, key.join("\u{0}"))) {
+                        return Err(format!("two `{kind}` records share one identity, {}{}", t.identity.join(", "),
+                                           if t.loose { ", ignoring case and repeated spaces" } else { "" }));
+                    }
                 }
                 for (field, within) in &t.unique {
                     let owner = match (within.as_str(), &t.owner) {
@@ -367,7 +400,7 @@ impl Scope {
                         _ => String::new(),
                     };
                     if let Some(v) = record.get(field) {
-                        if !seen.insert((field.clone(), owner, canonical_value(v).map_err(|e| e.0)?)) {
+                        if !seen.insert((field.clone(), owner, String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned())) {
                             return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
                         }
                     }
@@ -587,6 +620,7 @@ mod tests {
             ends: ends.map(|(a, b)| (a.to_string(), b.to_string())),
             required: fields.iter().map(|f| f.to_string()).collect(),
             unique: if fields.contains(&"contact_name") { vec![("contact_name".to_string(), "owner".to_string())] } else { vec![] },
+            ..Default::default()
         };
         HashMap::from([
             ("account".to_string(), t(&["sign_in_name"], None, None)),
@@ -737,5 +771,51 @@ mod tests {
         let again = RecordStore::open(path).unwrap();
         assert!(again.get("contact", "1").is_some() && again.get("contact", "2").is_none(), "the discarded changes never landed");
         assert_eq!(again.data.get("log").map(|l| l.list().len()), Some(1), "the entry landed alone");
+    }
+
+    /// A catalog with no accounts: a work identified by its title and author, compared ignoring case
+    /// and repeated spaces, and a participant who holds at most one wallet.
+    fn catalog(name: &str) -> Scope {
+        let object = |fields: &[&str], identity: &[&str], loose: bool| RecordType {
+            fields: fields.iter().map(|f| f.to_string()).collect(),
+            identity: identity.iter().map(|f| f.to_string()).collect(),
+            loose,
+            ..Default::default()
+        };
+        let types = HashMap::from([
+            ("work".to_string(), object(&["title", "author"], &["title", "author"], true)),
+            ("participant".to_string(), object(&["name"], &[], false)),
+            ("wallet".to_string(), object(&["address"], &["address"], false)),
+            ("holds".to_string(), RecordType {
+                fields: vec!["participant".into(), "wallet".into()], required: vec!["participant".into(), "wallet".into()],
+                ends: Some(("participant".into(), "wallet".into())), cardinality: Some("one_to_one".into()), ..Default::default()
+            }),
+        ]);
+        let grant = types.keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect();
+        Scope::new(RecordStore::open(tmp(name)).unwrap(), types, None, "kofi", grant).unwrap()
+    }
+
+    #[test]
+    fn two_records_with_one_identity_never_commit() {
+        let mut s = catalog("identity");
+        sc(&mut s, r#"{"op":"create","record":{"author":"George Eliot","title":"Middlemarch"},"type":"work"}"#).unwrap();
+        sc(&mut s, r#"{"op":"create","record":{"author":"Jane Austen","title":"Middlemarch"},"type":"work"}"#).unwrap();
+        assert!(s.check().is_ok(), "a title alone is no identity");
+        sc(&mut s, r#"{"op":"create","record":{"author":"george  eliot","title":" MIDDLEMARCH"},"type":"work"}"#).unwrap();
+        let why = s.check().unwrap_err();
+        assert!(why.contains("share one identity") && !why.contains("Eliot"), "{why}");
+    }
+
+    #[test]
+    fn a_one_to_one_link_never_holds_twice() {
+        let mut s = catalog("one_to_one");
+        sc(&mut s, r#"{"op":"create","record":{"name":"Maya"},"type":"participant"}"#).unwrap();
+        for a in ["7e5f", "2b5a"] {
+            sc(&mut s, &format!(r#"{{"op":"create","record":{{"address":"{a}"}},"type":"wallet"}}"#)).unwrap();
+        }
+        sc(&mut s, r#"{"id":"1/1","op":"create","record":{"participant":"1","wallet":"1"},"type":"holds"}"#).unwrap();
+        assert!(s.check().is_ok());
+        sc(&mut s, r#"{"id":"1/2","op":"create","record":{"participant":"1","wallet":"2"},"type":"holds"}"#).unwrap();
+        assert!(s.check().unwrap_err().contains("holds two `holds` links"));
     }
 }

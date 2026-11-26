@@ -6,13 +6,21 @@
 //! reply's length into its low 32 bits. The request and the reply are canonical JSON.
 //!
 //! **A side effect reaches the world only through the platform (D23).** The host links one function
-//! into a domain side effect, `pgc.mutate_external(ptr, len) -> status`. It runs the platform's
-//! effect module on the entry, and gives 0 when the platform reports `mutated`, 1 when it reports
-//! `not_mutated`. The host links its two primitives only into the platform's effect module:
+//! into a domain side effect: the one its step's door serves.
+//!
+//! - `pgc.mutate_external(ptr, len) -> status` runs the platform's effect module on the entry. It
+//!   gives 0 when the platform reports `mutated`, 1 for `not_mutated`, 2 for `unknown` and 3 for
+//!   `unchanged`.
+//! - `pgc.observe_external(ptr, len) -> answer` runs the platform's observing module on the query,
+//!   and writes the module's reply into the side effect's memory.
+//!
+//! The host links its primitives only into those two platform modules:
 //! `pgc.log_append(ptr, len) -> position` appends one line to the intents-and-receipts log and gives
-//! its line number, or -1; `pgc.target_append(ptr, len) -> status` appends one line to the place the
-//! side effect is bound to, and gives 0, or 1 when the place refuses. A transform gets no function
-//! at all. A module that imports anything else fails to start.
+//! its line number, or -1; `pgc.target_append(ptr, len) -> status` hands one entry to the place the
+//! side effect is bound to, and gives the status above; `pgc.target_query(ptr, len) -> answer` asks
+//! the bound place one question and writes its answer into the module's memory. A place is a local
+//! file, which takes appends only, or an outside system such as a mail server (`Outside`). A
+//! transform gets no function at all. A module that imports anything else fails to start.
 //!
 //! **A record store is reached only through the platform's store module.** The host links one
 //! primitive into that module alone, `pgc.record(ptr, len) -> answer`. It hands the module's command,
@@ -36,8 +44,13 @@ const INTERFACE: [(&str, &[ValType], &[ValType]); 2] = [
     ("run", &[ValType::I32, ValType::I32], &[ValType::I64]),
 ];
 
-const MUTATED: &[u8] = br#"{"outcome":"mutated","outputs":{}}"#;
-const NOT_MUTATED: &[u8] = br#"{"outcome":"not_mutated","outputs":{}}"#;
+/// The replies of the platform's effect module, in the order of the status each gives.
+const MUTATE_REPLIES: [&[u8]; 4] = [
+    br#"{"outcome":"mutated","outputs":{}}"#,
+    br#"{"outcome":"not_mutated","outputs":{}}"#,
+    br#"{"outcome":"unknown","outputs":{}}"#,
+    br#"{"outcome":"unchanged","outputs":{}}"#,
+];
 
 pub struct Host {
     engine: Engine,
@@ -48,14 +61,35 @@ pub struct Component {
     module: Module,
 }
 
-/// Where a side effect's run writes: the platform's effect module, its log and the bound place.
+/// An outside system a side effect is bound to, such as a mail server.
+pub trait Outside {
+    /// Answer one query, as canonical JSON. An error stops the module with a trap.
+    fn observe(&mut self, query: &[u8]) -> Result<Vec<u8>, String>;
+    /// Take one entry. Gives 0 when the system changed, 1 when it refused, 2 when its answer does
+    /// not say, and 3 when it already held what the entry asks.
+    fn mutate(&mut self, entry: &[u8]) -> u32;
+}
+
+/// The place a side effect is bound to.
+#[derive(Clone)]
+pub enum Target {
+    /// A local file, which takes one line per entry.
+    File(PathBuf),
+    /// An outside system.
+    Outside(Rc<RefCell<dyn Outside>>),
+}
+
+/// Where a side effect's run reaches: the platform module that serves its import, the log and the
+/// bound place.
 #[derive(Clone)]
 pub struct Effects {
     pub platform: Component,
+    /// The import the platform module serves: `mutate_external` or `observe_external`.
+    pub serves: String,
     /// The platform's `intents_and_receipts` log.
     pub log: PathBuf,
     /// The place the side effect is bound to.
-    pub target: PathBuf,
+    pub target: Target,
     /// When true, the place refuses every write. Component checks use it to plant a failing store.
     pub target_refuses: bool,
 }
@@ -104,6 +138,10 @@ impl Default for Host {
     }
 }
 
+/// Every import this host provides, as `module.name`. A snapshot whose modules import anything else
+/// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
+pub const PROVIDES: [&str; 7] = ["pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
+
 impl Host {
     /// Load a module. Refuses bytes that are not a valid core module.
     pub fn load(&self, bytes: &[u8]) -> Result<Component, String> {
@@ -116,31 +154,23 @@ impl Host {
     }
 
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
-    /// platform's effect module.
+    /// platform module that serves its import.
     pub fn run_effect(&self, component: &Component, request: &[u8], fuel: u64, effects: &Effects) -> Run {
         let mut linker = Linker::new(&self.engine);
         let engine = self.engine.clone();
-        let wired = linker.func_wrap("pgc", "mutate_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-            let entry = read(&caller, at, len)?;
-            let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
-            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
-            let ctx = Ctx { effects: Some(effects.clone()), ..Ctx::default() };
-            match run_on(&platform_linker(&engine), ctx, &effects.platform, &entry, left) {
-                Run::Reply { bytes, fuel } => {
-                    caller.data_mut().nested += fuel;
-                    match bytes.as_slice() {
-                        MUTATED => Ok(0u32),
-                        NOT_MUTATED => Ok(1u32),
-                        other => Err(wasmi::Error::new(format!(
-                            "the platform's effect module replied {}",
-                            String::from_utf8_lossy(other)
-                        ))),
-                    }
-                }
-                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
-                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's effect module stopped: {e}"))),
-            }
-        });
+        let wired = match effects.serves.as_str() {
+            "mutate_external" => linker.func_wrap("pgc", "mutate_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+                let bytes = nested_platform(&engine, &mut caller, at, len)?;
+                MUTATE_REPLIES.iter().position(|r| *r == bytes.as_slice()).map(|n| n as u32).ok_or_else(|| {
+                    wasmi::Error::new(format!("the platform's effect module replied {}", String::from_utf8_lossy(&bytes)))
+                })
+            }),
+            "observe_external" => linker.func_wrap("pgc", "observe_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+                let bytes = nested_platform(&engine, &mut caller, at, len)?;
+                give(&mut caller, &bytes)
+            }),
+            other => return Run::Trap(format!("no platform module serves {other}")),
+        };
         if let Err(e) = wired {
             return Run::Trap(e.to_string());
         }
@@ -179,6 +209,23 @@ impl Host {
     }
 }
 
+/// Run the platform module bound to the calling side effect on the bytes at `at`, under the run's
+/// fuel, and give its reply.
+fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::Error> {
+    let entry = read(&*caller, at, len)?;
+    let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+    let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+    let ctx = Ctx { effects: Some(effects.clone()), ..Ctx::default() };
+    match run_on(&platform_linker(engine), ctx, &effects.platform, &entry, left) {
+        Run::Reply { bytes, fuel } => {
+            caller.data_mut().nested += fuel;
+            Ok(bytes)
+        }
+        Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
+        Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's {} module stopped: {e}", effects.serves))),
+    }
+}
+
 /// The linker for the platform's store module: `pgc.record`, and nothing else.
 fn store_linker(engine: &Engine) -> Linker<Ctx> {
     let mut linker = Linker::new(engine);
@@ -203,7 +250,8 @@ fn give(caller: &mut Caller<'_, Ctx>, bytes: &[u8]) -> Result<u64, wasmi::Error>
     Ok(((at as u64) << 32) | n as u64)
 }
 
-/// The linker for the platform's effect module: its two primitives, and nothing else.
+/// The linker for the platform's effect and observing modules: their three primitives, and
+/// nothing else.
 fn platform_linker(engine: &Engine) -> Linker<Ctx> {
     let mut linker = Linker::new(engine);
     linker
@@ -219,10 +267,24 @@ fn platform_linker(engine: &Engine) -> Linker<Ctx> {
                 if effects.target_refuses {
                     return Ok(1u32);
                 }
-                Ok(if append(&effects.target, &line).is_some() { 0 } else { 1 })
+                Ok(match &effects.target {
+                    Target::File(path) => if append(path, &line).is_some() { 0 } else { 1 },
+                    Target::Outside(o) => o.borrow_mut().mutate(&line),
+                })
             })
         })
-        .expect("the two primitives have distinct names");
+        .and_then(|l| {
+            l.func_wrap("pgc", "target_query", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+                let query = read(&caller, at, len)?;
+                let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+                let answer = match &effects.target {
+                    Target::Outside(o) => o.borrow_mut().observe(&query).map_err(wasmi::Error::new)?,
+                    Target::File(path) => return Err(wasmi::Error::new(format!("{} is a local file, which answers no query", path.display()))),
+                };
+                give(&mut caller, &answer)
+            })
+        })
+        .expect("the three primitives have distinct names");
     linker
 }
 
