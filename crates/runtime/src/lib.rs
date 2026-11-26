@@ -812,7 +812,13 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
         }
     }
-    let Some(scope) = scope else { return Ok(ran) };
+    // a domain that keeps no records announces only the events that carry nothing
+    let Some(scope) = scope else {
+        if ran.failure.is_none() && ran.refused_by.is_none() {
+            ran.announced = snap.announced(&ran.workflow, &[]);
+        }
+        return Ok(ran);
+    };
     let mut sc = scope.borrow_mut();
     // a faulty module may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
