@@ -292,7 +292,14 @@ fn check() -> Result<bool, String> {
         Some((identity, wasm)) => {
             let bytes = read_file(wasm)?;
             let (_, pbcs) = artifact(&a.snapshot, identity)?;
-            let bound = pbcs.str_at(&["declaration", "binding", "component"]).unwrap_or("").to_string();
+            // The platform execution runtime binding names the module behind the capability (D41).
+            // Its identity carries the capability's name, and its `capability` field must agree.
+            let perb = identity.replacen("::PBCS_", "::PERB_", 1);
+            let (_, binding) = artifact(&a.snapshot, &perb)?;
+            if binding.str_at(&["declaration", "capability"]) != Some(identity.as_str()) {
+                return Err(format!("{perb} binds {}, not {identity}", binding.str_at(&["declaration", "capability"]).unwrap_or("nothing")));
+            }
+            let bound = binding.str_at(&["declaration", "component", "digest"]).unwrap_or("").to_string();
             serves = pbcs.str_at(&["declaration", "serves"]).unwrap_or("").to_string();
             Some((digest(&bytes), host.load(&bytes).map_err(|e| format!("{}: {e}", wasm.display()))?, identity.clone(), bound))
         }
