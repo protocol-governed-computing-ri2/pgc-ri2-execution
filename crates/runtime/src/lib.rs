@@ -355,8 +355,7 @@ impl Snapshot {
         let root = from_canonical(&std::fs::read(self.dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
         for leaf in pgc_ri2_snapshot_format::listed(&root)?.iter().filter(|l| l.str_at(&["type"]) == Some("component")) {
             let name = leaf.str_at(&["name"]).unwrap_or("");
-            let path = pgc_ri2_snapshot_format::leaf_path("component", name, None).map_err(|r| r.0)?;
-            let bytes = std::fs::read(self.dir.join(path)).map_err(|e| format!("the component leaf of {name}: {e}"))?;
+            let bytes = pgc_ri2_snapshot_format::accept::leaf_of(&self.dir, "component", name).map_err(|e| format!("the component leaf of {name}: {e}"))?.bytes;
             unmet(name, &host.load(&bytes)?)?;
         }
         Ok(())
@@ -635,8 +634,8 @@ fn unmet(name: &str, component: &Component) -> Result<(), String> {
 /// Load the module a component's leaf holds, and refuse bytes whose digest differs from the one its
 /// binding names. Acceptance at `open` checked every listed leaf; this read checks the bytes again.
 fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> Result<Component, String> {
-    let path = pgc_ri2_snapshot_format::leaf_path("component", component, None).map_err(|r| r.0)?;
-    let bytes = std::fs::read(snap.dir.join(&path)).map_err(|_| format!("the snapshot holds no component leaf for {component}"))?;
+    // The leaf sits in the release folder that stores it, down the snapshot's chain (D43).
+    let bytes = pgc_ri2_snapshot_format::accept::leaf_of(&snap.dir, "component", component).map_err(|_| format!("the snapshot holds no component leaf for {component}"))?.bytes;
     if digest(&bytes) != digest_named {
         return Err(format!("the component leaf of {component} holds bytes with digest {}, and its binding names {digest_named}", digest(&bytes)));
     }
