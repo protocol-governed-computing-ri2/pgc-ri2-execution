@@ -108,7 +108,7 @@ fn go() -> Result<bool, String> {
     }
     let [snapshot, cases] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    let snap = Snapshot::open(&PathBuf::from(snapshot))?;
+    let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
     let host = Host::default();
     if let Some(k) = flags.keys().find(|k| !["evidence", "fuel"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run-cases. {USAGE}"));

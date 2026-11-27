@@ -186,6 +186,19 @@ fn is_digest(s: &str) -> bool {
 impl Snapshot {
     /// Read a snapshot after acceptance checks 1 to 5, with its addresses and its execution plan,
     /// and check the plan.
+    /// Open a snapshot to run requests: only a complete snapshot runs, one whose every member holds
+    /// its policy, behavior and binding (D41). A component check reads a snapshot before its binding
+    /// part exists, so it opens it with `open`.
+    pub fn open_complete(dir: &Path) -> Result<Snapshot, String> {
+        let snap = Snapshot::open(dir)?;
+        let root = from_canonical(&std::fs::read(dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
+        if !pgc_ri2_snapshot_format::complete(&root) {
+            let held: Vec<String> = pgc_ri2_snapshot_format::parts_of(&root).into_iter().map(|(m, p)| format!("{m}.{p}")).collect();
+            return Err(format!("the snapshot is not complete: it holds {}, and only a snapshot whose every member holds policy, behavior and binding runs", held.join(", ")));
+        }
+        Ok(snap)
+    }
+
     pub fn open(dir: &Path) -> Result<Snapshot, String> {
         let checked = verified(dir)?;
         let artifacts = accept::artifacts(dir)?.into_iter().collect();
@@ -340,7 +353,7 @@ impl Snapshot {
     /// before anything runs (RP3).
     fn requirements_met(&self, host: &Host) -> Result<(), String> {
         let root = from_canonical(&std::fs::read(self.dir.join("root.json")).map_err(|e| e.to_string())?).map_err(|r| r.0)?;
-        for leaf in root.get("leaves").map(Value::list).unwrap_or(&[]).iter().filter(|l| l.str_at(&["type"]) == Some("component")) {
+        for leaf in pgc_ri2_snapshot_format::listed(&root)?.iter().filter(|l| l.str_at(&["type"]) == Some("component")) {
             let name = leaf.str_at(&["name"]).unwrap_or("");
             let path = pgc_ri2_snapshot_format::leaf_path("component", name, None).map_err(|r| r.0)?;
             let bytes = std::fs::read(self.dir.join(path)).map_err(|e| format!("the component leaf of {name}: {e}"))?;

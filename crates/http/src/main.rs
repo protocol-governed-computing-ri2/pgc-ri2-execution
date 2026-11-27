@@ -92,7 +92,7 @@ fn go() -> Result<(), String> {
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
     let edge = Edge {
         port,
-        snap: Snapshot::open(&PathBuf::from(&snapshot))?,
+        snap: Snapshot::open_complete(&PathBuf::from(&snapshot))?,
         host: Host::default(),
         places: Places { state: flag("state")?.into() },
         evidence: flag("evidence")?.into(),
