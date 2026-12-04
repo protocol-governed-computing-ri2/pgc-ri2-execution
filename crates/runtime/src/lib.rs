@@ -836,8 +836,8 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
 /// Run one request through the plan, then settle its store: a run that ends in a declared outcome
 /// keeps its changes, and any other run discards them. When the domain keeps a request log and the
 /// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
-/// account, or in a domain with no accounts the digest of the caller's name, the operation, how the run ended, each decision, the records the run changed and the
-/// request's digest. It holds no content.
+/// account, or in a domain with no accounts the digest of the caller's name, the operation, how the run ended, each decision, the records the run changed, the
+/// events the run announced, if any, and the request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
     let slot = RefCell::new(None);
@@ -885,6 +885,10 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             ("request", s(&ran.interaction_digest)),
             ("result_class", s(&ran.result_class)),
         ];
+        // the events the run announced, so the log's announcing entries are the domain's event ledger
+        if !ran.announced.is_empty() {
+            entry.insert(0, ("announced", Value::List(ran.announced.clone())));
+        }
         match &sc.account_id {
             Some(account) => entry.push(("account", s(account))),
             // a domain with no accounts names who asked by the digest its execution record captures

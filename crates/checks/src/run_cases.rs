@@ -21,8 +21,8 @@
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
-//! entry names the case's operation and outcome, and exactly the records the case changed. The log
-//! holds no content.
+//! entry names the case's operation and outcome, exactly the records the case changed, and exactly
+//! the events its run announced. The log holds no content.
 //!
 //! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
 //! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
@@ -489,6 +489,11 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             done.sort();
             if named != done {
                 wrong.push(format!("the log entry names changes {named:?}, and the store shows {done:?}"));
+            }
+            // the entry keeps the events the run announced, so the log is the domain's event ledger
+            let logged = last.get("announced").map(Value::list).unwrap_or(&[]).to_vec();
+            if logged != ran.announced {
+                wrong.push(format!("the log entry names the events {logged:?}, and the run announced {:?}", ran.announced));
             }
         }
     }
