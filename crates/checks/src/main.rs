@@ -13,6 +13,8 @@
 //! - **through either door to a mail server**, when its `effect` reaches `mail_server`, against a
 //!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
 //!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
+//! - **through the keyed-hash module** (`keyed_hash`), with the stand-in secret, so the set states
+//!   the exact hashes it expects. No reply may hold the secret (C14);
 //! - **through the store module** (`store_records`), against a scratch record store that holds the
 //!   set's `store`, for the set's `caller`, in the scope a run gives that caller. The run commits when
 //!   its reply names a declared outcome, and the store must then hold exactly the set's `after`. A set
@@ -32,7 +34,7 @@
 mod json;
 mod mail_sets;
 
-use pgc_ri2_host::{Component, Door, Effects, Host, Records, Run, Target};
+use pgc_ri2_host::{secret_from_hex, Component, Door, Effects, Host, Keyed, Records, Run, Target, STAND_IN_SECRET};
 use pgc_ri2_runtime::{scope_for, Snapshot};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::cell::RefCell;
@@ -341,6 +343,9 @@ fn check() -> Result<bool, String> {
     let (ran, of) = if side_effect && serves == "store_records" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         store_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
+    } else if side_effect && serves == "keyed_hash" {
+        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
+        keyed_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
     } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some("mail_server") {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform module");
         mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
@@ -517,6 +522,55 @@ fn check() -> Result<bool, String> {
 /// Run a store side effect's input sets, each twice on a fresh scratch store that holds the set's
 /// `store`, in the scope a run gives the set's `caller`. Gives how many sets ran, of how many.
 #[allow(clippy::too_many_arguments)]
+/// Run a keyed-hash side effect on each input set, twice, through the platform's keyed-hash module
+/// with the stand-in secret (C14). Each run must give the outcome, and the outputs, its set expects.
+/// No reply may hold the secret.
+#[allow(clippy::too_many_arguments)]
+fn keyed_sets(a: &Args, host: &Host, component: &Component, platform: &Component, platform_digest: &str, module_digest: &str,
+    outcomes: &[Value], deterministic: bool, found: &mut Found, captured: &mut Vec<Value>) -> Result<(usize, usize), String> {
+    let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
+    if sets.str_at(&["component"]) != Some(a.component.as_str()) {
+        return Err(format!("the input sets are for {}, not {}", sets.str_at(&["component"]).unwrap_or("nothing"), a.component));
+    }
+    let sets = sets.get("input_sets").map(Value::list).unwrap_or(&[]).to_vec();
+    let keyed = Keyed { platform: platform.clone(), secret: Rc::new(secret_from_hex(STAND_IN_SECRET)?) };
+    let mut ran = 0;
+    for set in &sets {
+        let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
+        let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
+        let first = host.run_with_secret(component, &request, a.fuel, &keyed);
+        let second = host.run_with_secret(component, &request, a.fuel, &keyed);
+        let Some((reply, fuel)) = replied(found, &name, first, a.fuel) else { continue };
+        ran += 1;
+        if deterministic && !matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) {
+            found.add("determinism", format!("{name}: a second run gave different bytes"));
+        }
+        if String::from_utf8_lossy(&reply).contains(STAND_IN_SECRET) {
+            found.add("cases", format!("{name}: the reply holds the secret"));
+        }
+        captured.push(map(vec![
+            ("input_set", s(&name)),
+            ("module", s(module_digest)),
+            ("platform", s(platform_digest)),
+            ("request", s(&digest(&request))),
+            ("reply", s(&digest(&reply))),
+            ("fuel", Value::Int(fuel as i64)),
+        ]));
+        let Some((outcome, outputs)) = judge_reply(found, &name, &reply, outcomes) else { continue };
+        let expected = set.str_at(&["expect"]).unwrap_or("");
+        if outcome != expected {
+            found.add("cases", format!("{name}: expects `{expected}`, the component gave `{outcome}`"));
+        }
+        if let Some(want) = set.get("outputs") {
+            if canonical_value(want).ok() != canonical_value(&Value::Map(outputs)).ok() {
+                found.add("cases", format!("{name}: the outputs differ from the ones the set expects"));
+            }
+        }
+        println!("{name}: {outcome}, {fuel} fuel");
+    }
+    Ok((ran, sets.len()))
+}
+
 fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component, platform_digest: &str, module_digest: &str,
     outcomes: &[Value], deterministic: bool, found: &mut Found, captured: &mut Vec<Value>) -> Result<(usize, usize), String> {
     let snap = Snapshot::open(&a.snapshot)?;

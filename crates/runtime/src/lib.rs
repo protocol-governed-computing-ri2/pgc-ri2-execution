@@ -24,6 +24,10 @@
 //!   condition language.
 //! - **A component step** runs the module the plan names, loaded from the snapshot's component leaf
 //!   and checked against the digest its binding names.
+//! - **A keyed-hash side effect reaches the domain's secret only through the platform's keyed-hash
+//!   module** (C14). The runtime reads the secret from `<state>/platform/secrets/<namespace>.secret`, which the
+//!   build writes, and hands it to the host, never to a module. A run whose domain has no secret
+//!   stops with a closure failure.
 //! - **A side effect** reaches the world only through the platform's doors (D23): the effect module
 //!   to change it, the observing module to read it. The log lives at
 //!   `<state>/platform/intents_and_receipts`. The side effect's `effect` names what its place
@@ -44,7 +48,7 @@ pub mod outside;
 pub mod records;
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
-use pgc_ri2_host::{Component, Door, Effects, Host, Run, Target};
+use pgc_ri2_host::{secret_from_hex, Component, Door, Effects, Host, Keyed, Run, Target};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, signature, Map, Value};
 
 /// The operator's public key this node trusts, from `--trust <public key file>`.
@@ -94,6 +98,13 @@ const BUDGET_EXHAUSTED: &str = "budget_exhausted";
 const MUTATE_EXTERNAL: &str = "mutate_external";
 const OBSERVE_EXTERNAL: &str = "observe_external";
 const STORE_RECORDS: &str = "store_records";
+const KEYED_HASH: &str = "keyed_hash";
+
+/// The file that holds a domain's secret, under the runtime's state folder (C14-2). The platform
+/// holds it in its own folder, apart from the domain's places, so no place can share its name.
+pub fn secret_path(state: &Path, namespace: &str) -> PathBuf {
+    state.join("platform").join("secrets").join(format!("{namespace}.secret"))
+}
 
 pub struct Snapshot {
     pub identity: String,
@@ -1104,6 +1115,14 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                                 std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
                             }
                             host.run_effect(&module_now, &request_bytes, fuel, &effects)
+                        }
+                        Some(KEYED_HASH) => {
+                            let path = secret_path(&places_at.state, &ns);
+                            let secret = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| secret_from_hex(&t)) {
+                                Ok(secret) => secret,
+                                Err(e) => return Ok(stop(ran, Some(record), format!("the domain's secret at {}: {e}", path.display()))),
+                            };
+                            host.run_with_secret(&module_now, &request_bytes, fuel, &Keyed { platform, secret: Rc::new(secret) })
                         }
                         Some(STORE_RECORDS) => {
                             if scope.is_none() {

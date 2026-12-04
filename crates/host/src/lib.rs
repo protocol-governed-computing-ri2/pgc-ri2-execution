@@ -28,6 +28,13 @@
 //! memory through its `alloc`. `answer` packs the reply as `run` does. The store stages every write,
 //! and the runtime decides whether the run commits.
 //!
+//! **A domain's secret is reached only through the platform's keyed-hash module (C14).** The host
+//! links one primitive into that module alone, `pgc.secret_hash(ptr, len) -> answer`: it gives
+//! HMAC-SHA-256 of the bytes, keyed with the domain's secret, as 64 lowercase hex characters, packed
+//! as `run` packs a reply. A domain side effect reaches the module through one function,
+//! `pgc.keyed_hash(ptr, len) -> answer`, and gets the module's reply. The host keeps the secret, so
+//! no module ever holds it. Checks and run cases use [`STAND_IN_SECRET`] in place of a domain's own.
+//!
 //! **A domain side effect reaches its records only through that store module.** The host links one
 //! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store module on
 //! the command, under the run's fuel, and writes the module's reply into the side effect's memory.
@@ -36,6 +43,7 @@ use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use sha2::{Digest, Sha256};
 use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Linker, Module, Store, TrapCode, ValType};
 
 /// The exports every component carries, with their parameter and result types.
@@ -101,6 +109,43 @@ pub struct Door {
     pub records: Rc<RefCell<dyn Records>>,
 }
 
+/// The door to a domain's secret: the platform's keyed-hash module, and the secret it hashes with.
+#[derive(Clone)]
+pub struct Keyed {
+    pub platform: Component,
+    /// The domain's secret, as bytes. The host keeps it, and gives no module its bytes.
+    pub secret: Rc<Vec<u8>>,
+}
+
+/// The secret that component checks and run cases use in place of a domain's own: SHA-256 of
+/// `RI-2 stand-in secret: checks and run cases only`. A case can then state the exact hash it
+/// expects. No running domain uses it.
+pub const STAND_IN_SECRET: &str = "cfb710ca54d44570e188aa2155b69f898799eace258387f4a9cdab0e5e3c7678";
+
+/// A secret written as hex, as `state/platform/secrets/<domain>.secret` holds it, read as bytes. An error
+/// unless it is 64 lowercase hex characters.
+pub fn secret_from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let hex = hex.trim_end_matches('\n');
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return Err("a domain's secret is 64 lowercase hex characters".into());
+    }
+    (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())).collect()
+}
+
+/// HMAC-SHA-256 of `message`, keyed with `key` (RFC 2104), as lowercase hex.
+pub fn keyed_hash(key: &[u8], message: &[u8]) -> String {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |b: u8| block.iter().map(|k| k ^ b).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    let outer = Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    outer.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// How one run ended.
 pub enum Run {
     /// The component replied, after using `fuel` units of fuel, including any nested run.
@@ -122,6 +167,10 @@ struct Ctx {
     effects: Option<Effects>,
     records: Option<Rc<RefCell<dyn Records>>>,
     door: Option<Door>,
+    /// The door to the domain's secret, for a domain side effect that imports `pgc.keyed_hash`.
+    keyed: Option<Keyed>,
+    /// The secret, for the platform's keyed-hash module alone.
+    secret: Option<Rc<Vec<u8>>>,
     /// Fuel the platform's effect module used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
@@ -140,7 +189,7 @@ impl Default for Host {
 
 /// Every import this host provides, as `module.name`. A snapshot whose modules import anything else
 /// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
-pub const PROVIDES: [&str; 7] = ["pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
+pub const PROVIDES: [&str; 9] = ["pgc.keyed_hash", "pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.secret_hash", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
 
 impl Host {
     /// Load a module. Refuses bytes that are not a valid core module.
@@ -181,6 +230,32 @@ impl Host {
     /// reaches `records` through `pgc.record`, and nothing else.
     pub fn run_store(&self, component: &Component, request: &[u8], fuel: u64, records: Rc<RefCell<dyn Records>>) -> Run {
         run_on(&store_linker(&self.engine), Ctx { records: Some(records), ..Ctx::default() }, component, request, fuel)
+    }
+
+    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
+    /// platform's keyed-hash module. The side effect reaches the domain's secret only through `keyed`,
+    /// and only as hashes.
+    pub fn run_with_secret(&self, component: &Component, request: &[u8], fuel: u64, keyed: &Keyed) -> Run {
+        let mut linker = Linker::new(&self.engine);
+        let engine = self.engine.clone();
+        let wired = linker.func_wrap("pgc", "keyed_hash", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let values = read(&caller, at, len)?;
+            let keyed = caller.data().keyed.clone().ok_or_else(|| wasmi::Error::new("no secret bound"))?;
+            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+            let ctx = Ctx { secret: Some(keyed.secret.clone()), ..Ctx::default() };
+            match run_on(&secret_linker(&engine), ctx, &keyed.platform, &values, left) {
+                Run::Reply { bytes, fuel } => {
+                    caller.data_mut().nested += fuel;
+                    give(&mut caller, &bytes)
+                }
+                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
+                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's keyed-hash module stopped: {e}"))),
+            }
+        });
+        if let Err(e) = wired {
+            return Run::Trap(e.to_string());
+        }
+        run_on(&linker, Ctx { keyed: Some(keyed.clone()), ..Ctx::default() }, component, request, fuel)
     }
 
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
@@ -235,6 +310,19 @@ fn store_linker(engine: &Engine) -> Linker<Ctx> {
             let records = caller.data().records.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
             let reply = records.borrow_mut().call(&command).map_err(|e| wasmi::Error::new(format!("the record store refused: {e}")))?;
             give(&mut caller, &reply)
+        })
+        .expect("one primitive");
+    linker
+}
+
+/// The linker for the platform's keyed-hash module: `pgc.secret_hash`, and nothing else.
+fn secret_linker(engine: &Engine) -> Linker<Ctx> {
+    let mut linker = Linker::new(engine);
+    linker
+        .func_wrap("pgc", "secret_hash", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let value = read(&caller, at, len)?;
+            let secret = caller.data().secret.clone().ok_or_else(|| wasmi::Error::new("no secret bound"))?;
+            give(&mut caller, keyed_hash(&secret, &value).as_bytes())
         })
         .expect("one primitive");
     linker
@@ -360,5 +448,31 @@ impl Component {
             }
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_hash_meets_rfc_4231_case_2() {
+        // RFC 4231, test case 2: key "Jefe", data "what do ya want for nothing?"
+        assert_eq!(keyed_hash(b"Jefe", b"what do ya want for nothing?"),
+                   "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn keyed_hash_meets_rfc_4231_case_6_with_a_long_key() {
+        // RFC 4231, test case 6: a 131-byte key of 0xaa is hashed first
+        assert_eq!(keyed_hash(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+                   "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn a_secret_is_64_lowercase_hex_characters() {
+        assert_eq!(secret_from_hex(STAND_IN_SECRET).unwrap().len(), 32);
+        assert!(secret_from_hex(&STAND_IN_SECRET.to_uppercase()).is_err());
+        assert!(secret_from_hex("abc").is_err());
     }
 }

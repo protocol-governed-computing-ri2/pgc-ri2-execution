@@ -20,6 +20,9 @@
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
+//! **Every case runs with the stand-in secret** (`pgc_ri2_host::STAND_IN_SECRET`) as its domain's
+//! secret, so a keyed-hash side effect gives the exact hash its case states (C14).
+//!
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
 //! entry names the case's operation and outcome, exactly the records the case changed, and exactly
 //! the events its run announced. The log holds no content.
@@ -170,6 +173,7 @@ fn go() -> Result<bool, String> {
         let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+        stand_in_secret(&state, &domain)?;
         let places = Places { state: state.clone() };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
@@ -315,6 +319,14 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
     }
 }
 
+/// Give the domain the stand-in secret in a case's scratch state, so a keyed-hash side effect gives
+/// the hash its case states (C14). No running domain uses this secret.
+fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
+    let path = pgc_ri2_runtime::secret_path(state, domain);
+    std::fs::create_dir_all(path.parent().expect("the secret sits in the domain's folder")).map_err(|e| e.to_string())?;
+    std::fs::write(&path, pgc_ri2_host::STAND_IN_SECRET).map_err(|e| e.to_string())
+}
+
 /// The entries of a domain's request log.
 fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
     match std::fs::read(state.join(domain).join("records.json")) {
@@ -424,6 +436,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
+    stand_in_secret(&state, domain)?;
     let places = Places { state: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();

@@ -81,6 +81,12 @@ module, which writes an intent, hands the entry to the bound place and writes a 
 and gives back its answer. Only those two modules get the primitives that reach a place. A
 transform gets no function at all. A module that imports anything else fails to start.
 
+**A domain's secret is reached only through the keyed-hash door (D47).** `pgc.keyed_hash` runs the
+platform's keyed-hash module, which takes named values and gives each one's hash. The host computes
+each hash itself, HMAC-SHA-256 with the domain's secret, through the one primitive it links into
+that module alone, `pgc.secret_hash`. The runtime reads the secret from `state/platform/secrets/<domain>.secret`
+and hands it to the host, so no module ever holds it. Checks and run cases use `STAND_IN_SECRET`.
+
 **A place is a local file or a mail server.** The side effect's `effect` names what its place
 `reaches`. A local file takes one line per entry. A mail server is one mailbox, which the runtime
 opens from its secrets file, `state/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
