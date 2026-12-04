@@ -4,7 +4,9 @@
 //!
 //! A case passes when the run ends in the case's outcome and result class, a rule refuses it
 //! exactly when the case says one stops it (`stops_at`), some step gives what the case gives, and
-//! the bound places keep one entry when the case keeps the run, and none when it keeps nothing.
+//! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
+//! trail entry. The record store, `records.json` with its guard, holds a domain's records and its request
+//! log, and is no bound place.
 //! The interaction boundary judges what a case shows. A planted-defect case runs the planted module
 //! in place of the component its file names.
 //!
@@ -80,7 +82,7 @@ fn kept(state: &Path) -> usize {
             continue;
         }
         for f in std::fs::read_dir(ns.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_some_and(|e| e == "secrets") {
+            if f.path().extension().is_some_and(|e| e == "secrets") || f.file_name().to_string_lossy().starts_with("records.") {
                 continue;
             }
             n += std::fs::read_to_string(f.path()).unwrap_or_default().lines().count();
@@ -241,7 +243,7 @@ fn go() -> Result<bool, String> {
             }
         }
         let keeps = expect.str_at(&["keeps"]).unwrap_or("");
-        let want_lines = if keeps.contains("appended") { 1 } else if keeps == "nothing" { 0 } else { lines };
+        let want_lines = if keeps.contains("appended") { 1 } else if keeps == "nothing" || keeps.starts_with("only a trail entry") { 0 } else { lines };
         if lines != want_lines {
             wrong.push(format!("the bound places keep {lines} lines, the case keeps {keeps:?}"));
         }
