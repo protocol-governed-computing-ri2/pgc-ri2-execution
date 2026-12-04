@@ -597,7 +597,7 @@ fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component
             if let Some(b) = &before {
                 pgc_ri2_runtime::records::RecordStore::begin(&path, b)?;
             }
-            let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller)?));
+            let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller, Some(secret_from_hex(STAND_IN_SECRET)?))?));
             let records: Rc<RefCell<dyn Records>> = scope.clone();
             let run = host.run_with_store(component, &request, a.fuel, &Door { platform: platform.clone(), records });
             if let Run::Reply { bytes, .. } = &run {

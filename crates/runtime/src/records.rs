@@ -12,7 +12,12 @@
 //!   not exist yet must have no guard.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
-//!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17).
+//!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17). A type
+//!   identified by a keyed address takes the counter hashed with the domain's secret instead (D49,
+//!   [`crate::address`]); a replay that holds the secret assigns the same addresses.
+//! - **The store numbers a field within a key** when the type says so (D50): a new record takes the
+//!   next whole number, from 1, among the records of its type that hold the same values in the key
+//!   fields. A module never writes the field.
 //!
 //! The platform's store module reaches the store through the host's `pgc.record`, one command at a
 //! time. A command is canonical JSON with an `op`:
@@ -59,6 +64,9 @@ pub struct RecordStore {
     /// The digest of the store's file as it was opened, or `none` when it did not exist.
     on_disk: String,
     staged: bool,
+    /// The domain's secret, for a record type identified by a keyed address (D49). The runtime sets
+    /// it from the platform's secrets folder; checks and run cases use the stand-in secret.
+    pub secret: Option<Vec<u8>>,
 }
 
 fn map(v: &Value) -> Map {
@@ -104,7 +112,7 @@ impl RecordStore {
         if !known {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
         }
-        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false })
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None })
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
@@ -224,6 +232,11 @@ impl RecordStore {
     }
 
     fn assign(&mut self, kind: &str) -> String {
+        self.count(kind).to_string()
+    }
+
+    /// Take the next value of the store's counter for `kind`.
+    fn count(&mut self, kind: &str) -> i64 {
         let mut data = map(&self.data);
         let mut next = map(data.get("next").unwrap_or(&Value::Map(Map::default())));
         let n = match next.get(kind) {
@@ -233,7 +246,7 @@ impl RecordStore {
         next.insert(kind.into(), Value::Int(n + 1));
         data.insert("next".into(), Value::Map(next));
         self.data = Value::Map(data);
-        n.to_string()
+        n
     }
 
     /// Answer one command. Writes change only the copy in memory.
@@ -323,6 +336,20 @@ pub struct RecordType {
     pub loose: bool,
     /// For a link: `one_to_one`, `one_to_many` or `many_to_many`.
     pub cardinality: Option<String>,
+    /// Whether the store assigns the type's identifiers as keyed addresses (D49).
+    pub keyed: bool,
+    /// Each field the store numbers, and the fields within whose values it numbers it (D50).
+    pub numbered: Vec<(String, Vec<String>)>,
+}
+
+/// A field's value as text, so an identity may hold a whole number as well as text (D50).
+fn as_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Int(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// A value as an identity compares it: as it is, or ignoring letter case and repeated spaces.
@@ -388,7 +415,7 @@ impl Scope {
                 }
                 if !t.identity.is_empty() {
                     let owner = t.owner.as_ref().and_then(|o| record.str_at(&[o.as_str()])).unwrap_or("").to_string();
-                    let key: Vec<String> = t.identity.iter().map(|f| same(record.str_at(&[f.as_str()]).unwrap_or(""), t.loose)).collect();
+                    let key: Vec<String> = t.identity.iter().map(|f| same(&as_text(record.get(f)), t.loose)).collect();
                     if !seen.insert(("identity".to_string(), owner, key.join("\u{0}"))) {
                         return Err(format!("two `{kind}` records share one identity, {}{}", t.identity.join(", "),
                                            if t.loose { ", ignoring case and repeated spaces" } else { "" }));
@@ -453,6 +480,9 @@ impl Scope {
             if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
                 return Err(format!("a module writes `{kind}.{f}`, which only the platform writes"));
             }
+            if let Some((f, _)) = t.numbered.iter().find(|(f, _)| record.get(f).is_some()) {
+                return Err(format!("a module writes `{kind}.{f}`, which only the store numbers"));
+            }
         }
         let not_found = || Ok(reply("not_found", vec![]));
         match op.as_str() {
@@ -475,6 +505,21 @@ impl Scope {
                             return Err(format!("a `{kind}` link names the `{end}` {id}, which the caller cannot reach"));
                         }
                     }
+                }
+                // the store numbers a field within the values of its key fields, from 1 (D50)
+                for (field, within) in &t.numbered {
+                    let key: Vec<Value> = within.iter().map(|k| record.get(k).cloned().ok_or_else(|| format!("a `{kind}` names no `{k}`, which numbers its `{field}`"))).collect::<Result<_, _>>()?;
+                    let most = self.store.table(&kind).0.iter()
+                        .filter(|(_, r)| within.iter().zip(&key).all(|(k, v)| map(r).get(k) == Some(v)))
+                        .filter_map(|(_, r)| match map(r).get(field) { Some(Value::Int(n)) => Some(*n), _ => None })
+                        .max().unwrap_or(0);
+                    record.insert(field.clone(), Value::Int(most + 1));
+                }
+                // the store assigns a keyed address from its counter, with the domain's secret (D49)
+                if t.keyed && cmd.get("id").is_none() {
+                    let secret = self.store.secret.clone().ok_or("the domain's secret is missing, so the store cannot assign a keyed address")?;
+                    let n = self.store.count(&kind);
+                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, n)));
                 }
                 cmd.insert("record".into(), Value::Map(record));
                 let out = self.store.command(&Value::Map(cmd))?;
@@ -775,6 +820,50 @@ mod tests {
 
     /// A catalog with no accounts: a work identified by its title and author, compared ignoring case
     /// and repeated spaces, and a participant who holds at most one wallet.
+    /// A store with an issued-handle type numbered within its names part, and an account type
+    /// identified by a keyed address (D49, D50).
+    fn handles(name: &str, secret: Option<Vec<u8>>) -> Scope {
+        let types = HashMap::from([
+            ("issued_handle".to_string(), RecordType {
+                fields: vec!["names_part".into(), "number".into()], identity: vec!["names_part".into(), "number".into()],
+                numbered: vec![("number".into(), vec!["names_part".into()])], ..Default::default()
+            }),
+            ("account".to_string(), RecordType { fields: vec!["first_name".into()], keyed: true, ..Default::default() }),
+        ]);
+        let grant = types.keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect();
+        let mut store = RecordStore::open(tmp(name)).unwrap();
+        store.secret = secret;
+        Scope::new(store, types, None, "kofi", grant).unwrap()
+    }
+
+    #[test]
+    fn the_store_numbers_a_field_within_its_key() {
+        let mut s = handles("numbered", None);
+        for names in ["john.smith", "john.smith", "ayu", "john.smith"] {
+            sc(&mut s, &format!(r#"{{"op":"create","record":{{"names_part":"{names}"}},"type":"issued_handle"}}"#)).unwrap();
+        }
+        let numbers: Vec<(String, i64)> = s.store.table("issued_handle").0.iter()
+            .map(|(_, r)| (r.str_at(&["names_part"]).unwrap().to_string(), match r.get("number") { Some(Value::Int(n)) => *n, _ => 0 }))
+            .collect();
+        assert_eq!(numbers, vec![("john.smith".into(), 1), ("john.smith".into(), 2), ("ayu".into(), 1), ("john.smith".into(), 3)]);
+        assert!(s.check().is_ok());
+        let why = sc(&mut s, r#"{"op":"create","record":{"names_part":"ayu","number":7},"type":"issued_handle"}"#).unwrap_err();
+        assert!(why.contains("only the store numbers"), "{why}");
+    }
+
+    #[test]
+    fn the_store_assigns_a_keyed_address_and_needs_the_secret() {
+        let secret = vec![3u8; 32];
+        let mut s = handles("keyed", Some(secret.clone()));
+        let out = sc(&mut s, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap();
+        assert!(out.contains(&crate::address::keyed_address(&secret, 1)), "{out}");
+        let second = sc(&mut s, r#"{"op":"create","record":{"first_name":"Jane"},"type":"account"}"#).unwrap();
+        assert!(second.contains(&crate::address::keyed_address(&secret, 2)), "{second}");
+        let mut none = handles("keyed_without", None);
+        let why = sc(&mut none, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap_err();
+        assert!(why.contains("secret is missing"), "{why}");
+    }
+
     fn catalog(name: &str) -> Scope {
         let object = |fields: &[&str], identity: &[&str], loose: bool| RecordType {
             fields: fields.iter().map(|f| f.to_string()).collect(),

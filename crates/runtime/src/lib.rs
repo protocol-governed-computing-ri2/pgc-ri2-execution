@@ -44,6 +44,7 @@
 //! Before any run, the runtime reconciles every intent that has no receipt. Each run writes two
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
+pub mod address;
 pub mod outside;
 pub mod records;
 
@@ -273,7 +274,9 @@ impl Snapshot {
                         _ => Vec::new(),
                     };
                     let loose = a.str_at(&["declaration", "same_when"]) == Some("ignoring_case_and_repeated_spaces");
-                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None });
+                    let keyed = a.str_at(&["declaration", "identified_by"]) == Some("keyed_address");
+                    let numbered = declared.iter().filter_map(|f| Some((name(f)?, f.get("numbered_within")?.list().iter().filter_map(Value::as_str).map(String::from).collect()))).collect();
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
@@ -784,25 +787,37 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
 /// serve. Every other request ends in a run, a refusal or a closure failure.
 #[allow(clippy::too_many_arguments)]
 /// The run's scope over the domain's records, for the caller.
+/// Where the platform keeps the head of a domain's chain of execution records (D52).
+pub fn chain_head(state: &Path, ns: &str) -> PathBuf {
+    state.join("platform").join("heads").join(format!("{ns}.head"))
+}
+
 fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &str, caller: &str) -> Result<records::Scope, String> {
     let ns = workflow.split("::").next().unwrap_or("");
-    scope_at(snap, decl, state.join(ns).join("records.json"), workflow, caller)
+    // the domain's secret, when the platform keeps one for it: a keyed address needs it (D49)
+    let path = secret_path(state, ns);
+    let secret = match std::fs::read_to_string(&path) {
+        Ok(t) => Some(secret_from_hex(&t).map_err(|e| format!("the domain's secret at {}: {e}", path.display()))?),
+        Err(_) => None,
+    };
+    scope_at(snap, decl, state.join(ns).join("records.json"), workflow, caller, secret)
 }
 
 /// The scope a run of `workflow` gives `caller` over the store at `path`: the same scope the
 /// runtime builds, for the component checks.
-pub fn scope_for(snap: &Snapshot, workflow: &str, path: PathBuf, caller: &str) -> Result<records::Scope, String> {
+pub fn scope_for(snap: &Snapshot, workflow: &str, path: PathBuf, caller: &str, secret: Option<Vec<u8>>) -> Result<records::Scope, String> {
     let wf = *snap.ids_of(workflow).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
     let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("workflow")) == wf)
         .ok_or_else(|| format!("no operation runs {workflow}"))?;
     let auth = int(entry.get("authorization"));
     let decl = if auth != 0 { Some(snap.artifact(auth)?) } else { None };
-    scope_at(snap, decl, path, workflow, caller)
+    scope_at(snap, decl, path, workflow, caller, secret)
 }
 
-fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str, caller: &str) -> Result<records::Scope, String> {
+fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str, caller: &str, secret: Option<Vec<u8>>) -> Result<records::Scope, String> {
     let ns = workflow.split("::").next().unwrap_or("");
-    let store = records::RecordStore::open(path)?;
+    let mut store = records::RecordStore::open(path)?;
+    store.secret = secret;
     let account = match decl.and_then(|d| d.at(&["declaration", "authorization", "account"])) {
         Some(a) => {
             let (object, _) = snap.object_type(a.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
@@ -1237,6 +1252,13 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
     for (k, v) in &ran.request.0 {
         captured.push(s(&captured_input(k, v)?));
     }
+    // each execution record names the domain's record before it, so a removed record shows (D52).
+    // The platform keeps the head of the chain beside the secrets, apart from the domain's places
+    let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
+    let head = chain_head(&places_at.state, &ns);
+    // the domain's first record names none, and leaves the field out: a word such as `none` could be
+    // a request's own value, which no record may hold
+    let previous = std::fs::read_to_string(&head).map(|t| t.trim().to_string()).ok();
     let record = map(vec![
         ("determinative", map(vec![
             ("record_type", s("execution")),
@@ -1257,12 +1279,15 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("node", s("local")),
             ("recorder", s("runtime")),
             ("environment_readings", Value::List(vec![s(&evaluator())])),
-        ])),
+        ].into_iter().chain(previous.map(|p| ("previous", s(&p)))).collect())),
     ]);
     let bytes = canonical(&record).map_err(|r| r.0)?;
     let id = digest(&bytes);
     std::fs::create_dir_all(evidence).map_err(|e| e.to_string())?;
     std::fs::write(evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+    // the record is written, so it becomes the head of the domain's chain (D52)
+    std::fs::create_dir_all(head.parent().unwrap()).map_err(|e| e.to_string())?;
+    std::fs::write(&head, &id).map_err(|e| e.to_string())?;
     Ok((ran, id))
 }
 
