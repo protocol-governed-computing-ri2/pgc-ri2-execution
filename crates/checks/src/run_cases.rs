@@ -43,7 +43,7 @@
 //! snapshot, each case's result as the rule `case_<n>`, and the digest of each execution record's
 //! determinative part as a captured input. Its consequence is `admitted` when every case holds. Its
 //! observational part lists the file of each execution record, because those names hold the run's
-//! time. `tools/generator/derivation.py --runs` reads it for the verification measure.
+//! time. `tools/evidence/check_derivation.py --runs` reads it for the verification measure.
 
 mod json;
 
