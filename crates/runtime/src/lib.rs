@@ -336,14 +336,20 @@ impl Snapshot {
 
     /// Each event `workflow` names in `announces`, by identity, with the identifier of each record
     /// it carries, from the records the run changed. An event announces only when the run changed
-    /// a record of every state it carries.
-    fn announced(&self, workflow: &str, changed: &[Value]) -> Vec<Value> {
+    /// a record of every state it carries. An event that carries nothing announces only when the run
+    /// ends in the outcome of its own name, the workflow's success (PGSpec-RI1 D-33, D-77).
+    fn announced(&self, workflow: &str, outcome: &str, changed: &[Value]) -> Vec<Value> {
         let mut events: Vec<&str> = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"]))
             .map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
         events.sort();
         let mut out = Vec::new();
         'event: for id in events {
             let Some(a) = self.artifacts.get(id) else { continue };
+            let carries_nothing = a.at(&["declaration", "carries"]).and_then(Value::as_map).is_none_or(|m| m.0.is_empty());
+            let name = id.rsplit("::").next().unwrap_or(id).trim_start_matches("DBEV_").to_lowercase();
+            if carries_nothing && name != outcome {
+                continue;
+            }
             let mut carried = Vec::new();
             for (state, _) in a.at(&["declaration", "carries"]).and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
                 match changed.iter().find(|c| c.str_at(&["type"]) == Some(state.as_str())).and_then(|c| c.str_at(&["id"])) {
@@ -884,7 +890,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     // a domain that keeps no records announces only the events that carry nothing
     let Some(scope) = scope else {
         if ran.failure.is_none() && ran.refused_by.is_none() {
-            ran.announced = snap.announced(&ran.workflow, &[]);
+            ran.announced = snap.announced(&ran.workflow, &ran.outcome, &[]);
         }
         return Ok(ran);
     };
@@ -899,7 +905,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     if ran.failure.is_some() || ran.refused_by.is_some() {
         sc.store.discard();
     } else {
-        ran.announced = snap.announced(&ran.workflow, &sc.store.changes());
+        ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());
     }
     if reached && log {
         let mut entry = vec![

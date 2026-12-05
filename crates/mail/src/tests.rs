@@ -47,6 +47,14 @@ fn an_empty_inbox_lists_nothing() {
 }
 
 #[test]
+fn a_page_past_the_last_message_is_no_such_page() {
+    let (_s, m) = server(mailbox(2));
+    assert_eq!(m.list(2, 50), Err(Failure::NotFound));
+    let (_s, m) = server(mailbox(0));
+    assert_eq!(m.list(2, 50), Err(Failure::NotFound));
+}
+
+#[test]
 fn opening_shows_the_text_and_changes_no_flag() {
     let (s, m) = server(mailbox(2));
     let msg = m.open(2).unwrap();

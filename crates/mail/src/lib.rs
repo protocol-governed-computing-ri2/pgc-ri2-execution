@@ -181,13 +181,18 @@ impl MailServer {
         MailServer { account, deadline: DEADLINE }
     }
 
-    /// One page of the inbox, newest first, and whether more pages follow. Pages count from 1.
+    /// One page of the inbox, newest first, and whether more pages follow. Pages count from 1. Page 1
+    /// of an empty inbox is empty; any later page past the last message is no such page.
     pub fn list(&self, page: usize, per_page: usize) -> Result<(Vec<Summary>, bool), Failure> {
         let mut s = self.imap()?;
         s.examine("INBOX")?;
         let mut uids = s.search("ALL")?;
         uids.sort_unstable_by(|a, b| b.cmp(a));
         let start = page.saturating_sub(1) * per_page;
+        if page > 1 && start >= uids.len() {
+            s.logout();
+            return Err(Failure::NotFound);
+        }
         let chosen: Vec<u64> = uids.iter().skip(start).take(per_page).copied().collect();
         let more = uids.len() > start + chosen.len();
         let mut rows = s.summaries(&chosen)?;
