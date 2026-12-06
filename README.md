@@ -46,7 +46,7 @@ Every binary takes `--trust <public key file>`. A node runs a snapshot whose pro
 signed manifest only when the operator's signature holds under that key (`SPECIFICATION.md` §5 in
 `pgc-ri2-snapshot`).
 
-Runbook sections 7 and 9e give each command in full, with the planted-defect and platform options.
+Runbook sections 7 and 9f give each command in full, with the planted-defect and platform options.
 
 ## What it reads, and what it produces
 
