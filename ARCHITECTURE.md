@@ -258,7 +258,7 @@ request from a foreign `Origin` it must refuse.
 
 ## 11. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/DESIGN.md`: the determination contract
+- `pgc-ri2-transformation/reference/DESIGN.md`: the determination contract
   (Part III), closure at execution (§12), and the implementation set.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
 - `.github/process/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.
