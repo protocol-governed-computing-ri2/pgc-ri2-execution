@@ -122,7 +122,7 @@ pub struct Keyed {
 /// expects. No running domain uses it.
 pub const STAND_IN_SECRET: &str = "cfb710ca54d44570e188aa2155b69f898799eace258387f4a9cdab0e5e3c7678";
 
-/// A secret written as hex, as `state/platform/secrets/<domain>.secret` holds it, read as bytes. An error
+/// A secret written as hex, as `data/platform/secrets/<domain>.secret` holds it, read as bytes. An error
 /// unless it is 64 lowercase hex characters.
 pub fn secret_from_hex(hex: &str) -> Result<Vec<u8>, String> {
     let hex = hex.trim_end_matches('\n');

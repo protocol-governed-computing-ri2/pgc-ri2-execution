@@ -101,7 +101,7 @@ const OBSERVE_EXTERNAL: &str = "observe_external";
 const STORE_RECORDS: &str = "store_records";
 const KEYED_HASH: &str = "keyed_hash";
 
-/// The file that holds a domain's secret, under the runtime's state folder (C14-2). The platform
+/// The file that holds a domain's secret, under the runtime's data folder (C14-2). The platform
 /// holds it in its own folder, apart from the domain's places, so no place can share its name.
 pub fn secret_path(state: &Path, namespace: &str) -> PathBuf {
     state.join("platform").join("secrets").join(format!("{namespace}.secret"))
@@ -132,14 +132,16 @@ pub struct Operation {
     pub account: bool,
     /// True when its intent declares no change, so a run of it only reads.
     pub reads_only: bool,
+    /// The outcomes its workflow declares, in order.
+    pub outcomes: Vec<String>,
     /// What its side effect asks an outside system, when it reaches one: `list`, `open`, `mark` or
     /// `send`.
     pub asks: Option<String>,
 }
 
-/// Where a run keeps state. Modules come only from the snapshot's component leaves.
+/// Where a run keeps its data. Modules come only from the snapshot's component leaves.
 pub struct Places {
-    pub state: PathBuf,
+    pub data: PathBuf,
 }
 
 /// One step of a run's path.
@@ -596,7 +598,10 @@ impl Snapshot {
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.iter().all(|(_, c)| *c == "read"));
             let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
                 .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
-            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, asks });
+            let outcomes = self.name(int(w.get("workflow"))).ok().and_then(|wf| self.artifacts.get(wf))
+                .and_then(|a| a.at(&["declaration", "outcomes"])).map(Value::list).unwrap_or(&[])
+                .iter().filter_map(|o| o.as_str().map(String::from)).collect();
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, outcomes, asks });
         }
         out
     }
@@ -890,7 +895,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     };
     let mut scope = slot.into_inner();
     if reached && log && scope.is_none() {
-        match open_scope(snap, None, &places_at.state, &ran.workflow, caller) {
+        match open_scope(snap, None, &places_at.data, &ran.workflow, caller) {
             Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
             Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
         }
@@ -1013,7 +1018,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         let decl = snap.artifact(auth)?;
         if let Some(account) = decl.at(&["declaration", "authorization", "account"]) {
             let rule = format!("{ingress}#account");
-            let opened = match open_scope(snap, Some(decl), &places_at.state, &ran.workflow, caller) {
+            let opened = match open_scope(snap, Some(decl), &places_at.data, &ran.workflow, caller) {
                 Ok(s) => s,
                 Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
             };
@@ -1128,25 +1133,25 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     };
                     match snap.serves(&capability) {
                         Some(door @ (MUTATE_EXTERNAL | OBSERVE_EXTERNAL)) => {
-                            let target = match target_of(snap, &places_at.state, &ns, component_addr, int(handler.get("place"))) {
+                            let target = match target_of(snap, &places_at.data, &ns, component_addr, int(handler.get("place"))) {
                                 Ok(t) => t,
                                 Err(e) => return Ok(stop(ran, Some(record), e)),
                             };
                             let effects = Effects {
                                 platform,
                                 serves: door.to_string(),
-                                log: places_at.state.join("platform").join("intents_and_receipts"),
+                                log: places_at.data.join("platform").join("intents_and_receipts"),
                                 target,
                                 target_refuses: false,
                             };
-                            std::fs::create_dir_all(places_at.state.join("platform")).map_err(|e| e.to_string())?;
+                            std::fs::create_dir_all(places_at.data.join("platform")).map_err(|e| e.to_string())?;
                             if let Target::File(p) = &effects.target {
                                 std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
                             }
                             host.run_effect(&module_now, &request_bytes, fuel, &effects)
                         }
                         Some(KEYED_HASH) => {
-                            let path = secret_path(&places_at.state, &ns);
+                            let path = secret_path(&places_at.data, &ns);
                             let secret = match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| secret_from_hex(&t)) {
                                 Ok(secret) => secret,
                                 Err(e) => return Ok(stop(ran, Some(record), format!("the domain's secret at {}: {e}", path.display()))),
@@ -1155,7 +1160,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                         }
                         Some(STORE_RECORDS) => {
                             if scope.is_none() {
-                                match open_scope(snap, None, &places_at.state, &ran.workflow, caller) {
+                                match open_scope(snap, None, &places_at.data, &ran.workflow, caller) {
                                     Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
                                     Err(e) => return Ok(stop(ran, Some(record), e)),
                                 }
@@ -1229,12 +1234,12 @@ pub fn captured_input(input: &str, value: &Value) -> Result<String, String> {
 #[allow(clippy::too_many_arguments)]
 pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<(Ran, String), String> {
     let started = Instant::now();
-    debug_line(snap, &places_at.state, &format!("{} run_start {public}", now_ms()))?;
+    debug_line(snap, &places_at.data, &format!("{} run_start {public}", now_ms()))?;
     let ran = run(snap, host, places_at, public, caller, request, fuel, overrides);
     match &ran {
-        Ok(r) => debug_line(snap, &places_at.state, &format!("{} run_end {public} {} {}{}", now_ms(), r.outcome, r.result_class,
+        Ok(r) => debug_line(snap, &places_at.data, &format!("{} run_end {public} {} {}{}", now_ms(), r.outcome, r.result_class,
             r.failure.as_ref().map(|f| format!(" error {f}")).unwrap_or_default()))?,
-        Err(e) => debug_line(snap, &places_at.state, &format!("{} run_end {public} error {e}", now_ms()))?,
+        Err(e) => debug_line(snap, &places_at.data, &format!("{} run_end {public} error {e}", now_ms()))?,
     }
     let ran = ran?;
     let results = ran.rules.iter().map(|(rule, ok)| map(vec![("rule", s(rule)), ("result", s(if *ok { "holds" } else { "violated" })), ("violations", Value::List(Vec::new()))])).collect();
@@ -1269,7 +1274,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
     // each execution record names the domain's record before it, so a removed record shows (D52).
     // The platform keeps the head of the chain beside the secrets, apart from the domain's places
     let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
-    let head = chain_head(&places_at.state, &ns);
+    let head = chain_head(&places_at.data, &ns);
     // the domain's first record names none, and leaves the field out: a word such as `none` could be
     // a request's own value, which no record may hold
     let previous = std::fs::read_to_string(&head).map(|t| t.trim().to_string()).ok();
@@ -1424,7 +1429,7 @@ mod tests {
             ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
-        (snap, Places { state: state.to_path_buf() })
+        (snap, Places { data: state.to_path_buf() })
     }
 
     /// A module that imports what this host does not provide asks for another runtime (RP3).

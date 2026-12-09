@@ -32,7 +32,7 @@ snapshot, and it reaches the world only through the platform's effect module.
                          │  checks    a component against its        │──▶ evidence/  check records
                          │            declaration and run cases      │
                          │  runtime   a request through the plan     │──▶ evidence/  execution records
-                         │  host      each module, under fuel        │──▶ state/     what runs keep
+                         │  host      each module, under fuel        │──▶ data/      what runs keep
                          │  http      the web edge on 127.0.0.1      │
                          └───────────────────────────────────────────┘
                                               ▲
@@ -84,12 +84,12 @@ transform gets no function at all. A module that imports anything else fails to 
 **A domain's secret is reached only through the keyed-hash door (D47).** `pgc.keyed_hash` runs the
 platform's keyed-hash module, which takes named values and gives each one's hash. The host computes
 each hash itself, HMAC-SHA-256 with the domain's secret, through the one primitive it links into
-that module alone, `pgc.secret_hash`. The runtime reads the secret from `state/platform/secrets/<domain>.secret`
+that module alone, `pgc.secret_hash`. The runtime reads the secret from `data/platform/secrets/<domain>.secret`
 and hands it to the host, so no module ever holds it. Checks and run cases use `STAND_IN_SECRET`.
 
 **A place is a local file or a mail server.** The side effect's `effect` names what its place
 `reaches`. A local file takes one line per entry. A mail server is one mailbox, which the runtime
-opens from its secrets file, `state/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
+opens from its secrets file, `data/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
 mail crate reads the mailbox over IMAP and sends over SMTP, both under TLS. A change the server may
 have taken without saying so ends `unknown`, gets no receipt, and is reconciled at the next start: a
 send by looking for its message id in the sent folder, a mark by reading the message's marks.
@@ -102,7 +102,7 @@ assigns the same ones.
 
 **A domain side effect reaches its records only through that store module.** The host links one
 function into it, `pgc.store_records`, which runs the store module under the same fuel. The runtime
-gives every run one scope over the domain's store, `state/<domain>/records.json`:
+gives every run one scope over the domain's store, `data/<domain>/records.json`:
 
 - **The caller's name finds the account.** A caller with no account is refused, unless the
   ingress admits one because the operation creates the account.
@@ -205,7 +205,7 @@ D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
 $X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --evidence $W/evidence --fuel 100000000 \
   --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
-$X/serve $B --state $W/state --evidence $W/evidence --fuel 100000000
+$X/serve $B --data $W/state --evidence $W/evidence --fuel 100000000
 ```
 
 Open `http://127.0.0.1:7879/`, give the name `collatz user` and a start number, and run it. The page

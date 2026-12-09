@@ -31,7 +31,7 @@
 //!
 //! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
 //! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
-//! server that holds the given mailbox, through a secrets file at `<state>/<domain>/<place>.secrets`
+//! server that holds the given mailbox, through a secrets file at `<data>/<domain>/<place>.secrets`
 //! (C6-6). The execution record must hold none of the mailbox's content and none of the request's
 //! values (C6-5).
 //!
@@ -176,7 +176,7 @@ fn go() -> Result<bool, String> {
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         stand_in_secret(&state, &domain)?;
-        let places = Places { state: state.clone() };
+        let places = Places { data: state.clone() };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -439,7 +439,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     stand_in_secret(&state, domain)?;
-    let places = Places { state: state.clone() };
+    let places = Places { data: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);

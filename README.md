@@ -38,8 +38,8 @@ cargo test
 X=target/release
 $X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
-$X/run <snapshot> <operation> --caller "<name>" --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/serve <snapshot> --data <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
 Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a
@@ -59,7 +59,7 @@ Runbook sections 7 and 9f give each command in full, with the planted-defect and
 |---|---|
 | A check record per component check, and one `run_cases` record per `run-cases` | `evidence/<digest>.json` |
 | An execution record per run, including every refusal and closure failure | `evidence/<digest>.json` |
-| What a run keeps: the intents-and-receipts log, the debug log, and each domain's bound places | `state/` |
+| What a run keeps: the intents-and-receipts log, the debug log, and each domain's bound places | `data/` |
 
 ## Dependencies
 
