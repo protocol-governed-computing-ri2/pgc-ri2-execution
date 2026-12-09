@@ -667,7 +667,7 @@ fn unmet(name: &str, component: &Component) -> Result<(), String> {
 /// Load the module a component's leaf holds, and refuse bytes whose digest differs from the one its
 /// binding names. Acceptance at `open` checked every listed leaf; this read checks the bytes again.
 fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> Result<Component, String> {
-    // The leaf sits in the release folder that stores it, down the snapshot's chain (D43).
+    // The leaf sits in its system's folder, under the release down the snapshot's chain that first sealed it (D43, D61).
     let bytes = pgc_ri2_snapshot_format::accept::leaf_of(&snap.dir, "component", component).map_err(|_| format!("the snapshot holds no component leaf for {component}"))?.bytes;
     if digest(&bytes) != digest_named {
         return Err(format!("the component leaf of {component} holds bytes with digest {}, and its binding names {digest_named}", digest(&bytes)));
