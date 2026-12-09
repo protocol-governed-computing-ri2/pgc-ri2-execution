@@ -11,6 +11,12 @@
 //! expects. It refuses a scenario that leaves an operation of the snapshot unexercised, so every
 //! capability the domain offers runs at least once. It reports each declared outcome no step
 //! reached, and refuses nothing for those.
+//!
+//! It writes `SCENARIO_REPORT.md` beside the records: one row per step, with its caller, operation,
+//! request, outcome and a link to its execution record; how many records of each type the store
+//! holds; and the coverage. The report is a view for people. The execution records in the evidence
+//! folder stay the truth, named by their digests. Delete the report any time; a replay writes it
+//! again.
 
 mod json;
 
@@ -78,11 +84,13 @@ fn go() -> Result<bool, String> {
     if std::fs::read_dir(&store).is_ok_and(|mut d| d.next().is_some()) {
         return Err(format!("{} already holds what earlier runs kept, and a scenario starts from an empty store", store.display()));
     }
+    std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
     for id in reconcile(&snap, &places.data)? {
         println!("reconciled intent {id}");
     }
 
     let operations = snap.operations();
+    let mut rows: Vec<String> = Vec::new();
     let mut reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut ids: HashMap<String, String> = HashMap::new();
     let steps = story.get("steps").map(Value::list).unwrap_or(&[]);
@@ -97,9 +105,15 @@ fn go() -> Result<bool, String> {
         };
         let (ran, record) = serve(&snap, &Host::default(), &places, &evidence, public, caller, &request, fuel, &HashMap::new())?;
         println!("step {n}: {public} by {caller}: {} ({}) · record {record}", ran.outcome, ran.result_class);
+        let sent: Vec<String> = request.0.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect();
+        rows.push(format!("| {n} | {} | `{public}` | {} | {}{} | {} | [{}…]({}) |", if caller.is_empty() { "(no name)" } else { caller },
+            cell(&sent.join(", ")), ran.outcome, ran.says.as_ref().map(|w| format!(": {}", cell(w))).unwrap_or_default(), ran.result_class,
+            &record[..record.len().min(12)], link(&store, &evidence.join(format!("{record}.json")))));
         if ran.outcome != want {
             println!("FAIL step {n} ends in {}, and expects {want}{}", ran.outcome,
                      ran.says.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
+            let verdict = format!("**Stopped at step {n}:** it ended in `{}`, and the scenario expects `{want}`.", ran.outcome);
+            report(&store, domain, &story, &snap.identity, &rows, &[], &verdict)?;
             return Ok(false);
         }
         reached.entry(public.to_string()).or_default().insert(ran.outcome.clone());
@@ -117,6 +131,7 @@ fn go() -> Result<bool, String> {
     // every operation runs; every outcome no step reached is reported
     let unexercised: Vec<&str> = operations.iter().map(|o| o.operation.as_str()).filter(|o| !reached.contains_key(*o)).collect();
     let (mut total, mut got) = (0, 0);
+    let mut coverage = Vec::new();
     for o in &operations {
         let seen = reached.get(&o.operation).cloned().unwrap_or_default();
         for outcome in &o.outcomes {
@@ -125,15 +140,83 @@ fn go() -> Result<bool, String> {
                 got += 1;
             } else {
                 println!("not reached: {} {outcome}", o.operation);
+                coverage.push(format!("- Not reached: `{}` {outcome}", o.operation));
             }
         }
     }
-    println!("operations: {} of {} exercised", operations.len() - unexercised.len(), operations.len());
-    println!("outcomes: {got} of {total} reached");
+    let exercised = format!("operations: {} of {} exercised", operations.len() - unexercised.len(), operations.len());
+    let outcomes = format!("outcomes: {got} of {total} reached");
+    println!("{exercised}");
+    println!("{outcomes}");
+    coverage.insert(0, format!("- {}{}", exercised[..1].to_uppercase(), &exercised[1..]));
+    coverage.insert(1, format!("- {}{}", outcomes[..1].to_uppercase(), &outcomes[1..]));
     if !unexercised.is_empty() {
         println!("FAIL the scenario never runs {}", unexercised.join(", "));
+        let verdict = format!("**Incomplete:** the scenario never runs {}.", unexercised.join(", "));
+        report(&store, domain, &story, &snap.identity, &rows, &coverage, &verdict)?;
         return Ok(false);
     }
+    report(&store, domain, &story, &snap.identity, &rows, &coverage, "**Complete:** every operation ran at least once.")?;
     println!("{} steps, every operation exercised; the records stay in {}", steps.len(), places.data.join(domain).display());
     Ok(true)
+}
+
+/// Text fit for one table cell: no pipe, no new line.
+fn cell(s: &str) -> String {
+    s.replace('|', "/").replace('\n', " ")
+}
+
+/// The path from folder `from` to file `to`, relative, so the report's links work wherever the
+/// workspace sits.
+fn link(from: &Path, to: &Path) -> String {
+    let (Ok(a), Ok(b)) = (std::fs::canonicalize(from), std::fs::canonicalize(to)) else { return to.display().to_string() };
+    let (a, b): (Vec<_>, Vec<_>) = (a.components().collect(), b.components().collect());
+    let common = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let mut out: Vec<String> = vec!["..".to_string(); a.len() - common];
+    out.extend(b[common..].iter().map(|c| c.as_os_str().to_string_lossy().into_owned()));
+    out.join("/")
+}
+
+/// Write `SCENARIO_REPORT.md` into the domain's folder: the steps, the records the store holds, and
+/// the coverage.
+fn report(store: &Path, domain: &str, story: &Value, snapshot: &str, rows: &[String], coverage: &[String], verdict: &str) -> Result<(), String> {
+    let mut held = Vec::new();
+    if let Ok(bytes) = std::fs::read(store.join("records.json")) {
+        let v = pgc_ri2_snapshot_format::from_canonical(&bytes).map_err(|r| r.0)?;
+        if let Some(Value::Map(types)) = v.get("records") {
+            for (kind, table) in &types.0 {
+                let n = table.as_map().map(|m| m.0.len()).unwrap_or(0);
+                held.push(format!("| `{kind}` | {n} |"));
+            }
+        }
+        held.push(format!("| request log entries | {} |", v.get("log").map(Value::list).map(|l| l.len()).unwrap_or(0)));
+    }
+    let text = format!("# Scenario report · `{domain}`
+
+{}
+
+{verdict}
+
+Generated by `run-scenario` on snapshot `{snapshot}`. Nobody edits it, and a replay writes it again.
+Each record link opens the run's execution record in the evidence folder. Those records are the
+truth, named by their digests.
+
+## Steps
+
+| # | Caller | Operation | Request | Outcome | Result | Record |
+|---|---|---|---|---|---|---|
+{}
+
+## What the store holds
+
+| Record type | Records |
+|---|---|
+{}
+
+## Coverage
+
+{}
+", story.str_at(&["about"]).unwrap_or(""), rows.join("\n"), held.join("\n"), coverage.join("\n"));
+    std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
+    std::fs::write(store.join("SCENARIO_REPORT.md"), text).map_err(|e| e.to_string())
 }
