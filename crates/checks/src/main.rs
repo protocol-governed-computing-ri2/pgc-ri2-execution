@@ -5,8 +5,8 @@
 //! the record lists that digest (3e §5.3). The generator writes a runtime binding only from an
 //! admitted record, and construction never reads it (D20, AI-15).
 //!
-//! A transform runs every run case that reaches it: a case reaches it when it runs the intent of the
-//! transform's workflow, and no rule stops it first (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
+//! A transform runs every run case that reaches it: a case reaches it when it runs the transform's
+//! workflow, and no rule stops it first (`stops_at` is empty). A side effect runs the input sets its owner gives, each on fresh scratch
 //! stores, through the platform capability that serves its import (D23):
 //!
 //! - **through the effect module** (`mutate_external`), against a scratch log and place;
@@ -410,10 +410,9 @@ fn check() -> Result<bool, String> {
         (captured.len(), n)
     } else {
         let cases = read_json(&a.cases)?;
-        // a case reaches the transform when it runs the workflow's own intent and no rule stops it
-        let intent = workflow.str_at(&["declaration", "intent"]);
+        // a case reaches the transform when it runs the transform's workflow and no rule stops it
         let reached: Vec<Value> = cases.get("run_cases").map(Value::list).unwrap_or(&[]).iter()
-            .filter(|c| c.get("stops_at").is_none() && c.str_at(&["intent"]) == intent).cloned().collect();
+            .filter(|c| c.get("stops_at").is_none() && c.str_at(&["workflow"]) == Some(a.workflow.as_str())).cloned().collect();
         let mut ran = 0;
         for case in &reached {
             let number = match case.get("case") { Some(Value::Int(n)) => *n, _ => return Err("a run case without a number".into()) };

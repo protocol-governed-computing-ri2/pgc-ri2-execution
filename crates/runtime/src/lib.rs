@@ -292,7 +292,7 @@ impl Snapshot {
         Ok(out)
     }
 
-    /// The changes a run of `workflow` may make (K2, K5), from its intent's `affects`. An object type
+    /// The changes a run of `workflow` may make (K2, K5), from the `affects` of its intent. An object type
     /// changes by its declared transition: one with no `from` creates a record, one that keeps its
     /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
     /// a field stays, and a transition into a final state updates it. A link type is created when the
@@ -301,10 +301,10 @@ impl Snapshot {
     fn grant(&self, workflow: &str) -> Result<records::Grant, String> {
         let wf = *self.ids_of(workflow).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
         let entry = self.workflows().into_iter().find(|w| int(w.get("workflow")) == wf).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
-        let intent = self.name(int(entry.get("intent")))?.to_string();
-        let declared = self.artifact(int(entry.get("intent")))?;
+        let intent = format!("the intent of {workflow}");
+        let declared = self.artifact(int(entry.get("workflow")))?;
         let mut grant = records::Grant::new();
-        for a in declared.at(&["declaration", "affects"]).map(Value::list).unwrap_or(&[]) {
+        for a in declared.at(&["declaration", "intent", "affects"]).map(Value::list).unwrap_or(&[]) {
             let target = a.str_at(&["target"]).ok_or_else(|| format!("{intent} affects no target"))?;
             let t = self.artifacts.get(target).ok_or_else(|| format!("the snapshot holds no {target}"))?;
             let change = match t.str_at(&["envelope", "kind"]) {
@@ -428,7 +428,6 @@ impl Snapshot {
             let at = format!("workflow {}", num(&w, "workflow", "a workflow")?);
             identity(num(&w, "workflow", &at)?, &at)?;
             served.insert(num(&w, "workflow", &at)?);
-            identity(num(&w, "intent", &at)?, &at)?;
             for i in lst(&w, "inputs", &at)? {
                 word(int(Some(&i)), &format!("{at} input"))?;
             }
@@ -951,11 +950,11 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
 
     let declared: Vec<String> = list(workflow, "inputs").iter().map(|w| snap.name(int(Some(w))).map(String::from)).collect::<Result<_, _>>()?;
     // an empty entry takes the value its intent declares for it when empty (K4), and otherwise stays empty
-    let intent = snap.artifact(int(workflow.get("intent")))?;
+    let intent = snap.artifact(wf_addr)?;
     let mut request = request.clone();
     for name in &declared {
         if request.get(name).is_none_or(|v| v.as_str() == Some("")) {
-            let when_empty = intent.str_at(&["declaration", "inputs", name, "when_empty"]).unwrap_or("");
+            let when_empty = intent.str_at(&["declaration", "intent", "inputs", name, "when_empty"]).unwrap_or("");
             request.insert(name.clone(), Value::Str(when_empty.to_string()));
         }
     }
@@ -1309,7 +1308,7 @@ mod tests {
     const OP: i64 = 100_003;
 
     fn snap(plan: Value) -> Snapshot {
-        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -1332,7 +1331,7 @@ mod tests {
     fn plan(steps: Vec<Value>, first: i64) -> Value {
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(0)), ("actors", Value::List(vec![]))]);
-        let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![])), ("first", Value::Int(first)),
+        let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![])), ("first", Value::Int(first)),
             ("steps", Value::List(steps)), ("classes", Value::List(vec![]))]);
         map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))])
     }
@@ -1393,7 +1392,7 @@ mod tests {
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W"), (2, "d::DBIN_I"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -1412,7 +1411,7 @@ mod tests {
         ]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
-        let wf = map(vec![("workflow", Value::Int(WF)), ("intent", Value::Int(2)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
+        let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
             ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
