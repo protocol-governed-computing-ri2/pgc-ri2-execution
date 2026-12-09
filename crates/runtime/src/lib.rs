@@ -297,7 +297,8 @@ impl Snapshot {
     /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
     /// a field stays, and a transition into a final state updates it. A link type is created when the
     /// intent `adds` it, and removed when the intent `ends` it. An intent with no `affects` grants
-    /// nothing, so its run only reads.
+    /// nothing, so its run only reads. A run reads each type its intent affects or `reads`, and no
+    /// other (M5).
     fn grant(&self, workflow: &str) -> Result<records::Grant, String> {
         let wf = *self.ids_of(workflow).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
         let entry = self.workflows().into_iter().find(|w| int(w.get("workflow")) == wf).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
@@ -330,6 +331,14 @@ impl Snapshot {
             let name = t.str_at(&["declaration", "object"]).or_else(|| t.str_at(&["declaration", "link"]))
                 .ok_or_else(|| format!("{target} names no record type"))?;
             grant.insert((name.to_string(), change));
+            grant.insert((name.to_string(), "read"));
+        }
+        for r in declared.at(&["declaration", "intent", "reads"]).map(Value::list).unwrap_or(&[]) {
+            let target = r.as_str().ok_or_else(|| format!("{intent} reads no identity"))?;
+            let t = self.artifacts.get(target).ok_or_else(|| format!("the snapshot holds no {target}"))?;
+            let name = t.str_at(&["declaration", "object"]).or_else(|| t.str_at(&["declaration", "link"]))
+                .ok_or_else(|| format!("{target} names no record type"))?;
+            grant.insert((name.to_string(), "read"));
         }
         Ok(grant)
     }
@@ -584,7 +593,7 @@ impl Snapshot {
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
             let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
-            let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.is_empty());
+            let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.iter().all(|(_, c)| *c == "read"));
             let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
                 .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
             out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, asks });

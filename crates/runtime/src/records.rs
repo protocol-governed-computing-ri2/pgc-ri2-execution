@@ -52,8 +52,8 @@ use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Valu
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-/// The changes a run may make: each record type, with each of `create`, `update` and `remove` that
-/// its operation's intent declares.
+/// What a run may do: each record type, with each of `create`, `update` and `remove` that its
+/// operation's intent declares, and `read` for each type the intent reads or affects (M5).
 pub type Grant = BTreeSet<(String, &'static str)>;
 
 pub struct RecordStore {
@@ -471,6 +471,9 @@ impl Scope {
                 return Err(format!("the operation declares no {change} of `{kind}`"));
             }
         }
+        if (op == "read" || op == "list") && !self.grant.contains(&(kind.clone(), "read")) {
+            return Err(format!("the operation declares no read of `{kind}`"));
+        }
         let mut cmd = cmd.clone();
         if let Some(record) = cmd.get("record").and_then(Value::as_map) {
             if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
@@ -675,9 +678,9 @@ mod tests {
         ])
     }
 
-    /// Every change to every type.
+    /// Every change to every type, and every read.
     fn all() -> Grant {
-        types().into_keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect()
+        types().into_keys().flat_map(|k| ["create", "update", "remove", "read"].map(|c| (k.clone(), c))).collect()
     }
 
     fn granted(path: &PathBuf, caller: &str, grant: Grant) -> Scope {
@@ -741,7 +744,7 @@ mod tests {
     #[test]
     fn a_run_makes_only_the_changes_its_operation_declares() {
         let path = two_people("grant");
-        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update")]));
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update"), ("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).unwrap().contains("updated"));
         let refused = sc(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#).unwrap_err();
         assert_eq!(refused, "the operation declares no remove of `contact`");
@@ -752,11 +755,19 @@ mod tests {
     #[test]
     fn an_operation_that_declares_no_change_only_reads() {
         let path = two_people("read");
-        let mut s = granted(&path, "ann", Grant::new());
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"op":"list","type":"contact","where":{}}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).is_err());
         assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_reads_only_the_types_its_operation_declares() {
+        let path = two_people("reads");
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
+        assert_eq!(sc(&mut s, r#"{"op":"list","type":"group","where":{}}"#).unwrap_err(), "the operation declares no read of `group`");
+        assert_eq!(sc(&mut s, r#"{"id":"1","op":"read","type":"group"}"#).unwrap_err(), "the operation declares no read of `group`");
     }
 
     #[test]
