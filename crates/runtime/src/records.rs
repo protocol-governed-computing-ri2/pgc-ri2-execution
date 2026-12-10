@@ -1,7 +1,13 @@
 //! A domain's record store (M6, plan §2 B). One file per domain holds every record the domain keeps,
 //! by type and identifier, as canonical JSON:
 //!
-//! `{"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//!
+//! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
+//! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
+//! `state`; `written_by`, the workflow and the run, by its interaction digest; and the `snapshot` the
+//! run executed under. The runtime stamps the envelopes of a run's changes before it commits. A
+//! component reaches only `records`, so it never sees an envelope.
 //!
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
 //! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
@@ -12,9 +18,14 @@
 //!   not exist yet must have no guard.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
-//!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17).
+//!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17). A type
+//!   identified by a keyed address takes the counter hashed with the domain's secret instead (D49,
+//!   [`crate::address`]); a replay that holds the secret assigns the same addresses.
+//! - **The store numbers a field within a key** when the type says so (D50): a new record takes the
+//!   next whole number, from 1, among the records of its type that hold the same values in the key
+//!   fields. A component never writes the field.
 //!
-//! The platform's store module reaches the store through the host's `pgc.record`, one command at a
+//! The platform's store component reaches the store through the host's `pgc.record`, one command at a
 //! time. A command is canonical JSON with an `op`:
 //!
 //! | `op` | Takes | Replies |
@@ -26,7 +37,7 @@
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
 //! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
 //!
-//! A malformed command is an error, which stops the module with a trap.
+//! A malformed command is an error, which stops the component with a trap.
 //!
 //! **A run reaches the store only through a [`Scope`],** which the runtime builds from the domain's
 //! declared object and link types and the caller's account:
@@ -37,7 +48,7 @@
 //!   remove must be one the operation's intent names in its `affects`. Any other write is an error,
 //!   so an operation that declares no change can only read.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
-//!   A new owned record takes the caller's account in its owner field. A module never names either.
+//!   A new owned record takes the caller's account in its owner field. A component never names either.
 //! - **The caller reaches only their own records.** A record another account owns reads as
 //!   `not_found`, and a list leaves it out. A link is reachable when the records at both its ends
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
@@ -47,8 +58,8 @@ use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Valu
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
-/// The changes a run may make: each record type, with each of `create`, `update` and `remove` that
-/// its operation's intent declares.
+/// What a run may do: each record type, with each of `create`, `update` and `remove` that its
+/// operation's intent declares, and `read` for each type the intent reads or affects (M5).
 pub type Grant = BTreeSet<(String, &'static str)>;
 
 pub struct RecordStore {
@@ -59,6 +70,9 @@ pub struct RecordStore {
     /// The digest of the store's file as it was opened, or `none` when it did not exist.
     on_disk: String,
     staged: bool,
+    /// The domain's secret, for a record type identified by a keyed address (D49). The runtime sets
+    /// it from the platform's secrets folder; checks and run cases use the stand-in secret.
+    pub secret: Option<Vec<u8>>,
 }
 
 fn map(v: &Value) -> Map {
@@ -104,7 +118,7 @@ impl RecordStore {
         if !known {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
         }
-        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false })
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None })
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
@@ -143,6 +157,42 @@ impl RecordStore {
         self.opened = self.data.clone();
         self.staged = false;
         Ok(())
+    }
+
+    /// Stamp the State Atom envelope of each record the run changed (paper 03, section 4.5). `state_of`
+    /// gives the lifecycle state the run's workflow moves a type to, when it names one; otherwise a
+    /// record keeps the state its envelope held. A removed record's envelope goes with it.
+    pub fn stamp(&mut self, workflow: &str, run: &str, snapshot: &str, state_of: impl Fn(&str) -> Option<String>) {
+        let changes = self.changes();
+        if changes.is_empty() {
+            return;
+        }
+        let mut data = map(&self.data);
+        let mut envelopes = map(data.get("envelopes").unwrap_or(&Value::Map(Map::default())));
+        for c in &changes {
+            let (kind, id, change) = (c.str_at(&["type"]).unwrap_or(""), c.str_at(&["id"]).unwrap_or(""), c.str_at(&["change"]).unwrap_or(""));
+            let mut table = map(envelopes.get(kind).unwrap_or(&Value::Map(Map::default())));
+            let before = table.get(id).cloned();
+            if change == "removed" {
+                table.0.retain(|(k, _)| k != id);
+            } else {
+                let revision = before.as_ref().and_then(|e| e.get("revision")).and_then(|v| match v { Value::Int(n) => Some(*n), _ => None }).unwrap_or(0) + 1;
+                let state = state_of(kind).or_else(|| before.as_ref().and_then(|e| e.str_at(&["state"])).map(String::from)).unwrap_or_default();
+                table.insert(id.to_string(), Value::Map(Map(vec![
+                    ("revision".into(), Value::Int(revision)),
+                    ("snapshot".into(), Value::Str(snapshot.into())),
+                    ("state".into(), Value::Str(state)),
+                    ("written_by".into(), Value::Map(Map(vec![("run".into(), Value::Str(run.into())), ("workflow".into(), Value::Str(workflow.into()))]))),
+                ])));
+            }
+            table.0.sort_by(|x, y| by_id(&x.0, &y.0));
+            envelopes.insert(kind.to_string(), Value::Map(table));
+        }
+        envelopes.0.sort_by(|x, y| x.0.cmp(&y.0));
+        data.insert("envelopes".into(), Value::Map(envelopes));
+        data.0.sort_by(|x, y| x.0.cmp(&y.0));
+        self.data = Value::Map(data);
+        self.staged = true;
     }
 
     /// Drop every change since the store was opened.
@@ -224,6 +274,11 @@ impl RecordStore {
     }
 
     fn assign(&mut self, kind: &str) -> String {
+        self.count(kind).to_string()
+    }
+
+    /// Take the next value of the store's counter for `kind`.
+    fn count(&mut self, kind: &str) -> i64 {
         let mut data = map(&self.data);
         let mut next = map(data.get("next").unwrap_or(&Value::Map(Map::default())));
         let n = match next.get(kind) {
@@ -233,7 +288,7 @@ impl RecordStore {
         next.insert(kind.into(), Value::Int(n + 1));
         data.insert("next".into(), Value::Map(next));
         self.data = Value::Map(data);
-        n.to_string()
+        n
     }
 
     /// Answer one command. Writes change only the copy in memory.
@@ -323,6 +378,20 @@ pub struct RecordType {
     pub loose: bool,
     /// For a link: `one_to_one`, `one_to_many` or `many_to_many`.
     pub cardinality: Option<String>,
+    /// Whether the store assigns the type's identifiers as keyed addresses (D49).
+    pub keyed: bool,
+    /// Each field the store numbers, and the fields within whose values it numbers it (D50).
+    pub numbered: Vec<(String, Vec<String>)>,
+}
+
+/// A field's value as text, so an identity may hold a whole number as well as text (D50).
+fn as_text(v: Option<&Value>) -> String {
+    match v {
+        Some(Value::Str(s)) => s.clone(),
+        Some(Value::Int(n)) => n.to_string(),
+        Some(Value::Bool(b)) => b.to_string(),
+        _ => String::new(),
+    }
 }
 
 /// A value as an identity compares it: as it is, or ignoring letter case and repeated spaces.
@@ -388,7 +457,7 @@ impl Scope {
                 }
                 if !t.identity.is_empty() {
                     let owner = t.owner.as_ref().and_then(|o| record.str_at(&[o.as_str()])).unwrap_or("").to_string();
-                    let key: Vec<String> = t.identity.iter().map(|f| same(record.str_at(&[f.as_str()]).unwrap_or(""), t.loose)).collect();
+                    let key: Vec<String> = t.identity.iter().map(|f| same(&as_text(record.get(f)), t.loose)).collect();
                     if !seen.insert(("identity".to_string(), owner, key.join("\u{0}"))) {
                         return Err(format!("two `{kind}` records share one identity, {}{}", t.identity.join(", "),
                                            if t.loose { ", ignoring case and repeated spaces" } else { "" }));
@@ -444,6 +513,9 @@ impl Scope {
                 return Err(format!("the operation declares no {change} of `{kind}`"));
             }
         }
+        if (op == "read" || op == "list") && !self.grant.contains(&(kind.clone(), "read")) {
+            return Err(format!("the operation declares no read of `{kind}`"));
+        }
         let mut cmd = cmd.clone();
         if let Some(record) = cmd.get("record").and_then(Value::as_map) {
             if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
@@ -451,7 +523,10 @@ impl Scope {
             }
             let platform_writes = [t.owner.as_deref(), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
             if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
-                return Err(format!("a module writes `{kind}.{f}`, which only the platform writes"));
+                return Err(format!("a component writes `{kind}.{f}`, which only the platform writes"));
+            }
+            if let Some((f, _)) = t.numbered.iter().find(|(f, _)| record.get(f).is_some()) {
+                return Err(format!("a component writes `{kind}.{f}`, which only the store numbers"));
             }
         }
         let not_found = || Ok(reply("not_found", vec![]));
@@ -475,6 +550,21 @@ impl Scope {
                             return Err(format!("a `{kind}` link names the `{end}` {id}, which the caller cannot reach"));
                         }
                     }
+                }
+                // the store numbers a field within the values of its key fields, from 1 (D50)
+                for (field, within) in &t.numbered {
+                    let key: Vec<Value> = within.iter().map(|k| record.get(k).cloned().ok_or_else(|| format!("a `{kind}` names no `{k}`, which numbers its `{field}`"))).collect::<Result<_, _>>()?;
+                    let most = self.store.table(&kind).0.iter()
+                        .filter(|(_, r)| within.iter().zip(&key).all(|(k, v)| map(r).get(k) == Some(v)))
+                        .filter_map(|(_, r)| match map(r).get(field) { Some(Value::Int(n)) => Some(*n), _ => None })
+                        .max().unwrap_or(0);
+                    record.insert(field.clone(), Value::Int(most + 1));
+                }
+                // the store assigns a keyed address from its counter, with the domain's secret (D49)
+                if t.keyed && cmd.get("id").is_none() {
+                    let secret = self.store.secret.clone().ok_or("the domain's secret is missing, so the store cannot assign a keyed address")?;
+                    let n = self.store.count(&kind);
+                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, n)));
                 }
                 cmd.insert("record".into(), Value::Map(record));
                 let out = self.store.command(&Value::Map(cmd))?;
@@ -611,6 +701,34 @@ mod tests {
         assert!(s.call(b"not json").is_err());
     }
 
+    #[test]
+    fn each_changed_record_carries_its_envelope() {
+        let path = tmp("envelope");
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, r#"{"op":"create","record":{"name":"Ann"},"type":"contact"}"#);
+        s.stamp("d::DBWF_ADD", "r1", "snap", |_| Some("active".into()));
+        s.commit().unwrap();
+        let env = |s: &RecordStore| map(&s.data).get("envelopes").and_then(|e| e.at(&["contact", "1"])).cloned();
+        let e = env(&s).unwrap();
+        assert_eq!(e.get("revision"), Some(&Value::Int(1)));
+        assert_eq!(e.str_at(&["state"]), Some("active"));
+        assert_eq!(e.str_at(&["written_by", "workflow"]), Some("d::DBWF_ADD"));
+        assert_eq!(e.str_at(&["snapshot"]), Some("snap"));
+        // an update that names no state keeps the one the envelope held, and counts a revision
+        call(&mut s, r#"{"id":"1","op":"update","record":{"name":"Anne"},"type":"contact"}"#);
+        s.stamp("d::DBWF_CHANGE", "r2", "snap", |_| None);
+        s.commit().unwrap();
+        let e = env(&s).unwrap();
+        assert_eq!((e.get("revision"), e.str_at(&["state"]), e.str_at(&["written_by", "run"])), (Some(&Value::Int(2)), Some("active"), Some("r2")));
+        // a component reads only the fields
+        assert_eq!(call(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#), r#"{"outcome":"found","outputs":{"record":{"name":"Anne"}}}"#);
+        // a removed record's envelope goes with it
+        call(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#);
+        s.stamp("d::DBWF_REMOVE", "r3", "snap", |_| None);
+        s.commit().unwrap();
+        assert!(env(&s).is_none());
+    }
+
     // ---------- the run's scope ----------
 
     fn types() -> HashMap<String, RecordType> {
@@ -630,9 +748,9 @@ mod tests {
         ])
     }
 
-    /// Every change to every type.
+    /// Every change to every type, and every read.
     fn all() -> Grant {
-        types().into_keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect()
+        types().into_keys().flat_map(|k| ["create", "update", "remove", "read"].map(|c| (k.clone(), c))).collect()
     }
 
     fn granted(path: &PathBuf, caller: &str, grant: Grant) -> Scope {
@@ -696,7 +814,7 @@ mod tests {
     #[test]
     fn a_run_makes_only_the_changes_its_operation_declares() {
         let path = two_people("grant");
-        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update")]));
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update"), ("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).unwrap().contains("updated"));
         let refused = sc(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#).unwrap_err();
         assert_eq!(refused, "the operation declares no remove of `contact`");
@@ -707,11 +825,19 @@ mod tests {
     #[test]
     fn an_operation_that_declares_no_change_only_reads() {
         let path = two_people("read");
-        let mut s = granted(&path, "ann", Grant::new());
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"op":"list","type":"contact","where":{}}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).is_err());
         assert!(sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).is_err());
+    }
+
+    #[test]
+    fn a_run_reads_only_the_types_its_operation_declares() {
+        let path = two_people("reads");
+        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
+        assert_eq!(sc(&mut s, r#"{"op":"list","type":"group","where":{}}"#).unwrap_err(), "the operation declares no read of `group`");
+        assert_eq!(sc(&mut s, r#"{"id":"1","op":"read","type":"group"}"#).unwrap_err(), "the operation declares no read of `group`");
     }
 
     #[test]
@@ -775,6 +901,50 @@ mod tests {
 
     /// A catalog with no accounts: a work identified by its title and author, compared ignoring case
     /// and repeated spaces, and a participant who holds at most one wallet.
+    /// A store with an issued-handle type numbered within its names part, and an account type
+    /// identified by a keyed address (D49, D50).
+    fn handles(name: &str, secret: Option<Vec<u8>>) -> Scope {
+        let types = HashMap::from([
+            ("issued_handle".to_string(), RecordType {
+                fields: vec!["names_part".into(), "number".into()], identity: vec!["names_part".into(), "number".into()],
+                numbered: vec![("number".into(), vec!["names_part".into()])], ..Default::default()
+            }),
+            ("account".to_string(), RecordType { fields: vec!["first_name".into()], keyed: true, ..Default::default() }),
+        ]);
+        let grant = types.keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect();
+        let mut store = RecordStore::open(tmp(name)).unwrap();
+        store.secret = secret;
+        Scope::new(store, types, None, "kofi", grant).unwrap()
+    }
+
+    #[test]
+    fn the_store_numbers_a_field_within_its_key() {
+        let mut s = handles("numbered", None);
+        for names in ["john.smith", "john.smith", "ayu", "john.smith"] {
+            sc(&mut s, &format!(r#"{{"op":"create","record":{{"names_part":"{names}"}},"type":"issued_handle"}}"#)).unwrap();
+        }
+        let numbers: Vec<(String, i64)> = s.store.table("issued_handle").0.iter()
+            .map(|(_, r)| (r.str_at(&["names_part"]).unwrap().to_string(), match r.get("number") { Some(Value::Int(n)) => *n, _ => 0 }))
+            .collect();
+        assert_eq!(numbers, vec![("john.smith".into(), 1), ("john.smith".into(), 2), ("ayu".into(), 1), ("john.smith".into(), 3)]);
+        assert!(s.check().is_ok());
+        let why = sc(&mut s, r#"{"op":"create","record":{"names_part":"ayu","number":7},"type":"issued_handle"}"#).unwrap_err();
+        assert!(why.contains("only the store numbers"), "{why}");
+    }
+
+    #[test]
+    fn the_store_assigns_a_keyed_address_and_needs_the_secret() {
+        let secret = vec![3u8; 32];
+        let mut s = handles("keyed", Some(secret.clone()));
+        let out = sc(&mut s, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap();
+        assert!(out.contains(&crate::address::keyed_address(&secret, 1)), "{out}");
+        let second = sc(&mut s, r#"{"op":"create","record":{"first_name":"Jane"},"type":"account"}"#).unwrap();
+        assert!(second.contains(&crate::address::keyed_address(&secret, 2)), "{second}");
+        let mut none = handles("keyed_without", None);
+        let why = sc(&mut none, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap_err();
+        assert!(why.contains("secret is missing"), "{why}");
+    }
+
     fn catalog(name: &str) -> Scope {
         let object = |fields: &[&str], identity: &[&str], loose: bool| RecordType {
             fields: fields.iter().map(|f| f.to_string()).collect(),

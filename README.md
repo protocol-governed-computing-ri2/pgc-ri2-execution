@@ -11,7 +11,7 @@ here. [ARCHITECTURE.md](ARCHITECTURE.md) describes what this repository owns.
 > and `pgc-ri2-domains`, and every rule comes from the sealed snapshot.
 
 ```
-module.wasm → check-component → check record → generator writes the binding → construction seals it
+component.wasm → check-component → check record → generator writes the binding → construction seals it
 sealed snapshot + request → run · serve → outcome + execution record
 ```
 
@@ -36,30 +36,30 @@ cargo test
 
 ```sh
 X=target/release
-$X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
+$X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
-$X/run <snapshot> <operation> --caller "<name>" --state <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --state <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/serve <snapshot> --data <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
 Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a
 signed manifest only when the operator's signature holds under that key (`SPECIFICATION.md` §5 in
 `pgc-ri2-snapshot`).
 
-Runbook sections 7 and 9e give each command in full, with the planted-defect and platform options.
+Runbook sections 7 and 9f give each command in full, with the planted-defect and platform options.
 
 ## What it reads, and what it produces
 
 | Reads | From |
 |---|---|
 | The execution plan and addresses | The sealed snapshot |
-| Each module | The snapshot's component leaf, checked against the digest its binding names |
+| Each component | The snapshot's component leaf, checked against the digest its binding names |
 
 | Produces | Where |
 |---|---|
 | A check record per component check, and one `run_cases` record per `run-cases` | `evidence/<digest>.json` |
 | An execution record per run, including every refusal and closure failure | `evidence/<digest>.json` |
-| What a run keeps: the intents-and-receipts log, the debug log, and each domain's bound places | `state/` |
+| What a run keeps: the intents-and-receipts log, the debug log, and each domain's bound places | `data/` |
 
 ## Dependencies
 

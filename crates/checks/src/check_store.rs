@@ -1,17 +1,17 @@
-//! `check-store`: run the platform's store module end to end, through the host, against a record
+//! `check-store`: run the platform's store component end to end, through the host, against a record
 //! store in a fresh folder (M6, plan §2 B).
 //!
 //!     check-store <store_records.wasm> --fuel <n>
 //!
 //! It checks that:
 //!
-//! 1. the module imports only `pgc.record`;
-//! 2. the module cannot start where the host links no store, as a transform or a side effect would;
+//! 1. the component imports only `pgc.record`;
+//! 2. the component cannot start where the host links no store, as a transform or a side effect would;
 //! 3. a run's writes commit whole, and a new store reads them back;
 //! 4. a run that never commits leaves the store as it was;
 //! 5. a replay of the same commands gives the same replies, identifiers and bytes;
-//! 6. a malformed command stops the module;
-//! 7. too little fuel stops the module.
+//! 6. a malformed command stops the component;
+//! 7. too little fuel stops the component.
 //!
 //! It prints each check and exits 1 when any fails.
 
@@ -52,7 +52,7 @@ fn main() {
     }
     let fuel: u64 = args[3].parse().expect("--fuel takes a whole number");
     let host = Host::default();
-    let module = host.load(&std::fs::read(&args[1]).expect("the module reads")).expect("the module loads");
+    let module = host.load(&std::fs::read(&args[1]).expect("the component reads")).expect("the component loads");
     let mut results: Vec<(&str, Result<(), String>)> = Vec::new();
 
     results.push(("imports only pgc.record", if module.imports() == ["pgc.record"] { Ok(()) } else { Err(format!("{:?}", module.imports())) }));
@@ -101,12 +101,12 @@ fn main() {
         if runs[0] == runs[1] { Ok(()) } else { Err("the replay differs".into()) }
     })()));
 
-    results.push(("a malformed command stops the module", match send(&host, &module, &open(&folder("malformed")), r#"{"op":"drop","type":"contact"}"#, fuel) {
+    results.push(("a malformed command stops the component", match send(&host, &module, &open(&folder("malformed")), r#"{"op":"drop","type":"contact"}"#, fuel) {
         Err(_) => Ok(()),
         Ok(r) => Err(format!("it replied {r}")),
     }));
 
-    results.push(("too little fuel stops the module", match send(&host, &module, &open(&folder("fuel")), ADD_ANN, 10) {
+    results.push(("too little fuel stops the component", match send(&host, &module, &open(&folder("fuel")), ADD_ANN, 10) {
         Err(e) if e == "out of fuel" => Ok(()),
         other => Err(format!("{other:?}")),
     }));

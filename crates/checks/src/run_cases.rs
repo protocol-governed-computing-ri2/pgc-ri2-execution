@@ -4,8 +4,10 @@
 //!
 //! A case passes when the run ends in the case's outcome and result class, a rule refuses it
 //! exactly when the case says one stops it (`stops_at`), some step gives what the case gives, and
-//! the bound places keep one entry when the case keeps the run, and none when it keeps nothing.
-//! The interaction boundary judges what a case shows. A planted-defect case runs the planted module
+//! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
+//! trail entry. The record store, `records.json` with its guard, holds a domain's records and its request
+//! log, and is no bound place.
+//! The interaction boundary judges what a case shows. A planted-defect case runs the planted component
 //! in place of the component its file names.
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
@@ -16,17 +18,20 @@
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
 //! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
-//! in order. A planted file that names `kills` runs that case again with the planted module, and the
+//! in order. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
+//! **Every case runs with the stand-in secret** (`pgc_ri2_host::STAND_IN_SECRET`) as its domain's
+//! secret, so a keyed-hash side effect gives the exact hash its case states (C14).
+//!
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
-//! entry names the case's operation and outcome, and exactly the records the case changed. The log
-//! holds no content.
+//! entry names the case's operation and outcome, exactly the records the case changed, and exactly
+//! the events its run announced. The log holds no content.
 //!
 //! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
 //! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
-//! server that holds the given mailbox, through a secrets file at `<state>/<domain>/<place>.secrets`
+//! server that holds the given mailbox, through a secrets file at `<data>/<domain>/<place>.secrets`
 //! (C6-6). The execution record must hold none of the mailbox's content and none of the request's
 //! values (C6-5).
 //!
@@ -38,7 +43,7 @@
 //! snapshot, each case's result as the rule `case_<n>`, and the digest of each execution record's
 //! determinative part as a captured input. Its consequence is `admitted` when every case holds. Its
 //! observational part lists the file of each execution record, because those names hold the run's
-//! time. `tools/generator/derivation.py --runs` reads it for the verification measure.
+//! time. `tools/evidence/registry_to_derivation.py --runs` reads it for the verification measure.
 
 mod json;
 
@@ -77,7 +82,7 @@ fn kept(state: &Path) -> usize {
             continue;
         }
         for f in std::fs::read_dir(ns.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_some_and(|e| e == "secrets") {
+            if f.path().extension().is_some_and(|e| e == "secrets") || f.file_name().to_string_lossy().starts_with("records.") {
                 continue;
             }
             n += std::fs::read_to_string(f.path()).unwrap_or_default().lines().count();
@@ -108,7 +113,7 @@ fn go() -> Result<bool, String> {
     }
     let [snapshot, cases] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    let snap = Snapshot::open(&PathBuf::from(snapshot))?;
+    let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
     let host = Host::default();
     if let Some(k) = flags.keys().find(|k| !["evidence", "fuel"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run-cases. {USAGE}"));
@@ -159,7 +164,7 @@ fn go() -> Result<bool, String> {
                     request = p.get("request").and_then(Value::as_map).cloned().unwrap_or_default();
                 }
                 _ => {
-                    let why = "it runs against a planted defect, and no planted module for it was given".to_string();
+                    let why = "it runs against a planted defect, and no planted component for it was given".to_string();
                     println!("FAIL case {number}: {why}");
                     results.push(case_result(number, vec![why]));
                     continue;
@@ -170,7 +175,8 @@ fn go() -> Result<bool, String> {
         let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-        let places = Places { state: state.clone() };
+        stand_in_secret(&state, &domain)?;
+        let places = Places { data: state.clone() };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -237,7 +243,7 @@ fn go() -> Result<bool, String> {
             }
         }
         let keeps = expect.str_at(&["keeps"]).unwrap_or("");
-        let want_lines = if keeps.contains("appended") { 1 } else if keeps == "nothing" { 0 } else { lines };
+        let want_lines = if keeps.contains("appended") { 1 } else if keeps == "nothing" || keeps.starts_with("only a trail entry") { 0 } else { lines };
         if lines != want_lines {
             wrong.push(format!("the bound places keep {lines} lines, the case keeps {keeps:?}"));
         }
@@ -313,6 +319,14 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
         Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, x)| (k.clone(), resolve(x, ids))).collect())),
         other => other.clone(),
     }
+}
+
+/// Give the domain the stand-in secret in a case's scratch state, so a keyed-hash side effect gives
+/// the hash its case states (C14). No running domain uses this secret.
+fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
+    let path = pgc_ri2_runtime::secret_path(state, domain);
+    std::fs::create_dir_all(path.parent().expect("the secret sits in the domain's folder")).map_err(|e| e.to_string())?;
+    std::fs::write(&path, pgc_ri2_host::STAND_IN_SECRET).map_err(|e| e.to_string())
 }
 
 /// The entries of a domain's request log.
@@ -424,7 +438,8 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
-    let places = Places { state: state.clone() };
+    stand_in_secret(&state, domain)?;
+    let places = Places { data: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);
@@ -489,6 +504,11 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             done.sort();
             if named != done {
                 wrong.push(format!("the log entry names changes {named:?}, and the store shows {done:?}"));
+            }
+            // the entry keeps the events the run announced, so the log is the domain's event ledger
+            let logged = last.get("announced").map(Value::list).unwrap_or(&[]).to_vec();
+            if logged != ran.announced {
+                wrong.push(format!("the log entry names the events {logged:?}, and the run announced {:?}", ran.announced));
             }
         }
     }

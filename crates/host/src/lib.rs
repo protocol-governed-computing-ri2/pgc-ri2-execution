@@ -8,34 +8,42 @@
 //! **A side effect reaches the world only through the platform (D23).** The host links one function
 //! into a domain side effect: the one its step's door serves.
 //!
-//! - `pgc.mutate_external(ptr, len) -> status` runs the platform's effect module on the entry. It
+//! - `pgc.mutate_external(ptr, len) -> status` runs the platform's effect component on the entry. It
 //!   gives 0 when the platform reports `mutated`, 1 for `not_mutated`, 2 for `unknown` and 3 for
 //!   `unchanged`.
-//! - `pgc.observe_external(ptr, len) -> answer` runs the platform's observing module on the query,
-//!   and writes the module's reply into the side effect's memory.
+//! - `pgc.observe_external(ptr, len) -> answer` runs the platform's observing component on the query,
+//!   and writes the component's reply into the side effect's memory.
 //!
-//! The host links its primitives only into those two platform modules:
+//! The host links its primitives only into those two platform components:
 //! `pgc.log_append(ptr, len) -> position` appends one line to the intents-and-receipts log and gives
 //! its line number, or -1; `pgc.target_append(ptr, len) -> status` hands one entry to the place the
 //! side effect is bound to, and gives the status above; `pgc.target_query(ptr, len) -> answer` asks
-//! the bound place one question and writes its answer into the module's memory. A place is a local
+//! the bound place one question and writes its answer into the component's memory. A place is a local
 //! file, which takes appends only, or an outside system such as a mail server (`Outside`). A
-//! transform gets no function at all. A module that imports anything else fails to start.
+//! transform gets no function at all. A component that imports anything else fails to start.
 //!
-//! **A record store is reached only through the platform's store module.** The host links one
-//! primitive into that module alone, `pgc.record(ptr, len) -> answer`. It hands the module's command,
-//! canonical JSON, to the store the runtime gives, and writes the store's reply into the module's
+//! **A record store is reached only through the platform's store component.** The host links one
+//! primitive into that component alone, `pgc.record(ptr, len) -> answer`. It hands the component's command,
+//! canonical JSON, to the store the runtime gives, and writes the store's reply into the component's
 //! memory through its `alloc`. `answer` packs the reply as `run` does. The store stages every write,
 //! and the runtime decides whether the run commits.
 //!
-//! **A domain side effect reaches its records only through that store module.** The host links one
-//! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store module on
-//! the command, under the run's fuel, and writes the module's reply into the side effect's memory.
+//! **A domain's secret is reached only through the platform's keyed-hash component (C14).** The host
+//! links one primitive into that component alone, `pgc.secret_hash(ptr, len) -> answer`: it gives
+//! HMAC-SHA-256 of the bytes, keyed with the domain's secret, as 64 lowercase hex characters, packed
+//! as `run` packs a reply. A domain side effect reaches the component through one function,
+//! `pgc.keyed_hash(ptr, len) -> answer`, and gets the component's reply. The host keeps the secret, so
+//! no component ever holds it. Checks and run cases use [`STAND_IN_SECRET`] in place of a domain's own.
+//!
+//! **A domain side effect reaches its records only through that store component.** The host links one
+//! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store component on
+//! the command, under the run's fuel, and writes the component's reply into the side effect's memory.
 
 use std::cell::RefCell;
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
+use sha2::{Digest, Sha256};
 use wasmi::{Caller, CompilationMode, Config, Engine, Extern, ExternType, Linker, Module, Store, TrapCode, ValType};
 
 /// The exports every component carries, with their parameter and result types.
@@ -44,7 +52,7 @@ const INTERFACE: [(&str, &[ValType], &[ValType]); 2] = [
     ("run", &[ValType::I32, ValType::I32], &[ValType::I64]),
 ];
 
-/// The replies of the platform's effect module, in the order of the status each gives.
+/// The replies of the platform's effect component, in the order of the status each gives.
 const MUTATE_REPLIES: [&[u8]; 4] = [
     br#"{"outcome":"mutated","outputs":{}}"#,
     br#"{"outcome":"not_mutated","outputs":{}}"#,
@@ -63,7 +71,7 @@ pub struct Component {
 
 /// An outside system a side effect is bound to, such as a mail server.
 pub trait Outside {
-    /// Answer one query, as canonical JSON. An error stops the module with a trap.
+    /// Answer one query, as canonical JSON. An error stops the component with a trap.
     fn observe(&mut self, query: &[u8]) -> Result<Vec<u8>, String>;
     /// Take one entry. Gives 0 when the system changed, 1 when it refused, 2 when its answer does
     /// not say, and 3 when it already held what the entry asks.
@@ -79,12 +87,12 @@ pub enum Target {
     Outside(Rc<RefCell<dyn Outside>>),
 }
 
-/// Where a side effect's run reaches: the platform module that serves its import, the log and the
+/// Where a side effect's run reaches: the platform component that serves its import, the log and the
 /// bound place.
 #[derive(Clone)]
 pub struct Effects {
     pub platform: Component,
-    /// The import the platform module serves: `mutate_external` or `observe_external`.
+    /// The import the platform component serves: `mutate_external` or `observe_external`.
     pub serves: String,
     /// The platform's `intents_and_receipts` log.
     pub log: PathBuf,
@@ -94,11 +102,48 @@ pub struct Effects {
     pub target_refuses: bool,
 }
 
-/// The door to a domain's records: the platform's store module, and the store the run reaches.
+/// The door to a domain's records: the platform's store component, and the store the run reaches.
 #[derive(Clone)]
 pub struct Door {
     pub platform: Component,
     pub records: Rc<RefCell<dyn Records>>,
+}
+
+/// The door to a domain's secret: the platform's keyed-hash component, and the secret it hashes with.
+#[derive(Clone)]
+pub struct Keyed {
+    pub platform: Component,
+    /// The domain's secret, as bytes. The host keeps it, and gives no component its bytes.
+    pub secret: Rc<Vec<u8>>,
+}
+
+/// The secret that component checks and run cases use in place of a domain's own: SHA-256 of
+/// `RI-2 stand-in secret: checks and run cases only`. A case can then state the exact hash it
+/// expects. No running domain uses it.
+pub const STAND_IN_SECRET: &str = "cfb710ca54d44570e188aa2155b69f898799eace258387f4a9cdab0e5e3c7678";
+
+/// A secret written as hex, as `data/platform/secrets/<domain>.secret` holds it, read as bytes. An error
+/// unless it is 64 lowercase hex characters.
+pub fn secret_from_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let hex = hex.trim_end_matches('\n');
+    if hex.len() != 64 || !hex.bytes().all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c)) {
+        return Err("a domain's secret is 64 lowercase hex characters".into());
+    }
+    (0..32).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|e| e.to_string())).collect()
+}
+
+/// HMAC-SHA-256 of `message`, keyed with `key` (RFC 2104), as lowercase hex.
+pub fn keyed_hash(key: &[u8], message: &[u8]) -> String {
+    let mut block = [0u8; 64];
+    if key.len() > 64 {
+        block[..32].copy_from_slice(&Sha256::digest(key));
+    } else {
+        block[..key.len()].copy_from_slice(key);
+    }
+    let pad = |b: u8| block.iter().map(|k| k ^ b).collect::<Vec<u8>>();
+    let inner = Sha256::new().chain_update(pad(0x36)).chain_update(message).finalize();
+    let outer = Sha256::new().chain_update(pad(0x5c)).chain_update(inner).finalize();
+    outer.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// How one run ended.
@@ -111,8 +156,8 @@ pub enum Run {
     Trap(String),
 }
 
-/// A record store the platform's store module reaches through `pgc.record`. It answers one
-/// command, as canonical JSON, with one reply. An error stops the module with a trap.
+/// A record store the platform's store component reaches through `pgc.record`. It answers one
+/// command, as canonical JSON, with one reply. An error stops the component with a trap.
 pub trait Records {
     fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String>;
 }
@@ -122,7 +167,11 @@ struct Ctx {
     effects: Option<Effects>,
     records: Option<Rc<RefCell<dyn Records>>>,
     door: Option<Door>,
-    /// Fuel the platform's effect module used inside this run. The host adds it to the run's own
+    /// The door to the domain's secret, for a domain side effect that imports `pgc.keyed_hash`.
+    keyed: Option<Keyed>,
+    /// The secret, for the platform's keyed-hash component alone.
+    secret: Option<Rc<Vec<u8>>>,
+    /// Fuel the platform's effect component used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
 }
@@ -131,19 +180,19 @@ impl Default for Host {
     fn default() -> Self {
         let mut config = Config::default();
         config.consume_fuel(true);
-        // Compile every function when the module loads, so a run's fuel counts only the work the
+        // Compile every function when the component loads, so a run's fuel counts only the work the
         // run itself does, and the same run uses the same fuel under any limit.
         config.compilation_mode(CompilationMode::Eager);
         Host { engine: Engine::new(&config) }
     }
 }
 
-/// Every import this host provides, as `module.name`. A snapshot whose modules import anything else
+/// Every import this host provides, as `component.name`. A snapshot whose components import anything else
 /// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
-pub const PROVIDES: [&str; 7] = ["pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
+pub const PROVIDES: [&str; 9] = ["pgc.keyed_hash", "pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.secret_hash", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
 
 impl Host {
-    /// Load a module. Refuses bytes that are not a valid core module.
+    /// Load a component. Refuses bytes that are not a valid core module.
     pub fn load(&self, bytes: &[u8]) -> Result<Component, String> {
         Module::new(&self.engine, bytes).map(|module| Component { module }).map_err(|e| e.to_string())
     }
@@ -154,7 +203,7 @@ impl Host {
     }
 
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
-    /// platform module that serves its import.
+    /// platform component that serves its import.
     pub fn run_effect(&self, component: &Component, request: &[u8], fuel: u64, effects: &Effects) -> Run {
         let mut linker = Linker::new(&self.engine);
         let engine = self.engine.clone();
@@ -162,14 +211,14 @@ impl Host {
             "mutate_external" => linker.func_wrap("pgc", "mutate_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
                 let bytes = nested_platform(&engine, &mut caller, at, len)?;
                 MUTATE_REPLIES.iter().position(|r| *r == bytes.as_slice()).map(|n| n as u32).ok_or_else(|| {
-                    wasmi::Error::new(format!("the platform's effect module replied {}", String::from_utf8_lossy(&bytes)))
+                    wasmi::Error::new(format!("the platform's effect component replied {}", String::from_utf8_lossy(&bytes)))
                 })
             }),
             "observe_external" => linker.func_wrap("pgc", "observe_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
                 let bytes = nested_platform(&engine, &mut caller, at, len)?;
                 give(&mut caller, &bytes)
             }),
-            other => return Run::Trap(format!("no platform module serves {other}")),
+            other => return Run::Trap(format!("no platform component serves {other}")),
         };
         if let Err(e) = wired {
             return Run::Trap(e.to_string());
@@ -177,14 +226,40 @@ impl Host {
         run_on(&linker, Ctx { effects: Some(effects.clone()), ..Ctx::default() }, component, request, fuel)
     }
 
-    /// Run the platform's store module once on `request`, with `fuel` units of fuel. The module
+    /// Run the platform's store component once on `request`, with `fuel` units of fuel. The component
     /// reaches `records` through `pgc.record`, and nothing else.
     pub fn run_store(&self, component: &Component, request: &[u8], fuel: u64, records: Rc<RefCell<dyn Records>>) -> Run {
         run_on(&store_linker(&self.engine), Ctx { records: Some(records), ..Ctx::default() }, component, request, fuel)
     }
 
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
-    /// platform's store module. The side effect reaches the records only through `door`.
+    /// platform's keyed-hash component. The side effect reaches the domain's secret only through `keyed`,
+    /// and only as hashes.
+    pub fn run_with_secret(&self, component: &Component, request: &[u8], fuel: u64, keyed: &Keyed) -> Run {
+        let mut linker = Linker::new(&self.engine);
+        let engine = self.engine.clone();
+        let wired = linker.func_wrap("pgc", "keyed_hash", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let values = read(&caller, at, len)?;
+            let keyed = caller.data().keyed.clone().ok_or_else(|| wasmi::Error::new("no secret bound"))?;
+            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+            let ctx = Ctx { secret: Some(keyed.secret.clone()), ..Ctx::default() };
+            match run_on(&secret_linker(&engine), ctx, &keyed.platform, &values, left) {
+                Run::Reply { bytes, fuel } => {
+                    caller.data_mut().nested += fuel;
+                    give(&mut caller, &bytes)
+                }
+                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
+                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's keyed-hash component stopped: {e}"))),
+            }
+        });
+        if let Err(e) = wired {
+            return Run::Trap(e.to_string());
+        }
+        run_on(&linker, Ctx { keyed: Some(keyed.clone()), ..Ctx::default() }, component, request, fuel)
+    }
+
+    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
+    /// platform's store component. The side effect reaches the records only through `door`.
     pub fn run_with_store(&self, component: &Component, request: &[u8], fuel: u64, door: &Door) -> Run {
         let mut linker = Linker::new(&self.engine);
         let engine = self.engine.clone();
@@ -199,7 +274,7 @@ impl Host {
                     give(&mut caller, &bytes)
                 }
                 Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
-                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's store module stopped: {e}"))),
+                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's store component stopped: {e}"))),
             }
         });
         if let Err(e) = wired {
@@ -209,7 +284,7 @@ impl Host {
     }
 }
 
-/// Run the platform module bound to the calling side effect on the bytes at `at`, under the run's
+/// Run the platform component bound to the calling side effect on the bytes at `at`, under the run's
 /// fuel, and give its reply.
 fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::Error> {
     let entry = read(&*caller, at, len)?;
@@ -222,11 +297,11 @@ fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: 
             Ok(bytes)
         }
         Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
-        Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's {} module stopped: {e}", effects.serves))),
+        Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's {} component stopped: {e}", effects.serves))),
     }
 }
 
-/// The linker for the platform's store module: `pgc.record`, and nothing else.
+/// The linker for the platform's store component: `pgc.record`, and nothing else.
 fn store_linker(engine: &Engine) -> Linker<Ctx> {
     let mut linker = Linker::new(engine);
     linker
@@ -240,7 +315,20 @@ fn store_linker(engine: &Engine) -> Linker<Ctx> {
     linker
 }
 
-/// Write `bytes` into the calling module's memory, through its `alloc`, and give the packed answer.
+/// The linker for the platform's keyed-hash component: `pgc.secret_hash`, and nothing else.
+fn secret_linker(engine: &Engine) -> Linker<Ctx> {
+    let mut linker = Linker::new(engine);
+    linker
+        .func_wrap("pgc", "secret_hash", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+            let value = read(&caller, at, len)?;
+            let secret = caller.data().secret.clone().ok_or_else(|| wasmi::Error::new("no secret bound"))?;
+            give(&mut caller, keyed_hash(&secret, &value).as_bytes())
+        })
+        .expect("one primitive");
+    linker
+}
+
+/// Write `bytes` into the calling component's memory, through its `alloc`, and give the packed answer.
 fn give(caller: &mut Caller<'_, Ctx>, bytes: &[u8]) -> Result<u64, wasmi::Error> {
     let n = u32::try_from(bytes.len()).map_err(|_| wasmi::Error::new("the reply is too long"))?;
     let alloc = caller.get_export("alloc").and_then(Extern::into_func).ok_or_else(|| wasmi::Error::new("no alloc export"))?;
@@ -250,7 +338,7 @@ fn give(caller: &mut Caller<'_, Ctx>, bytes: &[u8]) -> Result<u64, wasmi::Error>
     Ok(((at as u64) << 32) | n as u64)
 }
 
-/// The linker for the platform's effect and observing modules: their three primitives, and
+/// The linker for the platform's effect and observing components: their three primitives, and
 /// nothing else.
 fn platform_linker(engine: &Engine) -> Linker<Ctx> {
     let mut linker = Linker::new(engine);
@@ -336,12 +424,12 @@ fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8],
 }
 
 impl Component {
-    /// Each import as `module.name`.
+    /// Each import as `component.name`.
     pub fn imports(&self) -> Vec<String> {
         self.module.imports().map(|i| format!("{}.{}", i.module(), i.name())).collect()
     }
 
-    /// Where the module's exports differ from the interface. Empty when they match.
+    /// Where the component's exports differ from the interface. Empty when they match.
     pub fn interface(&self) -> Vec<String> {
         let mut found = Vec::new();
         let export = |name: &str| self.module.exports().find(|e| e.name() == name).map(|e| e.ty().clone());
@@ -360,5 +448,31 @@ impl Component {
             }
         }
         found
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyed_hash_meets_rfc_4231_case_2() {
+        // RFC 4231, test case 2: key "Jefe", data "what do ya want for nothing?"
+        assert_eq!(keyed_hash(b"Jefe", b"what do ya want for nothing?"),
+                   "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843");
+    }
+
+    #[test]
+    fn keyed_hash_meets_rfc_4231_case_6_with_a_long_key() {
+        // RFC 4231, test case 6: a 131-byte key of 0xaa is hashed first
+        assert_eq!(keyed_hash(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"),
+                   "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    #[test]
+    fn a_secret_is_64_lowercase_hex_characters() {
+        assert_eq!(secret_from_hex(STAND_IN_SECRET).unwrap().len(), 32);
+        assert!(secret_from_hex(&STAND_IN_SECRET.to_uppercase()).is_err());
+        assert!(secret_from_hex("abc").is_err());
     }
 }

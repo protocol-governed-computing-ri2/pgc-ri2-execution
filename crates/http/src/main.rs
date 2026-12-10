@@ -1,4 +1,4 @@
-//! `serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]`:
+//! `serve <snapshot> --data <dir> --evidence <dir> --fuel <units> [--port <n>]`:
 //! the interaction boundary for people, over HTTP (C7-1).
 //!
 //! The server listens on 127.0.0.1 only, as the platform's interaction binding requires
@@ -50,7 +50,7 @@ use pgc_ri2_mail::Account;
 use pgc_ri2_runtime::{reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 
-const USAGE: &str = "usage: serve <snapshot> --state <dir> --evidence <dir> --fuel <units> [--port <n>]";
+const USAGE: &str = "usage: serve <snapshot> --data <dir> --evidence <dir> --fuel <units> [--port <n>]";
 
 struct Edge {
     port: u16,
@@ -86,19 +86,19 @@ fn go() -> Result<(), String> {
     }
     let [snapshot] = <[String; 1]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["state", "evidence", "fuel", "port"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
     let edge = Edge {
         port,
-        snap: Snapshot::open(&PathBuf::from(&snapshot))?,
+        snap: Snapshot::open_complete(&PathBuf::from(&snapshot))?,
         host: Host::default(),
-        places: Places { state: flag("state")?.into() },
+        places: Places { data: flag("data")?.into() },
         evidence: flag("evidence")?.into(),
         fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?,
     };
-    for id in reconcile(&edge.snap, &edge.places.state)? {
+    for id in reconcile(&edge.snap, &edge.places.data)? {
         println!("reconciled intent {id}");
     }
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
@@ -158,7 +158,7 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
         ("GET", "/") if mail_ops(edge).is_some() => ("200 OK", inbox(edge, &param(&target, "page"))),
         ("POST", "/setup") if mail_ops(edge).is_some() => ("200 OK", setup(edge, &form(&body))),
         ("POST", "/reset") if mail_ops(edge).is_some() => ("200 OK", reset(edge)),
-        ("GET", "/message") if mail_ops(edge).is_some() => ("200 OK", message(edge, &param(&target, "message"))),
+        ("GET", "/message") if mail_ops(edge).is_some_and(|m| m.open.is_some()) => ("200 OK", message(edge, &param(&target, "message"))),
         ("GET", "/") => ("200 OK", front(edge)),
         ("GET", "/home") => ("200 OK", home(edge, &decode(target.split_once("caller=").map_or("", |(_, c)| c.split('&').next().unwrap_or(""))))),
         ("POST", "/run") => ("200 OK", run(edge, &form(&body))),
@@ -178,17 +178,22 @@ fn param(target: &str, name: &str) -> String {
 /// The operations a mail page runs, by what each asks the mailbox, when the snapshot reaches one.
 struct MailOps {
     list: String,
-    open: String,
-    mark: String,
-    send: String,
+    open: Option<String>,
+    mark: Option<String>,
+    send: Option<String>,
+    /// The actor the list operation declares, which every mail operation runs as. A domain that
+    /// declares none runs as the name in the secrets file.
+    actor: Option<String>,
     secrets: PathBuf,
 }
 
 fn mail_ops(edge: &Edge) -> Option<MailOps> {
-    let secrets = edge.snap.mailbox(&edge.places.state)?;
+    let secrets = edge.snap.mailbox(&edge.places.data)?;
     let ops = edge.snap.operations();
-    let find = |asks: &str| ops.iter().find(|o| o.asks.as_deref() == Some(asks)).map(|o| o.operation.clone());
-    Some(MailOps { list: find("list")?, open: find("open")?, mark: find("mark")?, send: find("send")?, secrets })
+    let find = |asks: &str| ops.iter().find(|o| o.asks.as_deref() == Some(asks));
+    let list = find("list")?;
+    let other = |asks: &str| find(asks).map(|o| o.operation.clone());
+    Some(MailOps { list: list.operation.clone(), open: other("open"), mark: other("mark"), send: other("send"), actor: list.actors.first().cloned(), secrets })
 }
 
 /// The first-start form: the person's name, Gmail address and app password.
@@ -243,9 +248,14 @@ fn write_secrets(path: &std::path::Path, text: &str) -> Result<(), String> {
     f.write_all(text.as_bytes()).map_err(|e| e.to_string())
 }
 
-/// The person's name from the secrets file, which every mail operation runs as.
+/// The person's name from the secrets file, or none before first start.
 fn owner(ops: &MailOps) -> Option<String> {
     Account::read(&ops.secrets).ok().map(|a| a.name)
+}
+
+/// Who a mail operation runs as: the declared actor, or else the person's name.
+fn runs_as(ops: &MailOps, name: &str) -> String {
+    ops.actor.clone().unwrap_or_else(|| name.to_string())
 }
 
 fn says(ran: &Ran) -> String {
@@ -266,10 +276,11 @@ fn mail_form(operation: &str, caller: &str, hidden: &[(&str, &str)], fields: &st
 /// The inbox: one page of messages, newest first, and the form that sends a message.
 fn inbox(edge: &Edge, page: &str) -> String {
     let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    let Some(caller) = owner(&ops) else { return setup_form("") };
+    let Some(name) = owner(&ops) else { return setup_form("") };
+    let caller = runs_as(&ops, &name);
     let mut request = Map::default();
     request.insert("page".into(), Value::Str(page.to_string()));
-    let mut body = format!("<p class=\"lead\">{}</p>", esc(&caller));
+    let mut body = format!("<p class=\"lead\">{}</p>", esc(&name));
     match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &ops.list, &caller, &request, edge.fuel, &HashMap::new()) {
         Ok((ran, _)) if ran.result_class == "accepted" => {
             let out = ran.path.iter().rev().find(|s| s.outputs.get("messages").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
@@ -282,8 +293,11 @@ fn inbox(edge: &Edge, page: &str) -> String {
                     let marks = [(!flag(m.get("seen")), "unread"), (flag(m.get("flagged")), "flagged"), (flag(m.get("attachment")), "attachment")]
                         .iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect::<Vec<_>>().join(" · ");
                     let weight = if flag(m.get("seen")) { "" } else { " class=\"unread\"" };
-                    format!("<tr{weight}><td>{}</td><td><a href=\"/message?message={}\">{}</a><br><small>{}</small></td><td><small>{}</small></td></tr>",
-                            esc(&s("from")), query(&s("message")), esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into())), esc(&marks), esc(&s("date")))
+                    let subject = esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into()));
+                    // a domain that cannot open a message yet shows its subject without a link
+                    let subject = if ops.open.is_some() { format!("<a href=\"/message?message={}\">{subject}</a>", query(&s("message"))) } else { subject };
+                    format!("<tr{weight}><td>{}</td><td>{subject}<br><small>{}</small></td><td><small>{}</small></td></tr>",
+                            esc(&s("from")), esc(&marks), esc(&s("date")))
                 }).collect();
                 body.push_str(&format!("<div class=\"scroll\"><table><tr><th>From</th><th>Subject</th><th>Date</th></tr>{rows}</table></div>"));
             }
@@ -306,18 +320,22 @@ fn inbox(edge: &Edge, page: &str) -> String {
         Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
     }
     let fields = "<label>To<input name=\"in.to\" required><small>One or more addresses, separated by commas</small></label><label>Subject<input name=\"in.subject\"></label><label>Text<textarea name=\"in.text\" rows=\"6\"></textarea></label>";
-    body.push_str(&format!("<h2>Send a message</h2>{}", mail_form(&ops.send, &caller, &[], fields, "Send", "")));
+    if let Some(send) = &ops.send {
+        body.push_str(&format!("<h2>Send a message</h2>{}", mail_form(send, &caller, &[], fields, "Send", "")));
+    }
     layout("Inbox", &body)
 }
 
 /// One message, and a form for each mark.
 fn message(edge: &Edge, id: &str) -> String {
     let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    let Some(caller) = owner(&ops) else { return setup_form("") };
+    let open = ops.open.clone().expect("the route checks for an open operation");
+    let Some(name) = owner(&ops) else { return setup_form("") };
+    let caller = runs_as(&ops, &name);
     let mut request = Map::default();
     request.insert("message".into(), Value::Str(id.to_string()));
     let mut body = String::from("<p><a href=\"/\">Inbox</a></p>");
-    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &ops.open, &caller, &request, edge.fuel, &HashMap::new()) {
+    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &open, &caller, &request, edge.fuel, &HashMap::new()) {
         Ok((ran, _)) if ran.result_class == "accepted" => {
             let out = ran.path.iter().rev().find(|s| s.outputs.get("subject").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
             let s = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or("").to_string();
@@ -332,7 +350,10 @@ fn message(edge: &Edge, id: &str) -> String {
                 body.push_str("<p class=\"lead\">It carries an attachment, which this page does not show.</p>");
             }
             let marks = [(!flag(out.get("seen")), "read"), (flag(out.get("seen")), "unread"), (!flag(out.get("flagged")), "flagged"), (flag(out.get("flagged")), "unflagged")];
-            let forms: String = marks.iter().filter(|(offer, _)| *offer).map(|(_, m)| mail_form(&ops.mark, &caller, &[("message", id), ("mark", m)], "", &format!("Mark {m}"), "inline")).collect();
+            let forms: String = match &ops.mark {
+                Some(mark) => marks.iter().filter(|(offer, _)| *offer).map(|(_, m)| mail_form(mark, &caller, &[("message", id), ("mark", m)], "", &format!("Mark {m}"), "inline")).collect(),
+                None => String::new(),
+            };
             body.push_str(&format!("<div class=\"marks\">{forms}</div>"));
         }
         Ok((ran, _)) => body.push_str(&says(&ran)),
@@ -499,7 +520,7 @@ fn run(edge: &Edge, fields: &[(String, String)]) -> String {
         Err(e) => format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e)),
     };
     let back = if let Some(m) = mail_ops(edge) {
-        let id = fields.iter().find(|(k, _)| k == "in.message").map(|(_, v)| v.clone()).filter(|_| operation == m.mark);
+        let id = fields.iter().find(|(k, _)| k == "in.message").map(|(_, v)| v.clone()).filter(|_| m.mark.as_deref() == Some(operation.as_str()));
         match id {
             Some(id) => format!("<p><a href=\"/message?message={}\">Back to the message</a> · <a href=\"/\">Inbox</a></p>", query(&id)),
             None => "<p><a href=\"/\">Inbox</a></p>".to_string(),

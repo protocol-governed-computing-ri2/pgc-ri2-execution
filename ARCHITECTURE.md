@@ -18,12 +18,12 @@ refusal and every run that stops.
 
 **What this repo is not.** It holds no content: no rule, no workflow, no component source. Component
 source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-domains`. It never changes a
-snapshot, and it reaches the world only through the platform's effect module.
+snapshot, and it reaches the world only through the platform's effect component.
 
 ## 2. Where it sits
 
 ```
-   implementation/<component>  ──build──▶  module.wasm
+   implementation/<component>  ──build──▶  component.wasm
    (a platform or domain folder)              │
                                               ▼
                          ┌───────────────────────────────────────────┐
@@ -32,21 +32,21 @@ snapshot, and it reaches the world only through the platform's effect module.
                          │  checks    a component against its        │──▶ evidence/  check records
                          │            declaration and run cases      │
                          │  runtime   a request through the plan     │──▶ evidence/  execution records
-                         │  host      each module, under fuel        │──▶ state/     what runs keep
+                         │  host      each component, under fuel        │──▶ data/      what runs keep
                          │  http      the web edge on 127.0.0.1      │
                          └───────────────────────────────────────────┘
                                               ▲
       the snapshot's component leaves ───┘   checked against the digest a binding names
 ```
 
-Notice the order. **A module is checked before any binding names it**, and the runtime loads it only
+Notice the order. **A component is checked before any binding names it**, and the runtime loads it only
 by the digest the sealed binding names. Construction never reads a check record. The generator reads
 it, and writes the binding.
 
 ## 3. The central idea: the plan is sealed, the runtime reads it
 
 Construction seals an `execution_plan` into every snapshot. The plan holds every operation, workflow,
-step, input, rule, module and route as integer addresses. The runtime dispatches by address, and
+step, input, rule, component and route as integer addresses. The runtime dispatches by address, and
 reads names only at the edges: the request's fields, a rule's text and the record.
 
 A request runs in a fixed order:
@@ -59,14 +59,14 @@ A request runs in a fixed order:
    the runtime then finds the caller's account by the caller's identity, and refuses unless that
    account owns every record the request names.
 4. **Each step runs.** A check step evaluates the domain's rules in the condition language. A
-   component step runs the module the plan names, under fuel.
+   component step runs the component the plan names, under fuel.
 5. **The outcome routes** to the next step, or ends the run.
 6. **The runtime writes the record.** Every run writes one, and a refusal's record is as full as a
    success's.
 
-**A run that cannot go on stops with a closure failure**, never a guess: a module out of fuel where
+**A run that cannot go on stops with a closure failure**, never a guess: a component out of fuel where
 its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a step with no
-module, or a rule that faults.
+component, or a rule that faults.
 
 ## 4. Every component runs in a box
 
@@ -76,35 +76,41 @@ metering and deterministic arithmetic, on a fresh instance each time.
 
 **A side effect reaches the world only through the platform.** The host links one function into a
 domain side effect: the one its step's door serves. `pgc.mutate_external` runs the platform's effect
-module, which writes an intent, hands the entry to the bound place and writes a receipt.
-`pgc.observe_external` runs the platform's observing module, which asks the bound place one question
-and gives back its answer. Only those two modules get the primitives that reach a place. A
-transform gets no function at all. A module that imports anything else fails to start.
+component, which writes an intent, hands the entry to the bound place and writes a receipt.
+`pgc.observe_external` runs the platform's observing component, which asks the bound place one question
+and gives back its answer. Only those two components get the primitives that reach a place. A
+transform gets no function at all. A component that imports anything else fails to start.
+
+**A domain's secret is reached only through the keyed-hash door (D47).** `pgc.keyed_hash` runs the
+platform's keyed-hash component, which takes named values and gives each one's hash. The host computes
+each hash itself, HMAC-SHA-256 with the domain's secret, through the one primitive it links into
+that component alone, `pgc.secret_hash`. The runtime reads the secret from `data/platform/secrets/<domain>.secret`
+and hands it to the host, so no component ever holds it. Checks and run cases use `STAND_IN_SECRET`.
 
 **A place is a local file or a mail server.** The side effect's `effect` names what its place
 `reaches`. A local file takes one line per entry. A mail server is one mailbox, which the runtime
-opens from its secrets file, `state/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
+opens from its secrets file, `data/<domain>/<place>.secrets` (`crates/runtime/src/outside.rs`). The
 mail crate reads the mailbox over IMAP and sends over SMTP, both under TLS. A change the server may
 have taken without saying so ends `unknown`, gets no receipt, and is reconciled at the next start: a
 send by looking for its message id in the sent folder, a mark by reading the message's marks.
 
-**A record store is reached only through the platform's store module.** The host links one
-primitive, `pgc.record`, into that module alone. The runtime's record store (`crates/runtime/src/records.rs`)
+**A record store is reached only through the platform's store component.** The host links one
+primitive, `pgc.record`, into that component alone. The runtime's record store (`crates/runtime/src/records.rs`)
 answers each command and stages every write. A run's writes commit whole, by a new file renamed over
 the old one, or not at all. The store assigns identifiers from a counter it keeps, so a replay
 assigns the same ones.
 
-**A domain side effect reaches its records only through that store module.** The host links one
-function into it, `pgc.store_records`, which runs the store module under the same fuel. The runtime
-gives every run one scope over the domain's store, `state/<domain>/records.json`:
+**A domain side effect reaches its records only through that store component.** The host links one
+function into it, `pgc.store_records`, which runs the store component under the same fuel. The runtime
+gives every run one scope over the domain's store, `data/<domain>/records.json`:
 
 - **The caller's name finds the account.** A caller with no account is refused, unless the
   ingress admits one because the operation creates the account.
 - **The platform writes ownership.** A new account takes the caller's name. A new owned record takes
-  the caller's account. A module never names either.
+  the caller's account. A component never names either.
 - **The caller reaches only their own records.** Another account's record reads as `not_found`, and
   a list leaves it out.
-- **A module writes only the types and fields the domain declares.** Anything else stops the run.
+- **A component writes only the types and fields the domain declares.** Anything else stops the run.
 - **A run makes only the changes its operation declares (K2, K5).** The runtime grants each create,
   update and remove that the intent's `affects` names. An object type changes by its declared
   transition, and a link type as the intent `adds` or `ends` it. Any other write stops the run, so
@@ -115,6 +121,10 @@ gives every run one scope over the domain's store, `state/<domain>/records.json`
   no value.
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
+- **Each stored record carries its State Atom envelope** (paper 03, section 4.5). Before it commits,
+  the runtime stamps each changed record's envelope, beside its fields: its `revision`, its lifecycle
+  `state`, `written_by`, the workflow and the run, and the `snapshot` the run executed under. A
+  component reaches only the fields, so it never sees an envelope.
 - **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
   store's digest before and after it. A store whose digest is neither stops the run before any step,
   so a store changed outside the runtime never runs.
@@ -125,7 +135,7 @@ the domain's store. The entry names the caller's account, the operation, how the
 decision, the records the run changed by their identifiers, and the request by its digest. A run
 that ends in a declared outcome commits its changes with its entry. Any other run discards its
 changes and commits only the entry. A request refused before the domain runs leaves no entry. A
-module reads the caller's own entries, newest first, through the door's `log` command.
+component reads the caller's own entries, newest first, through the door's `log` command.
 
 **The execution record holds no content (C-5).** It names the caller and each request entry as a
 captured input, by the digest of the input's name and value (EV-18), and never writes the value. A
@@ -142,9 +152,9 @@ run case is the rule `case_<n>`. A component check writes the detail of each run
 the evidence folder, named by its digest, and its record lists those digests as captured inputs
 (`3e` §5.3). A `run_cases` record lists the digest of each execution record's determinative part.
 
-`run-cases` takes any number of planted modules. Each planted file names the case it kills, and the
+`run-cases` takes any number of planted components. Each planted file names the case it kills, and the
 text the failure must show (`fails_with`), so the runtime's own refusal catches the defect.
-`tools/tests/plant_module.py` makes each planted module from the generated one, by one exact edit.
+`tools/tests/plant_component.py` makes each planted component from the generated one, by one exact edit.
 
 ## 5. Six checks before a binding
 
@@ -153,21 +163,21 @@ record:
 
 | Check | Holds when |
 |---|---|
-| interface | The module exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
-| imports | The module imports only what its declaration names |
+| interface | The component exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
+| imports | The component imports only what its declaration names |
 | budget | Every run replies before its fuel runs out |
 | determinism | Two runs on one request give identical bytes |
 | cases | Every run gives the outcome its case or input set expects |
-| identity | The record names the module by digest, a planted module differs from it, and the effect module is the one the platform binds |
+| identity | The record names the component by digest, a planted component differs from it, and the effect component is the one the platform binds |
 
-A planted defect, such as a module that loops forever, runs beside the real one, and the checks must
+A planted defect, such as a component that loops forever, runs beside the real one, and the checks must
 catch it.
 
 ## 6. What it owns, and what it never does
 
 **It owns:**
 
-- **the host:** loading, linking and running a module under fuel;
+- **the host:** loading, linking and running a component under fuel;
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
 - **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
@@ -179,9 +189,9 @@ catch it.
 **It never:**
 
 - **holds content.** Every rule, workflow and binding comes from the sealed snapshot.
-- **loads a module from outside the snapshot.** It loads each module from its component leaf, and
+- **loads a component from outside the snapshot.** It loads each component from its component leaf, and
   checks it against the digest its binding names.
-- **lets a component touch the world directly.** Only the platform's effect module writes.
+- **lets a component touch the world directly.** Only the platform's effect component writes.
 - **runs without a record.** A refusal, a closure failure and a success each write one.
 - **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
   but itself.
@@ -199,7 +209,7 @@ D=$W/pgc-ri2-domains/collatz_conjecture
 K=$D/implementation/work_out_the_sequence
 $X/run-cases $B $D/verification/RUN_CASES_COLLATZ_CONJECTURE.json --evidence $W/evidence --fuel 100000000 \
   --planted $K/PLANTED_LOOP_DETECTED.json $K/target/planted_loop/wasm32-unknown-unknown/release/collatz_work_out_the_sequence.wasm | tail -2
-$X/serve $B --state $W/state --evidence $W/evidence --fuel 100000000
+$X/serve $B --data $W/state --evidence $W/evidence --fuel 100000000
 ```
 
 Open `http://127.0.0.1:7879/`, give the name `collatz user` and a start number, and run it. The page
@@ -208,7 +218,7 @@ shows the outcome, the path the run took through each declared step, and the seq
 ### What just happened
 
 Every run case ran end to end on fresh state, and each wrote an execution record. One case runs a
-planted module whose sequence returns to a number it has already seen, and passes only when the run
+planted component whose sequence returns to a number it has already seen, and passes only when the run
 answers `Loop detected.` The web page ran
 the same runtime on the same snapshot: the browser and the case file reach the system through one
 door. Try the name `someone else`, and the ingress refuses it by its own rule, with a record.
@@ -217,12 +227,12 @@ door. Try the name `someone else`, and the ingress refuses it by its own rule, w
 
 ```
 crates/
-    host/        crate pgc-ri2-host: load, link and run a module under fuel
+    host/        crate pgc-ri2-host: load, link and run a component under fuel
     mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
-                 binary check-store: the platform's store module, end to end
+                 binary check-store: the platform's store component, end to end
                  binary stand-in: a stand-in mail server, for an offline run
     http/        binary serve: the web edge on 127.0.0.1
 ```
@@ -230,9 +240,9 @@ crates/
 ## 9. Rules this repo enforces
 
 1. **The runtime reads only the sealed plan**, and checks it before running anything.
-2. **A binding names a module only from a passing check record**, and the runtime loads it by digest.
-3. **Every module runs in a fresh instance, under fuel.**
-4. **A side effect reaches the world only through the platform's effect module.**
+2. **A binding names a component only from a passing check record**, and the runtime loads it by digest.
+3. **Every component runs in a fresh instance, under fuel.**
+4. **A side effect reaches the world only through the platform's effect component.**
 5. **A request carries exactly the inputs its intent declares.**
 6. **A run that cannot go on stops with a closure failure**, and never guesses.
 7. **Every run writes a record**, and every record fits the shape the platform defines.
@@ -252,7 +262,7 @@ request from a foreign `Origin` it must refuse.
 
 ## 11. Where the architecture is explained
 
-- `pgc-ri2-transformation/doc/DESIGN.md`: the determination contract
+- `pgc-ri2-transformation/reference/DESIGN.md`: the determination contract
   (Part III), closure at execution (§12), and the implementation set.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
 - `.github/process/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.
