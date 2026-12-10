@@ -7,7 +7,7 @@
 //! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
 //! trail entry. The record store, `records.json` with its guard, holds a domain's records and its request
 //! log, and is no bound place.
-//! The interaction boundary judges what a case shows. A planted-defect case runs the planted module
+//! The interaction boundary judges what a case shows. A planted-defect case runs the planted component
 //! in place of the component its file names.
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
@@ -18,7 +18,7 @@
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
 //! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
-//! in order. A planted file that names `kills` runs that case again with the planted module, and the
+//! in order. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
@@ -164,7 +164,7 @@ fn go() -> Result<bool, String> {
                     request = p.get("request").and_then(Value::as_map).cloned().unwrap_or_default();
                 }
                 _ => {
-                    let why = "it runs against a planted defect, and no planted module for it was given".to_string();
+                    let why = "it runs against a planted defect, and no planted component for it was given".to_string();
                     println!("FAIL case {number}: {why}");
                     results.push(case_result(number, vec![why]));
                     continue;

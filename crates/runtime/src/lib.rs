@@ -1,7 +1,7 @@
 //! The RI-2 runtime. It runs one request through a sealed snapshot's execution plan (D21, D25). The
 //! plan holds every operation, workflow, step, input, handler and route as integer addresses, and
 //! the runtime dispatches by address. It reads names only at the edges, through the addresses
-//! projection: the request's field names, a module's canonical JSON, a rule's text, the debug log
+//! projection: the request's field names, a component's canonical JSON, a rule's text, the debug log
 //! and the record.
 //!
 //! - **The runtime checks the plan when it opens the snapshot.** It refuses a plan with a missing
@@ -16,26 +16,26 @@
 //! - **Record authorization runs before any step,** when the ingress names `on_record` (G3). Each
 //!   record the request names must belong to the caller's account. An unknown record gets the same
 //!   refusal as another account's record.
-//! - **A store side effect reaches the domain's records only through the platform's store module,**
+//! - **A store side effect reaches the domain's records only through the platform's store component,**
 //!   and through the run's [`records::Scope`]: the caller's records, and only the declared types and
 //!   fields. The run keeps one store at `<state>/<namespace>/records.json`. It commits the store when
 //!   the run ends in a declared outcome, and a refusal or a closure failure commits nothing.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
 //!   condition language.
-//! - **A component step** runs the module the plan names, loaded from the snapshot's component leaf
+//! - **A component step** runs the component the plan names, loaded from the snapshot's component leaf
 //!   and checked against the digest its binding names.
 //! - **A keyed-hash side effect reaches the domain's secret only through the platform's keyed-hash
-//!   module** (C14). The runtime reads the secret from `<state>/platform/secrets/<namespace>.secret`, which the
-//!   build writes, and hands it to the host, never to a module. A run whose domain has no secret
+//!   component** (C14). The runtime reads the secret from `<state>/platform/secrets/<namespace>.secret`, which the
+//!   build writes, and hands it to the host, never to a component. A run whose domain has no secret
 //!   stops with a closure failure.
-//! - **A side effect** reaches the world only through the platform's doors (D23): the effect module
-//!   to change it, the observing module to read it. The log lives at
+//! - **A side effect** reaches the world only through the platform's doors (D23): the effect component
+//!   to change it, the observing component to read it. The log lives at
 //!   `<state>/platform/intents_and_receipts`. The side effect's `effect` names what its place
 //!   `reaches`. A local place is the file `<state>/<namespace>/<place>`. A mail server is the mailbox
 //!   its secrets file `<state>/<namespace>/<place>.secrets` declares ([`outside`]).
 //! - **A run that cannot go on stops with a closure failure** (EN-9): a component that runs out of
 //!   fuel where its step routes no `budget_exhausted`, a trap, an outcome its step does not route, a
-//!   step with no module, or a rule that faults. The run still writes a full record (EV-3).
+//!   step with no component, or a rule that faults. The run still writes a full record (EV-3).
 //!
 //! **The record holds no content (C-5).** It keeps each request entry, and the caller, as a captured
 //! input named by its digest, [`captured_input`], and never writes the value. A checker that knows a
@@ -109,7 +109,7 @@ pub fn secret_path(state: &Path, namespace: &str) -> PathBuf {
 
 pub struct Snapshot {
     pub identity: String,
-    /// The folder the snapshot was accepted from. The runtime loads each module from its component
+    /// The folder the snapshot was accepted from. The runtime loads each component from its component
     /// leaf here, and from nowhere else (RP2).
     pub dir: PathBuf,
     /// The profile the snapshot claims.
@@ -139,7 +139,7 @@ pub struct Operation {
     pub asks: Option<String>,
 }
 
-/// Where a run keeps its data. Modules come only from the snapshot's component leaves.
+/// Where a run keeps its data. Components come only from the snapshot's component leaves.
 pub struct Places {
     pub data: PathBuf,
 }
@@ -150,7 +150,7 @@ pub struct Step {
     pub contract: String,
     pub component: Option<String>,
     pub module: Option<String>,
-    /// The platform effect module a side effect ran through (D23).
+    /// The platform effect component a side effect ran through (D23).
     pub effect_module: Option<String>,
     pub outcome: String,
     pub fuel: u64,
@@ -379,7 +379,7 @@ impl Snapshot {
     }
 
     /// The import a platform capability serves.
-    /// Each component leaf's module imports only what this host provides. The modules declare what
+    /// Each component leaf's component imports only what this host provides. The components declare what
     /// the snapshot needs of a runtime, and a runtime that lacks an import refuses the snapshot
     /// before anything runs (RP3).
     fn requirements_met(&self, host: &Host) -> Result<(), String> {
@@ -498,14 +498,14 @@ impl Snapshot {
                     (None, Some(Value::Int(component))) => {
                         optional(*component, &sat)?;
                         optional(num(handler, "binding", &sat)?, &sat)?;
-                        let module = handler.str_at(&["module"]).ok_or_else(|| format!("{sat} names no module, and no empty text for none"))?;
+                        let module = handler.str_at(&["module"]).ok_or_else(|| format!("{sat} names no component, and no empty text for none"))?;
                         if !module.is_empty() && !is_digest(module) {
-                            return Err(format!("{sat} names a module that is no digest"));
+                            return Err(format!("{sat} names a component that is no digest"));
                         }
                         if let Some(effect) = handler.get("effect") {
                             identity(num(effect, "capability", &sat)?, &sat)?;
                             if !effect.str_at(&["module"]).is_some_and(is_digest) {
-                                return Err(format!("{sat} names an effect module that is no digest"));
+                                return Err(format!("{sat} names an effect component that is no digest"));
                             }
                             // a step without its binding yet names no place
                             let place = num(handler, "place", &sat)?;
@@ -655,7 +655,7 @@ fn said(expr: &str) -> Option<String> {
     parse(expr).and_then(|n| eval(&n, &Rc::new(Env::Nil), &Ctx::new(Vec::new(), V::Map(Rc::new(Vec::new()))))).ok().map(|v| text_of(&v))
 }
 
-/// Refuse a module that imports anything this host does not provide.
+/// Refuse a component that imports anything this host does not provide.
 fn unmet(name: &str, component: &Component) -> Result<(), String> {
     let missing: Vec<String> = component.imports().into_iter().filter(|i| !pgc_ri2_host::PROVIDES.contains(&i.as_str())).collect();
     if missing.is_empty() {
@@ -664,7 +664,7 @@ fn unmet(name: &str, component: &Component) -> Result<(), String> {
     Err(format!("the snapshot requires {} of a runtime for {name}, and this runtime provides only {}", missing.join(", "), pgc_ri2_host::PROVIDES.join(", ")))
 }
 
-/// Load the module a component's leaf holds, and refuse bytes whose digest differs from the one its
+/// Load the component a component's leaf holds, and refuse bytes whose digest differs from the one its
 /// binding names. Acceptance at `open` checked every listed leaf; this read checks the bytes again.
 fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> Result<Component, String> {
     // The leaf sits in its system's folder, under the release down the snapshot's chain that first sealed it (D43, D61).
@@ -801,7 +801,7 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
     ran
 }
 
-/// Run one request through the plan. `overrides` replaces the module of a component, for a planted
+/// Run one request through the plan. `overrides` replaces the component of a component, for a planted
 /// defect. The runtime refuses, with no run, only a request for an operation the plan does not
 /// serve. Every other request ends in a run, a refusal or a closure failure.
 #[allow(clippy::too_many_arguments)]
@@ -908,7 +908,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         return Ok(ran);
     };
     let mut sc = scope.borrow_mut();
-    // a faulty module may break a declared rule that no single command shows; the store commits
+    // a faulty component may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
     if ran.failure.is_none() && ran.refused_by.is_none() {
         if let Err(e) = sc.check() {
@@ -1110,7 +1110,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             record.component = Some(component.clone());
             let bound = handler.str_at(&["module"]).unwrap_or("").to_string();
             if bound.is_empty() && !overrides.contains_key(&component) {
-                return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no module for it (3d §6)")));
+                return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no component for it (3d §6)")));
             }
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
             let module_now = match overrides.get(&component) {
@@ -1432,7 +1432,7 @@ mod tests {
         (snap, Places { data: state.to_path_buf() })
     }
 
-    /// A module that imports what this host does not provide asks for another runtime (RP3).
+    /// A component that imports what this host does not provide asks for another runtime (RP3).
     #[test]
     fn a_module_with_an_unknown_import_is_refused() {
         let mut wasm = b"\0asm\x01\0\0\0".to_vec();

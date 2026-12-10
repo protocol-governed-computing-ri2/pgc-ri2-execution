@@ -55,7 +55,7 @@ fn go() -> Result<i32, String> {
         println!("stopped, a closure failure: {why}");
     }
     for step in &ran.path {
-        println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", module {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
+        println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", component {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
     }
     if let Some(last) = ran.path.iter().rev().find(|s| !s.outputs.0.is_empty()) {
         for (k, v) in &last.outputs.0 {

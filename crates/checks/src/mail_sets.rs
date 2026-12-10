@@ -5,7 +5,7 @@
 //! `seen` and `flagged`, and how many messages it `sent`. Each set runs once, on a fresh stand-in and
 //! a scratch log. An outside answer is a captured input, so no set runs twice for determinism.
 //!
-//! Through the effect module, the log must hold one intent and, unless the outcome is `unknown`,
+//! Through the effect component, the log must hold one intent and, unless the outcome is `unknown`,
 //! its receipt.
 
 use super::{judge_reply, lines, map, read_file, read_json, replied, s, scratch, Args, Found};

@@ -17,9 +17,9 @@
 //!   [`crate::address`]); a replay that holds the secret assigns the same addresses.
 //! - **The store numbers a field within a key** when the type says so (D50): a new record takes the
 //!   next whole number, from 1, among the records of its type that hold the same values in the key
-//!   fields. A module never writes the field.
+//!   fields. A component never writes the field.
 //!
-//! The platform's store module reaches the store through the host's `pgc.record`, one command at a
+//! The platform's store component reaches the store through the host's `pgc.record`, one command at a
 //! time. A command is canonical JSON with an `op`:
 //!
 //! | `op` | Takes | Replies |
@@ -31,7 +31,7 @@
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
 //! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
 //!
-//! A malformed command is an error, which stops the module with a trap.
+//! A malformed command is an error, which stops the component with a trap.
 //!
 //! **A run reaches the store only through a [`Scope`],** which the runtime builds from the domain's
 //! declared object and link types and the caller's account:
@@ -42,7 +42,7 @@
 //!   remove must be one the operation's intent names in its `affects`. Any other write is an error,
 //!   so an operation that declares no change can only read.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
-//!   A new owned record takes the caller's account in its owner field. A module never names either.
+//!   A new owned record takes the caller's account in its owner field. A component never names either.
 //! - **The caller reaches only their own records.** A record another account owns reads as
 //!   `not_found`, and a list leaves it out. A link is reachable when the records at both its ends
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
@@ -481,10 +481,10 @@ impl Scope {
             }
             let platform_writes = [t.owner.as_deref(), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
             if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
-                return Err(format!("a module writes `{kind}.{f}`, which only the platform writes"));
+                return Err(format!("a component writes `{kind}.{f}`, which only the platform writes"));
             }
             if let Some((f, _)) = t.numbered.iter().find(|(f, _)| record.get(f).is_some()) {
-                return Err(format!("a module writes `{kind}.{f}`, which only the store numbers"));
+                return Err(format!("a component writes `{kind}.{f}`, which only the store numbers"));
             }
         }
         let not_found = || Ok(reply("not_found", vec![]));

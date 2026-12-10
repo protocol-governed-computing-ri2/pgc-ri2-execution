@@ -11,7 +11,7 @@ here. [ARCHITECTURE.md](ARCHITECTURE.md) describes what this repository owns.
 > and `pgc-ri2-domains`, and every rule comes from the sealed snapshot.
 
 ```
-module.wasm → check-component → check record → generator writes the binding → construction seals it
+component.wasm → check-component → check record → generator writes the binding → construction seals it
 sealed snapshot + request → run · serve → outcome + execution record
 ```
 
@@ -36,7 +36,7 @@ cargo test
 
 ```sh
 X=target/release
-$X/check-component <snapshot> <workflow> <capability> <module.wasm> <run_cases.json> --fuel <n> --evidence <dir>
+$X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
 $X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
 $X/serve <snapshot> --data <dir> --evidence <dir> --fuel <n> [--port <n>]
@@ -53,7 +53,7 @@ Runbook sections 7 and 9f give each command in full, with the planted-defect and
 | Reads | From |
 |---|---|
 | The execution plan and addresses | The sealed snapshot |
-| Each module | The snapshot's component leaf, checked against the digest its binding names |
+| Each component | The snapshot's component leaf, checked against the digest its binding names |
 
 | Produces | Where |
 |---|---|
