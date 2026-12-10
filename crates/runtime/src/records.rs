@@ -1,7 +1,13 @@
 //! A domain's record store (M6, plan §2 B). One file per domain holds every record the domain keeps,
 //! by type and identifier, as canonical JSON:
 //!
-//! `{"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//!
+//! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
+//! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
+//! `state`; `written_by`, the workflow and the run, by its interaction digest; and the `snapshot` the
+//! run executed under. The runtime stamps the envelopes of a run's changes before it commits. A
+//! component reaches only `records`, so it never sees an envelope.
 //!
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
 //! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
@@ -151,6 +157,42 @@ impl RecordStore {
         self.opened = self.data.clone();
         self.staged = false;
         Ok(())
+    }
+
+    /// Stamp the State Atom envelope of each record the run changed (paper 03, section 4.5). `state_of`
+    /// gives the lifecycle state the run's workflow moves a type to, when it names one; otherwise a
+    /// record keeps the state its envelope held. A removed record's envelope goes with it.
+    pub fn stamp(&mut self, workflow: &str, run: &str, snapshot: &str, state_of: impl Fn(&str) -> Option<String>) {
+        let changes = self.changes();
+        if changes.is_empty() {
+            return;
+        }
+        let mut data = map(&self.data);
+        let mut envelopes = map(data.get("envelopes").unwrap_or(&Value::Map(Map::default())));
+        for c in &changes {
+            let (kind, id, change) = (c.str_at(&["type"]).unwrap_or(""), c.str_at(&["id"]).unwrap_or(""), c.str_at(&["change"]).unwrap_or(""));
+            let mut table = map(envelopes.get(kind).unwrap_or(&Value::Map(Map::default())));
+            let before = table.get(id).cloned();
+            if change == "removed" {
+                table.0.retain(|(k, _)| k != id);
+            } else {
+                let revision = before.as_ref().and_then(|e| e.get("revision")).and_then(|v| match v { Value::Int(n) => Some(*n), _ => None }).unwrap_or(0) + 1;
+                let state = state_of(kind).or_else(|| before.as_ref().and_then(|e| e.str_at(&["state"])).map(String::from)).unwrap_or_default();
+                table.insert(id.to_string(), Value::Map(Map(vec![
+                    ("revision".into(), Value::Int(revision)),
+                    ("snapshot".into(), Value::Str(snapshot.into())),
+                    ("state".into(), Value::Str(state)),
+                    ("written_by".into(), Value::Map(Map(vec![("run".into(), Value::Str(run.into())), ("workflow".into(), Value::Str(workflow.into()))]))),
+                ])));
+            }
+            table.0.sort_by(|x, y| by_id(&x.0, &y.0));
+            envelopes.insert(kind.to_string(), Value::Map(table));
+        }
+        envelopes.0.sort_by(|x, y| x.0.cmp(&y.0));
+        data.insert("envelopes".into(), Value::Map(envelopes));
+        data.0.sort_by(|x, y| x.0.cmp(&y.0));
+        self.data = Value::Map(data);
+        self.staged = true;
     }
 
     /// Drop every change since the store was opened.
@@ -657,6 +699,34 @@ mod tests {
         assert!(s.call(br#"{"op":"drop","type":"contact"}"#).is_err());
         assert!(s.call(br#"{"op":"read"}"#).is_err());
         assert!(s.call(b"not json").is_err());
+    }
+
+    #[test]
+    fn each_changed_record_carries_its_envelope() {
+        let path = tmp("envelope");
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, r#"{"op":"create","record":{"name":"Ann"},"type":"contact"}"#);
+        s.stamp("d::DBWF_ADD", "r1", "snap", |_| Some("active".into()));
+        s.commit().unwrap();
+        let env = |s: &RecordStore| map(&s.data).get("envelopes").and_then(|e| e.at(&["contact", "1"])).cloned();
+        let e = env(&s).unwrap();
+        assert_eq!(e.get("revision"), Some(&Value::Int(1)));
+        assert_eq!(e.str_at(&["state"]), Some("active"));
+        assert_eq!(e.str_at(&["written_by", "workflow"]), Some("d::DBWF_ADD"));
+        assert_eq!(e.str_at(&["snapshot"]), Some("snap"));
+        // an update that names no state keeps the one the envelope held, and counts a revision
+        call(&mut s, r#"{"id":"1","op":"update","record":{"name":"Anne"},"type":"contact"}"#);
+        s.stamp("d::DBWF_CHANGE", "r2", "snap", |_| None);
+        s.commit().unwrap();
+        let e = env(&s).unwrap();
+        assert_eq!((e.get("revision"), e.str_at(&["state"]), e.str_at(&["written_by", "run"])), (Some(&Value::Int(2)), Some("active"), Some("r2")));
+        // a component reads only the fields
+        assert_eq!(call(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#), r#"{"outcome":"found","outputs":{"record":{"name":"Anne"}}}"#);
+        // a removed record's envelope goes with it
+        call(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#);
+        s.stamp("d::DBWF_REMOVE", "r3", "snap", |_| None);
+        s.commit().unwrap();
+        assert!(env(&s).is_none());
     }
 
     // ---------- the run's scope ----------

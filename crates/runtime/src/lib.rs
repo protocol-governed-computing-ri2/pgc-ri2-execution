@@ -919,6 +919,13 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         sc.store.discard();
     } else {
         ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());
+        // each changed record carries its State Atom envelope (paper 03, section 4.5)
+        let affects: Vec<Value> = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "intent", "affects"]))
+            .map(|l| l.list().to_vec()).unwrap_or_default();
+        let state_of = |kind: &str| affects.iter()
+            .find(|a| a.str_at(&["target"]).and_then(|t| t.split_once("::")).and_then(|(_, n)| n.split_once('_')).is_some_and(|(_, n)| n.eq_ignore_ascii_case(kind)))
+            .and_then(|a| a.str_at(&["to"])).map(String::from);
+        sc.store.stamp(&ran.workflow, &ran.interaction_digest, &snap.identity, state_of);
     }
     if reached && log {
         let mut entry = vec![

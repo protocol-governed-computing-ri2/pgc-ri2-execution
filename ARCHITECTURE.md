@@ -121,6 +121,10 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   no value.
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
+- **Each stored record carries its State Atom envelope** (paper 03, section 4.5). Before it commits,
+  the runtime stamps each changed record's envelope, beside its fields: its `revision`, its lifecycle
+  `state`, `written_by`, the workflow and the run, and the `snapshot` the run executed under. A
+  component reaches only the fields, so it never sees an envelope.
 - **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
   store's digest before and after it. A store whose digest is neither stops the run before any step,
   so a store changed outside the runtime never runs.
