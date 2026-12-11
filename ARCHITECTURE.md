@@ -74,6 +74,11 @@ Every component is a core WebAssembly module with one interface: it exports `mem
 `run`, and takes and gives canonical JSON. The host runs it in the `wasmi` interpreter, with fuel
 metering and deterministic arithmetic, on a fresh instance each time.
 
+**A run earns its fuel from the data it is handed** (B1). Its binding declares `base`, `per_record`
+and `per_byte`. The runtime starts the run with `base` plus `per_byte` for each byte of its request.
+The host adds `per_record` for each record and `per_byte` for each byte each store reply hands back.
+The node's ceiling caps the total, and the run record keeps each step's fuel and credit.
+
 **A side effect reaches the world only through the platform.** The host links one function into a
 domain side effect: the one its step's door serves. `pgc.mutate_external` runs the platform's effect
 component, which writes an intent, hands the entry to the bound place and writes a receipt.
@@ -165,7 +170,7 @@ record:
 |---|---|
 | interface | The component exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
 | imports | The component imports only what its declaration names |
-| budget | Every run replies before its fuel runs out |
+| budget | Every run replies before its fuel runs out. Each input set also runs handed each listed record eight times, with each input eight times as long, and with each text the store hands back eight times as long. The record keeps each run's fuel, records and bytes, from which the build works out the binding's costs |
 | determinism | Two runs on one request give identical bytes |
 | cases | Every run gives the outcome its case or input set expects |
 | identity | The record names the component by digest, a planted component differs from it, and the effect component is the one the platform binds |

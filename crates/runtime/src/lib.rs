@@ -158,6 +158,8 @@ pub struct Step {
     pub effect_module: Option<String>,
     pub outcome: String,
     pub fuel: u64,
+    /// The fuel the step earned: its base, its request's bytes and the records it read (B1).
+    pub credit: u64,
     pub outputs: Map,
     /// Why the run stopped at this step, for a closure failure.
     pub stopped: Option<String>,
@@ -506,10 +508,10 @@ impl Snapshot {
                         if !module.is_empty() && !is_digest(module) {
                             return Err(format!("{sat} names a component that is no digest"));
                         }
-                        // a bound component runs on its binding's budget (B1), and an unbound one has none
-                        let budget = num(handler, "budget", &sat)?;
-                        if module.is_empty() != (budget == 0) || budget < 0 {
-                            return Err(format!("{sat} gives its component a budget of {budget}, and a bound component needs at least one unit of fuel"));
+                        // a bound component earns its fuel from a base and two rates (B1), and an unbound one has none
+                        let (base, per_record, per_byte) = (num(handler, "base", &sat)?, num(handler, "per_record", &sat)?, num(handler, "per_byte", &sat)?);
+                        if module.is_empty() != (base == 0) || base < 0 || per_record < 0 || per_byte < 0 {
+                            return Err(format!("{sat} gives its component a base of {base} and rates of {per_record} and {per_byte}, and a bound component needs a base of at least one and no rate below none"));
                         }
                         if let Some(effect) = handler.get("effect") {
                             identity(num(effect, "capability", &sat)?, &sat)?;
@@ -1251,12 +1253,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no component for it (3d §6)")));
             }
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
-            // the step runs on its binding's budget (B1); the node's fuel is only a ceiling over it
-            let budget = int(handler.get("budget")) as u64;
-            if budget > fuel {
-                return Ok(stop(ran, Some(record), format!("{component} has a budget of {budget} fuel, above this node's ceiling of {fuel}")));
+            // the step earns its fuel from the data it is handed (B1); the node's fuel is only a ceiling
+            let (base, per_record, per_byte) = (int(handler.get("base")) as u64, int(handler.get("per_record")) as u64, int(handler.get("per_byte")) as u64);
+            if base > fuel {
+                return Ok(stop(ran, Some(record), format!("{component} has a base of {base} fuel, above this node's ceiling of {fuel}")));
             }
-            let fuel = budget;
+            let ceiling = fuel;
             let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
                 None => match module(host, snap, &component, &bound) {
@@ -1265,6 +1267,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 },
             };
             let request_bytes = canonical_value(&Value::Map(inputs.clone())).map_err(|r| r.0)?;
+            let fuel = base.saturating_add(per_byte.saturating_mul(request_bytes.len() as u64)).min(ceiling);
+            let mut credit = fuel;
             let run = match handler.get("effect") {
                 Some(effect) => {
                     let capability = snap.name(int(effect.get("capability")))?.to_string();
@@ -1311,7 +1315,13 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                                 *slot.borrow_mut() = scope.clone();
                             }
                             let records: Rc<RefCell<dyn pgc_ri2_host::Records>> = scope.clone().expect("the scope is open");
-                            host.run_with_store(&module_now, &request_bytes, fuel, &Door { platform, records })
+                            let before = records.borrow().returned();
+                            let handed = Rc::new(std::cell::Cell::new(0));
+                            let door = Door { platform, records: records.clone(), per_record, per_byte, ceiling, handed: handed.clone() };
+                            let run = host.run_with_store(&module_now, &request_bytes, fuel, &door);
+                            credit = credit.saturating_add(per_record.saturating_mul(records.borrow().returned() - before))
+                                .saturating_add(per_byte.saturating_mul(handed.get())).min(ceiling);
+                            run
                         }
                         other => return Ok(stop(ran, Some(record), format!("{capability} serves {}, which this runtime links to nothing", other.unwrap_or("no import")))),
                     }
@@ -1321,6 +1331,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             match run {
                 Run::Reply { bytes, fuel } => {
                     record.fuel = fuel;
+                    record.credit = credit;
                     let reply = match from_canonical(&bytes) {
                         Ok(r) => r,
                         Err(r) => return Ok(stop(ran, Some(record), format!("{component} replied with no canonical JSON: {}", r.0))),
@@ -1328,7 +1339,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     (reply.str_at(&["outcome"]).unwrap_or("").to_string(), reply.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default())
                 }
                 Run::OutOfFuel => {
-                    record.fuel = fuel;
+                    record.fuel = credit;
+                    record.credit = credit;
                     (BUDGET_EXHAUSTED.to_string(), Map::default())
                 }
                 Run::Trap(e) => return Ok(stop(ran, Some(record), format!("{component} stopped with a trap: {e}"))),
@@ -1423,6 +1435,7 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
             m.push(("component", s(c)));
             m.push(("module", s(d)));
             m.push(("fuel", Value::Int(p.fuel as i64)));
+            m.push(("credit", Value::Int(p.credit as i64)));
         }
         if let Some(e) = &p.effect_module {
             m.push(("effect_module", s(e)));
@@ -1510,7 +1523,7 @@ mod tests {
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
         map(vec![("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
-            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("budget", Value::Int(0))]))])
+            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("base", Value::Int(0)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]))])
     }
 
     fn end(outcome: i64, word: i64) -> Value {
@@ -1568,7 +1581,7 @@ mod tests {
         if let Value::Map(m) = &mut s {
             for (k, v) in m.0.iter_mut() {
                 if k == "handler" {
-                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("budget", Value::Int(1))]);
+                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("base", Value::Int(1)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]);
                 }
             }
         }
