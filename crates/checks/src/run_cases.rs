@@ -17,7 +17,9 @@
 //! `@name.<type>` for it. Then the case's request
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
-//! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
+//! changes. A case's `announces` names, in order, each event its run must announce. A case's
+//! `delivers` names, in order, the outcome of each run the scheduler starts from the case's own events;
+//! the store's changes stay the case's own run's. A case's `gives_each` names, for each field, the values the records a step gives hold,
 //! in order. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
@@ -49,7 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -478,15 +480,30 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
     let sent = strings(case.get("request"), &ids);
     // the case checks its own run; the earlier requests above let the scheduler deliver, so the
-    // state the case starts from holds what their events started
+    // state the case starts from holds what their events started. A case that names `delivers` also
+    // lets the scheduler deliver its own events, and checks the outcome of each run they start
+    let delivers = expect.get("delivers").map(Value::list);
     let (ran, record) = serve_one(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
-    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
+    // the case's changes are its own run's, so the store is read before the scheduler delivers
     let after = records(&state, domain)?;
+    let delivered = match delivers {
+        Some(_) => deliver(snap, host, &places, evidence, fuel, overrides, domain)?,
+        None => Vec::new(),
+    };
+    if let Some(want) = delivers {
+        let got: Vec<&str> = delivered.iter().map(|(d, _)| d.outcome.as_str()).collect();
+        let want: Vec<&str> = want.iter().filter_map(Value::as_str).collect();
+        if got != want {
+            wrong.push(format!("its events start runs that end in [{}], and the case delivers [{}]", got.join(", "), want.join(", ")));
+        }
+    }
+    let after_own = delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
+    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
     let (log, log_text) = log_of(&state, domain)?;
     let _ = std::fs::remove_dir_all(&state);
     let keeps_log = keeps;
     if keeps_log {
-        reached += usize::from(!ran.path.is_empty());
+        reached += usize::from(!ran.path.is_empty()) + after_own;
         if log.len() != reached {
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
@@ -496,7 +513,9 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             wrong.push(format!("the request log holds the content {v:?}"));
         }
         if !ran.path.is_empty() {
-            let last = log.last().cloned().unwrap_or(Value::Map(Map::default()));
+            // the case's own entry comes before the entries of the runs its events started
+            let own = log.len().saturating_sub(after_own + 1);
+            let last = log.get(own).cloned().unwrap_or(Value::Map(Map::default()));
             if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
                 wrong.push("the last log entry names another operation or outcome".into());
             }

@@ -178,15 +178,22 @@ catch it.
 **It owns:**
 
 - **the host:** loading, linking and running a component under fuel;
-- **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
+- **the component checks**, and `run-cases`, which runs every run case of a domain end to end. A
+  case that names `delivers` also checks the runs its own events start. `run-scenario` replays a
+  domain's scenario, counts the runs the scheduler starts, and lets time pass in a step that names
+  `time`;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
 - **the listener** (`crates/runtime/src/listener.rs`): after each request, the platform scheduler
   delivers the domain's events to the operations whose ingress listens for them. A standing policy,
   a row of the domain's constitution, authorizes each such run. Each delivery commits the run's
   records, its log entry, its delivery record and its cursor together. A repeat drops by its delivery
   key, and a run that stops at the platform's bound parks its event, holding the later events about
-  the same record. The `deliver` binary delivers on demand, and is the operator's way to release a
-  parked event;
+  the same record. A join takes its event only while the carried record stands in a state its
+  `when` lists, and any other state settles the delivery as `not_taken`, with no run. The scheduler
+  is the only part that reads the clock. After each request it raises each time event that has come
+  due, in a trail entry of its own, and the listener delivers it to the deadline path that waits for
+  it. A time event whose record has moved on settles as `not_taken`. The `deliver` binary delivers
+  on demand, takes the time with `--now`, and is the operator's way to release a parked event;
 - **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
   records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
   alone. It runs each view, an operation that finds the caller's account, takes no input and only
@@ -239,7 +246,7 @@ crates/
     host/        crate pgc-ri2-host: load, link and run a component under fuel
     mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
-                 binary deliver: the listener on demand, a parked event's release, a repeat delivery
+                 binary deliver: the listener on demand at a given time, a parked event's release, a repeat delivery
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end

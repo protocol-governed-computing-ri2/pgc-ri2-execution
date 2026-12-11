@@ -1,4 +1,4 @@
-//! `deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--release <event_id> | --again <event_id>]`:
+//! `deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--release <event_id> | --again <event_id>]`:
 //! the platform scheduler's listener, on demand (paper 04, section 7).
 //!
 //! - **With no option, it delivers what the domain's trail owes.** Each event goes to every
@@ -7,15 +7,19 @@
 //!   release.
 //! - **`--release <event_id>` is the operator's release of a parked event (E4).** The listener then
 //!   delivers it, and the events about the same record that waited behind it, in order.
+//! - **`--now <time>` gives the scheduler the time** (paper 05, section 2.4). It raises each time
+//!   event due by then before it delivers, so a test needs no waiting. The time is one the trail
+//!   stamps, such as `2026-12-11T09:00:00.000Z`, or `+<seconds>` past the clock. With no `--now`,
+//!   the scheduler reads the clock.
 //! - **`--again <event_id>` delivers an event a second time, as a broker might (E2).** A listener that
 //!   has settled the event drops the repeat by its delivery key, and a delivery record says so.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{deliver, deliver_again, release, Places, Snapshot};
+use pgc_ri2_runtime::{clock_ms, deliver, deliver_again, ms_of, raise_due, release, Places, Snapshot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--release <event_id> | --again <event_id>]";
+const USAGE: &str = "usage: deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--release <event_id> | --again <event_id>]";
 
 fn main() {
     std::process::exit(match go() {
@@ -40,7 +44,7 @@ fn go() -> Result<i32, String> {
             i += 1;
         }
     }
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "release", "again"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "now", "release", "again"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of deliver. {USAGE}"));
     }
     if flags.contains_key("release") && flags.contains_key("again") {
@@ -57,6 +61,14 @@ fn go() -> Result<i32, String> {
         println!("dropped {} repeats of {id}", deliver_again(&snap, &places, &domain, id)?);
         return Ok(0);
     }
+    let now = match flags.get("now") {
+        None => clock_ms(),
+        Some(t) => match t.strip_prefix('+') {
+            Some(secs) => clock_ms() + secs.parse::<i64>().map_err(|e| format!("--now {t}: {e}"))? * 1000,
+            None => ms_of(t).ok_or_else(|| format!("--now {t} is no time such as 2026-12-11T09:00:00.000Z or +3600"))?,
+        },
+    };
+    println!("raised {} time events", raise_due(&snap, &places, &domain, now)?);
     let delivered = match flags.get("release") {
         Some(id) => release(&snap, &host, &places, &evidence, fuel, &HashMap::new(), &domain, id)?,
         None => deliver(&snap, &host, &places, &evidence, fuel, &HashMap::new(), &domain)?,

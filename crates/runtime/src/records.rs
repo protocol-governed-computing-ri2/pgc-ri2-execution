@@ -260,6 +260,17 @@ impl RecordStore {
         out
     }
 
+    /// The lifecycle state a record's envelope holds, or none for a record the store lacks.
+    pub fn state_of(&self, kind: &str, id: &str) -> Option<String> {
+        map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id, "state"])).and_then(Value::as_str).map(String::from)
+    }
+
+    /// Each record of type `kind` with the lifecycle state its envelope holds, in identifier order.
+    pub fn states(&self, kind: &str) -> Vec<(String, String)> {
+        let table = map(&self.data).get("envelopes").and_then(|e| e.get(kind)).map(map).unwrap_or_default();
+        table.0.iter().map(|(id, e)| (id.clone(), e.str_at(&["state"]).unwrap_or("").to_string())).collect()
+    }
+
     /// The record of type `kind` with identifier `id`, as the store holds it now.
     pub fn get(&self, kind: &str, id: &str) -> Option<Value> {
         self.table(kind).get(id).cloned()

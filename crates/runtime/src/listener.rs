@@ -14,11 +14,21 @@
 //!   same record wait behind it. The operator's release delivers them in order.
 //! - **A repeat drops by its delivery key,** the workflow and the `event_id`, and a delivery record
 //!   says so.
+//! - **A join takes an event only when its record stands in a listed state** (paper 05, section 3).
+//!   The listener reads the state from the store at delivery. Any other state settles the delivery
+//!   as `not_taken`, with a delivery record and no run.
+//! - **Time enters only as a time event the scheduler raises** (paper 05, section 2.4). Each deadline
+//!   path waits for records of one type in one state. When a record has stood there for the path's
+//!   seconds, the scheduler adds a time event to the trail, in an entry of its own. Its identity is
+//!   the digest of the record type, the record, the state, the time the record entered the state and
+//!   the seconds, so raising it again adds nothing. The listener delivers it like any event, and
+//!   settles it as `not_taken` when the record has moved on since.
 
 use crate::{command_path, holds, int, list, map, records, s, said, serve_with, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
 use pgc_ri2_host::Component;
 use pgc_ri2_snapshot_format::{digest, Map, Value};
+use crate::{iso_of, ms_of};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
@@ -30,6 +40,13 @@ pub struct Cause {
     /// The ingress's event path: the event, the standing policy that authorizes the run, and how
     /// each input comes from what the event carries.
     pub path: Value,
+}
+
+impl Cause {
+    /// True when a time event starts the run, through a deadline path.
+    pub fn by_time(&self) -> bool {
+        self.event.get("entered_at").is_some()
+    }
 }
 
 /// What a delivery commits beside its run (paper 04, section 7.3).
@@ -78,10 +95,17 @@ pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, intent:
     let constitution = snap.artifacts.get(cn).ok_or_else(|| format!("{rule}: the snapshot holds no {cn}"))?;
     let row = constitution.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
         .find(|r| r.str_at(&["requirement"]) == Some(req)).ok_or_else(|| format!("{rule}: {cn} has no such row"))?;
-    let event = c.path.str_at(&["event"]).unwrap_or("");
-    let (op, on) = (intent.str_at(&["declaration", "intent", "operation"]), snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "event"])));
-    if op.is_none() || row.str_at(&["authorizes", "operation"]) != op || row.str_at(&["authorizes", "on_event"]) != on {
-        return Err(format!("{rule} does not authorize {} on {event}", op.unwrap_or("its operation")));
+    let op = intent.str_at(&["declaration", "intent", "operation"]);
+    let (on, authorized) = if c.by_time() {
+        let record = c.path.str_at(&["record"]).unwrap_or("");
+        (format!("the deadline of {record}"), row.str_at(&["authorizes", "on_deadline", "record"]) == object_of(snap, record)
+            && row.str_at(&["authorizes", "on_deadline", "state"]) == c.path.str_at(&["state"]))
+    } else {
+        let event = c.path.str_at(&["event"]).unwrap_or("");
+        (event.to_string(), row.str_at(&["authorizes", "on_event"]) == snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "event"])))
+    };
+    if op.is_none() || row.str_at(&["authorizes", "operation"]) != op || !authorized {
+        return Err(format!("{rule} does not authorize {} on {on}", op.unwrap_or("its operation")));
     }
     let ok = match row.str_at(&["refuses_when"]) {
         None => true,
@@ -120,10 +144,16 @@ pub(crate) fn map_of(m: &Map, key: &str) -> Map {
 /// so the listener tries again. At the bound the listener parks the event and moves the cursor past
 /// it. The events the cursor passes that wait behind a parked event join that event's holds.
 pub(crate) fn settle_delivery(store: &mut records::RecordStore, d: &Delivery, ran: &Ran, run_id: &str) {
-    let mut part = store.listener();
     let done = ran.failure.is_none();
     let parks = !done && d.attempt >= d.attempts;
-    let outcome = if done { "completed" } else if parks { "parked" } else { "stopped" };
+    settle(store, d, if done { "completed" } else if parks { "parked" } else { "stopped" }, run_id);
+}
+
+/// Stage a delivery's record and move the listener's work on: `completed`, `not_taken`, `parked` or
+/// `stopped`. Each but the last settles the event.
+pub(crate) fn settle(store: &mut records::RecordStore, d: &Delivery, outcome: &str, run_id: &str) {
+    let mut part = store.listener();
+    let (done, parks) = (matches!(outcome, "completed" | "not_taken"), outcome == "parked");
     let mut deliveries = list_of(&part, "deliveries");
     deliveries.push(map(vec![("attempt", Value::Int(d.attempt)), ("event_id", s(&d.event_id)), ("outcome", s(outcome)),
         ("run", s(run_id)), ("workflow", s(&d.workflow))]));
@@ -168,6 +198,8 @@ pub(crate) struct Listener {
     pub(crate) workflow: String,
     pub(crate) public: String,
     pub(crate) path: Value,
+    /// True for a deadline path, which time events reach; false for an event path.
+    pub(crate) deadline: bool,
 }
 
 /// Every listener of a domain, by workflow and then path, from the sealed ingresses.
@@ -178,7 +210,8 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
     for wf in workflows {
         let Some(ingress) = snap.artifacts[wf].str_at(&["declaration", "ingress"]) else { continue };
         let ing = snap.artifacts.get(ingress).ok_or_else(|| format!("the snapshot holds no {ingress}"))?;
-        let paths: Vec<&Value> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|p| p.get("event")).collect();
+        let paths: Vec<(&Value, bool)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
+            .filter_map(|p| p.get("event").map(|e| (e, false)).or_else(|| p.get("deadline").map(|e| (e, true)))).collect();
         if paths.is_empty() {
             continue;
         }
@@ -186,7 +219,7 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
         let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("ingress")) == at)
             .ok_or_else(|| format!("the plan serves no operation through {ingress}"))?;
         let public = snap.name(int(entry.get("operation")))?.to_string();
-        out.extend(paths.into_iter().map(|p| Listener { workflow: wf.clone(), public: public.clone(), path: p.clone() }));
+        out.extend(paths.into_iter().map(|(p, deadline)| Listener { workflow: wf.clone(), public: public.clone(), path: p.clone(), deadline }));
     }
     Ok(out)
 }
@@ -203,8 +236,11 @@ pub(crate) fn listener_settings(snap: &Snapshot) -> Result<(i64, i64), String> {
 }
 
 /// The partition key of an event (paper 04, section 7.1): the identifier of the record its event
-/// names as `subject`, or its own `event_id` when it names none.
+/// names as `subject`, or its own `event_id` when it names none. A time event's key is its record.
 pub(crate) fn key_of(snap: &Snapshot, ev: &Value) -> String {
+    if ev.get("entered_at").is_some() {
+        return ev.str_at(&["record"]).unwrap_or("").to_string();
+    }
     let subject = ev.str_at(&["event"]).and_then(|e| snap.artifacts.get(e)).and_then(|e| e.str_at(&["declaration", "subject"]));
     subject.and_then(|sub| ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(sub)))
         .and_then(|c| c.str_at(&["record"])).or_else(|| ev.str_at(&["event_id"])).unwrap_or("").to_string()
@@ -218,10 +254,16 @@ pub(crate) fn partition_of(key: &str, partitions: i64) -> i64 {
 }
 
 /// The request an event path makes from its event: each input from a record the event carries, as
-/// its identifier, or from one of the fields it carries with it (law T2).
+/// its identifier, or from one of the fields it carries with it (law T2). A deadline path's request
+/// holds the record that waited.
 pub(crate) fn inputs_of(path: &Value, ev: &Value) -> Result<Map, String> {
     let mut request = Map::default();
     for i in path.at(&["inputs"]).map(Value::list).unwrap_or(&[]) {
+        // a deadline path fills each input with the record that waited (law D1)
+        if i.str_at(&["from"]) == Some("record") {
+            request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), s(ev.str_at(&["record"]).unwrap_or("")));
+            continue;
+        }
         let (input, carried) = (i.str_at(&["input"]).unwrap_or(""), i.str_at(&["carried"]).unwrap_or(""));
         let item = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
             .ok_or_else(|| format!("{} carries no {carried}", ev.str_at(&["event"]).unwrap_or("the event")))?;
@@ -234,20 +276,115 @@ pub(crate) fn inputs_of(path: &Value, ev: &Value) -> Result<Map, String> {
     Ok(request)
 }
 
+/// The events one trail entry holds: those its run announced, and the time event the scheduler
+/// raised in an entry of its own.
+pub(crate) fn events_in(entry: &Value) -> Vec<Value> {
+    let mut out = entry.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec();
+    out.extend(entry.get("time_event").cloned());
+    out
+}
+
+/// True when an event reaches a listener's path: an event path takes its event, and a deadline path
+/// the time events of its record type, state and seconds.
+pub(crate) fn reaches(l: &Listener, ev: &Value) -> bool {
+    if l.deadline {
+        ev.get("entered_at").is_some() && ev.str_at(&["record_type"]) == l.path.str_at(&["record"])
+            && ev.str_at(&["state"]) == l.path.str_at(&["state"]) && ev.get("after") == l.path.get("after")
+    } else {
+        ev.get("entered_at").is_none() && ev.str_at(&["event"]) == l.path.str_at(&["event"])
+    }
+}
+
+/// The object type a record type's identity names: the word the store files its records under.
+pub(crate) fn object_of<'a>(snap: &'a Snapshot, record_type: &str) -> Option<&'a str> {
+    snap.artifacts.get(record_type).and_then(|a| a.str_at(&["declaration", "object"]))
+}
+
+/// The time a record entered its present state: the `at` of the last trail entry that changed it.
+pub(crate) fn entered_at(log: &[Value], kind: &str, id: &str) -> Option<String> {
+    log.iter().rev().find(|e| e.at(&["changed"]).map(Value::list).unwrap_or(&[]).iter()
+        .any(|c| c.str_at(&["type"]) == Some(kind) && c.str_at(&["id"]) == Some(id)))
+        .and_then(|e| e.str_at(&["at"])).map(String::from)
+}
+
+/// True when the listener takes a delivery. A join takes its event only while the carried record
+/// stands in one of the states its `when` lists. A deadline takes its time event only while the
+/// record stands in the state it entered at the time the event names. Each reads the store as it
+/// stands at delivery.
+pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value], l: &Listener, ev: &Value) -> Result<bool, String> {
+    if l.deadline {
+        let kind = object_of(snap, l.path.str_at(&["record"]).unwrap_or("")).ok_or("the deadline path names no record type the snapshot holds")?;
+        let id = ev.str_at(&["record"]).unwrap_or("");
+        return Ok(store.state_of(kind, id).as_deref() == ev.str_at(&["state"]) && entered_at(log, kind, id).as_deref() == ev.str_at(&["entered_at"]));
+    }
+    let Some(when) = l.path.get("when") else { return Ok(true) };
+    let carried = when.str_at(&["carried"]).unwrap_or("");
+    let event = ev.str_at(&["event"]).unwrap_or("");
+    let of = snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "carries", carried, "of"]))
+        .ok_or_else(|| format!("{event} declares no {carried} the join waits on"))?;
+    let kind = object_of(snap, of).ok_or_else(|| format!("the snapshot holds no {of}"))?;
+    let id = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
+        .and_then(|c| c.str_at(&["record"])).ok_or_else(|| format!("{event} carries no {carried}"))?;
+    let states: Vec<&str> = when.at(&["in"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+    Ok(store.state_of(kind, id).is_some_and(|st| states.contains(&st.as_str())))
+}
+
+/// A time event: a record of `record_type` has stood in `state` for `after` seconds since
+/// `entered_at`. Its identity is the digest of those five values.
+pub(crate) fn time_event(record_type: &str, record: &str, state: &str, entered_at: &str, after: i64) -> Result<Value, String> {
+    let facts = vec![("after", Value::Int(after)), ("entered_at", s(entered_at)), ("record", s(record)), ("record_type", s(record_type)), ("state", s(state))];
+    let event_id = digest(&pgc_ri2_snapshot_format::canonical_value(&map(facts.clone())).map_err(|r| r.0)?);
+    Ok(map(facts.into_iter().chain([("event_id", s(&event_id))]).collect()))
+}
+
+/// The platform scheduler's clock (paper 05, section 2.4). At `now`, in milliseconds, it raises each
+/// time event that has come due and that the trail does not hold yet, each in a log entry of its own,
+/// committed alone. Only the scheduler reads the clock. Gives the number of events raised.
+pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Result<usize, String> {
+    let ls = listeners(snap, ns)?;
+    let deadlines: Vec<&Listener> = ls.iter().filter(|l| l.deadline).collect();
+    if deadlines.is_empty() {
+        return Ok(0);
+    }
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+    let mut raised: BTreeSet<String> = store.log().iter().filter_map(|e| e.str_at(&["time_event", "event_id"]).map(String::from)).collect();
+    let mut count = 0;
+    for l in deadlines {
+        let record_type = l.path.str_at(&["record"]).unwrap_or("");
+        let kind = object_of(snap, record_type).ok_or_else(|| format!("the snapshot holds no {record_type}"))?;
+        let (state, after) = (l.path.str_at(&["state"]).unwrap_or(""), int(l.path.get("after")));
+        for (id, st) in store.states(kind) {
+            let log = store.log();
+            let Some(entered) = (st == state).then(|| entered_at(&log, kind, &id)).flatten() else { continue };
+            let since = ms_of(&entered).ok_or_else(|| format!("the trail stamps {entered}, which is no time"))?;
+            if since + after * 1000 > now {
+                continue;
+            }
+            let ev = time_event(record_type, &id, state, &entered, after)?;
+            if !raised.insert(ev.str_at(&["event_id"]).unwrap_or("").to_string()) {
+                continue;
+            }
+            store.append_log(map(vec![("at", s(&iso_of(now))), ("time_event", ev)]));
+            store.commit()?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
 /// The next delivery the listener owes, if any: first an event an operator released, then, for each
 /// partition in turn, the first event past the cursor that no delivery has settled. An event whose
 /// key a parked event holds waits, and the next delivery records it among that event's holds.
 pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Value], part: &Map, partitions: i64, attempts: i64) -> Result<Option<(&'a Listener, Value, Delivery)>, String> {
     let deliveries = list_of(part, "deliveries");
     let parked = list_of(part, "parked");
-    let find = |id: &str| log.iter().flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).iter()).find(|ev| ev.str_at(&["event_id"]) == Some(id)).cloned();
+    let find = |id: &str| log.iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(id));
     for l in ls {
-        let event = l.path.str_at(&["event"]).unwrap_or("");
         let of = |id: &str, outcomes: &[&str]| deliveries.iter().filter(|d| d.str_at(&["workflow"]) == Some(l.workflow.as_str()) && d.str_at(&["event_id"]) == Some(id)
             && d.str_at(&["outcome"]).is_some_and(|o| outcomes.contains(&o))).count() as i64;
         let released = list_of(&map_of(part, "retry"), &l.workflow);
         if let Some(id) = released.first().and_then(Value::as_str) {
-            let ev = find(id).ok_or_else(|| format!("the operator released {id}, which the trail does not hold"))?;
+            let ev = find(id).ok_or_else(|| format!("the operator released {id}, which the trail does not hold"))?.clone();
             let key = key_of(snap, &ev);
             return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id.to_string(), partition: partition_of(&key, partitions), key,
                 cursor_to: None, attempt: of(id, &["stopped", "parked"]) + 1, attempts, held: Vec::new() })));
@@ -258,9 +395,9 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Valu
             let cursor = int(cursors.get(&format!("{}#{p}", l.workflow))).max(0) as usize;
             let mut held = Vec::new();
             for (idx, entry) in log.iter().enumerate().skip(cursor) {
-                for ev in entry.at(&["announced"]).map(Value::list).unwrap_or(&[]).iter().filter(|e| e.str_at(&["event"]) == Some(event)) {
-                    let (id, key) = (ev.str_at(&["event_id"]).unwrap_or("").to_string(), key_of(snap, ev));
-                    if partition_of(&key, partitions) != p || of(&id, &["completed", "parked"]) > 0 {
+                for ev in events_in(entry).into_iter().filter(|e| reaches(l, e)) {
+                    let (id, key) = (ev.str_at(&["event_id"]).unwrap_or("").to_string(), key_of(snap, &ev));
+                    if partition_of(&key, partitions) != p || of(&id, &["completed", "not_taken", "parked"]) > 0 {
                         continue;
                     }
                     if parked_keys.contains(key.as_str()) {
@@ -268,7 +405,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Valu
                         continue;
                     }
                     let attempt = of(&id, &["stopped"]) + 1;
-                    return Ok(Some((l, ev.clone(), Delivery { workflow: l.workflow.clone(), event_id: id, partition: p, key,
+                    return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id, partition: p, key,
                         cursor_to: Some(idx as i64 + 1), attempt, attempts, held })));
                 }
             }
@@ -294,6 +431,12 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let (log, part) = (store.log(), store.listener());
         let before = list_of(&part, "deliveries").len();
         let Some((l, ev, d)) = next_delivery(snap, &ls, &log, &part, partitions, attempts)? else { break };
+        if !takes(snap, &store, &log, l, &ev)? {
+            let mut store = store;
+            settle(&mut store, &d, "not_taken", "");
+            store.commit()?;
+            continue;
+        }
         drop(store);
         let request = inputs_of(&l.path, &ev)?;
         let caller = ev.str_at(&["initiating_actor_id"]).unwrap_or("").to_string();
@@ -338,14 +481,14 @@ pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// `event_id`, and a delivery record says so. Gives the number of repeats dropped.
 pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &str) -> Result<usize, String> {
     let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
-    let ev = store.log().iter().flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec()).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
+    let ev = store.log().iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
         .ok_or_else(|| format!("the trail holds no event {event_id}"))?;
     let mut part = store.listener();
     let mut deliveries = list_of(&part, "deliveries");
     let mut dropped = 0;
-    for l in listeners(snap, ns)?.iter().filter(|l| l.path.str_at(&["event"]) == ev.str_at(&["event"])) {
+    for l in listeners(snap, ns)?.iter().filter(|l| reaches(l, &ev)) {
         let settled = deliveries.iter().any(|d| d.str_at(&["workflow"]) == Some(l.workflow.as_str()) && d.str_at(&["event_id"]) == Some(event_id)
-            && matches!(d.str_at(&["outcome"]), Some("completed") | Some("parked")));
+            && matches!(d.str_at(&["outcome"]), Some("completed") | Some("not_taken") | Some("parked")));
         if settled {
             deliveries.push(map(vec![("attempt", Value::Int(0)), ("event_id", s(event_id)), ("outcome", s("repeat_dropped")), ("run", s("")), ("workflow", s(&l.workflow))]));
             dropped += 1;

@@ -49,7 +49,7 @@ pub mod listener;
 pub mod outside;
 pub mod records;
 
-pub use listener::{deliver, deliver_again, release, Cause, Delivery};
+pub use listener::{deliver, deliver_again, raise_due, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
@@ -685,8 +685,35 @@ fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> 
 }
 
 fn now_ms() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
+    iso_of(clock_ms())
+}
+
+/// The platform's clock, in milliseconds since 1970. Only the scheduler and the observational
+/// stamps read it.
+pub fn clock_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+/// A time as the trail stamps it, in milliseconds since 1970, or none for text that is no such time.
+pub fn ms_of(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    if b.len() != 24 || &t[4..5] != "-" || &t[7..8] != "-" || &t[10..11] != "T" || &t[13..14] != ":" || &t[16..17] != ":" || &t[19..20] != "." || &t[23..] != "Z" {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| t.get(r).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
+    let (y, m, d, hh, mm, ss, ms) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?, n(20..23)?);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + hh * 3_600 + mm * 60 + ss) * 1000) + ms)
+}
+
+/// A time in milliseconds since 1970, as the trail stamps it.
+pub fn iso_of(at: i64) -> String {
+    let (secs, ms) = (at.div_euclid(1000), at.rem_euclid(1000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -900,6 +927,8 @@ fn command_path(ingress: &Value) -> Option<&Value> {
 fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str, cause: Option<&Cause>) -> Result<Vec<Value>, String> {
     let from_cause = |key: &str| cause.and_then(|c| c.event.str_at(&[key])).map(String::from);
     let (trigger, causation, initiating, correlation) = match cause {
+        // time has no actor: the scheduler raised the event, which starts a new correlation
+        Some(c) if c.by_time() => ("deadline", from_cause("event_id").unwrap_or_default(), "scheduler".to_string(), from_cause("event_id").unwrap_or_default()),
         Some(_) => ("event", from_cause("event_id").unwrap_or_default(), from_cause("initiating_actor_id").unwrap_or_default(),
                     from_cause("correlation_id").unwrap_or_default()),
         None => ("command", ran.interaction_digest.clone(), actor.to_string(), run_id.to_string()),
@@ -1359,13 +1388,18 @@ pub fn serve_one(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Pa
     serve_with(snap, host, places_at, evidence, public, caller, request, fuel, overrides, None, None)
 }
 
-/// [`serve`], giving the request's run and record, and each delivery the scheduler made after it.
+/// [`serve`], giving the request's run and record, and each delivery the scheduler made after it,
+/// once it has raised the time events due now.
 #[allow(clippy::too_many_arguments)]
 pub fn serve_all(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>)
     -> Result<((Ran, String), Vec<(Ran, String)>), String> {
     let served = serve_with(snap, host, places_at, evidence, public, caller, request, fuel, overrides, None, None)?;
     let ns = served.0.workflow.split("::").next().unwrap_or("").to_string();
-    let delivered = if ns.is_empty() { Vec::new() } else { deliver(snap, host, places_at, evidence, fuel, overrides, &ns)? };
+    // the scheduler raises the time events due now, and the listener delivers them with the rest
+    let delivered = if ns.is_empty() { Vec::new() } else {
+        raise_due(snap, places_at, &ns, clock_ms())?;
+        deliver(snap, host, places_at, evidence, fuel, overrides, &ns)?
+    };
     Ok((served, delivered))
 }
 
@@ -1431,8 +1465,8 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
             ("resulting_state", s(&resulting_state)),
             ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
-            // the path that started the run, and for an event path the event that started it
-            ("trigger", s(if cause.is_some() { "event" } else { "command" })),
+            // the path that started the run, and for an event or deadline path the event that started it
+            ("trigger", s(match cause { Some(c) if c.by_time() => "deadline", Some(_) => "event", None => "command" })),
         ].into_iter()
             .chain(cause.map(|c| ("cause", s(c.event.str_at(&["event_id"]).unwrap_or("")))))
             .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
@@ -1457,7 +1491,7 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::listener::{list_of, next_delivery, Listener};
+    use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
 
     const WF: i64 = 1;
     const STEP_A: i64 = 3;
@@ -1672,7 +1706,7 @@ mod tests {
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
-        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]) }];
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false }];
         let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
             .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
         let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("records.json");
@@ -1711,5 +1745,90 @@ mod tests {
         let outcomes: Vec<String> = list_of(&store.listener(), "deliveries").iter().map(|d| format!("{}:{}", d.str_at(&["event_id"]).unwrap(), d.str_at(&["outcome"]).unwrap())).collect();
         assert_eq!(outcomes, ["e1:parked", "e3:completed", "e1:completed", "e2:completed"]);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_time_reads_back_as_the_trail_stamps_it() {
+        for t in ["1970-01-01T00:00:00.000Z", "2024-02-29T23:59:59.999Z", "2026-12-11T09:30:15.042Z", "2100-03-01T00:00:00.001Z"] {
+            assert_eq!(iso_of(ms_of(t).unwrap()), t);
+        }
+        assert_eq!(ms_of("1970-01-01T00:00:01.000Z"), Some(1000));
+        for bad in ["2026-12-11", "2026-12-11T09:30:15Z", "2026-12-11T09:30:15.04xZ"] {
+            assert_eq!(ms_of(bad), None, "{bad}");
+        }
+    }
+
+    // a store with one thing, in `state`, last changed at `at`
+    fn store_with(dir: &str, state: &str, at: &str) -> (PathBuf, records::RecordStore) {
+        let path = std::env::temp_dir().join(format!("pgc-ri2-{dir}-{}", std::process::id())).join("records.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let envelope = map(vec![("revision", Value::Int(1)), ("snapshot", s("x")), ("state", s(state)),
+            ("written_by", map(vec![("run", s("r")), ("workflow", s("d::DBWF_ACT"))]))]);
+        let data = map(vec![
+            ("envelopes", map(vec![("thing", map(vec![("1", envelope)]))])),
+            ("log", Value::List(vec![map(vec![("at", s(at)), ("changed", Value::List(vec![map(vec![("change", s("created")), ("id", s("1")), ("type", s("thing"))])]))])])),
+            ("next", map(vec![])),
+            ("records", map(vec![("thing", map(vec![("1", map(vec![]))]))])),
+        ]);
+        records::RecordStore::begin(&path, &canonical_value(&data).unwrap()).unwrap();
+        let store = records::RecordStore::open(path.clone()).unwrap();
+        (path, store)
+    }
+
+    fn snap_with_thing() -> Snapshot {
+        let mut snap = snap(map(vec![]));
+        snap.artifacts.insert("d::DPOT_THING".into(), map(vec![("declaration", map(vec![("object", s("thing"))]))]));
+        snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing")),
+            ("carries", map(vec![("thing", map(vec![("of", s("d::DPOT_THING"))]))]))]))]));
+        snap
+    }
+
+    // a join takes its event only while the carried record stands in a state its `when` lists, and
+    // a delivery it does not take settles as not_taken and moves the cursor on
+    #[test]
+    fn a_join_takes_its_event_only_in_a_listed_state() {
+        let snap = snap_with_thing();
+        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: false,
+            path: map(vec![("event", s("d::DBEV_CHANGED")), ("when", map(vec![("carried", s("thing")),
+                ("in", Value::List(states.iter().map(|x| s(x)).collect()))]))]) };
+        let (path, mut store) = store_with("join", "paid", "2026-12-11T09:00:00.000Z");
+        let log = vec![map(vec![("announced", Value::List(vec![event_about("e1", "1")]))])];
+        assert!(!takes(&snap, &store, &log, &join(&["ready"]), &event_about("e1", "1")).unwrap());
+        assert!(takes(&snap, &store, &log, &join(&["paid", "ready"]), &event_about("e1", "1")).unwrap());
+        assert!(!takes(&snap, &store, &log, &join(&["paid"]), &event_about("e1", "2")).unwrap(), "a record the store lacks stands in no state");
+
+        let ls = vec![join(&["ready"])];
+        let d = next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d).unwrap();
+        settle(&mut store, &d, "not_taken", "");
+        assert!(next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().is_none(), "a delivery not taken is settled");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // a time event reaches only the deadline path of its record type, state and seconds; its identity
+    // is its facts, and the listener takes it only while the record stands where it waited
+    #[test]
+    fn a_deadline_takes_its_time_event_only_while_the_record_waits() {
+        let snap = snap_with_thing();
+        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: true,
+            path: map(vec![("record", s("d::DPOT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
+        let at = "2026-12-11T09:00:00.000Z";
+        let ev = time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap();
+        assert_eq!(ev, time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap(), "the same facts give the same event");
+        assert_ne!(ev.str_at(&["event_id"]), time_event("d::DPOT_THING", "1", "placed", "2026-12-11T09:00:00.001Z", 60).unwrap().str_at(&["event_id"]));
+        let log = vec![map(vec![("at", s(at)), ("time_event", ev.clone())])];
+        let (path, store) = store_with("deadline", "placed", at);
+        let own = store.log();
+        assert!(next_delivery(&snap, &[deadline(30)], &log, &store.listener(), 1, 1).unwrap().is_none(), "another deadline's seconds");
+        assert!(next_delivery(&snap, &[deadline(60)], &log, &store.listener(), 1, 1).unwrap().is_some());
+        assert!(takes(&snap, &store, &own, &deadline(60), &ev).unwrap());
+        // the record moved on, or left the state and came back later: the deadline changes nothing
+        let (moved_at, moved) = store_with("deadline-moved", "paid", at);
+        assert!(!takes(&snap, &moved, &moved.log(), &deadline(60), &ev).unwrap());
+        let (again_at, again) = store_with("deadline-again", "placed", "2026-12-11T10:00:00.000Z");
+        assert!(!takes(&snap, &again, &again.log(), &deadline(60), &ev).unwrap());
+        for p in [path, moved_at, again_at] {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
     }
 }
