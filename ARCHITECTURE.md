@@ -180,6 +180,13 @@ catch it.
 - **the host:** loading, linking and running a component under fuel;
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
+- **the listener** (`crates/runtime/src/listener.rs`): after each request, the platform scheduler
+  delivers the domain's events to the operations whose ingress listens for them. A standing policy,
+  a row of the domain's constitution, authorizes each such run. Each delivery commits the run's
+  records, its log entry, its delivery record and its cursor together. A repeat drops by its delivery
+  key, and a run that stops at the platform's bound parks its event, holding the later events about
+  the same record. The `deliver` binary delivers on demand, and is the operator's way to release a
+  parked event;
 - **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
   records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
   alone. It runs each view, an operation that finds the caller's account, takes no input and only
@@ -192,7 +199,9 @@ catch it.
 - **loads a component from outside the snapshot.** It loads each component from its component leaf, and
   checks it against the digest its binding names.
 - **lets a component touch the world directly.** Only the platform's effect component writes.
-- **runs without a record.** A refusal, a closure failure and a success each write one.
+- **runs without a record.** A refusal, a closure failure and a success each write one. A run an
+  event started names that event as its `cause`.
+- **lets an event authorize a run.** Only the standing policy its event path names does.
 - **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
   but itself.
 
@@ -229,7 +238,8 @@ door. Try the name `someone else`, and the ingress refuses it by its own rule, w
 crates/
     host/        crate pgc-ri2-host: load, link and run a component under fuel
     mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
-    runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
+    runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
+                 binary deliver: the listener on demand, a parked event's release, a repeat delivery
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end
