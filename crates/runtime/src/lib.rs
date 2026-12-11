@@ -502,6 +502,11 @@ impl Snapshot {
                         if !module.is_empty() && !is_digest(module) {
                             return Err(format!("{sat} names a component that is no digest"));
                         }
+                        // a bound component runs on its binding's budget (B1), and an unbound one has none
+                        let budget = num(handler, "budget", &sat)?;
+                        if module.is_empty() != (budget == 0) || budget < 0 {
+                            return Err(format!("{sat} gives its component a budget of {budget}, and a bound component needs at least one unit of fuel"));
+                        }
                         if let Some(effect) = handler.get("effect") {
                             identity(num(effect, "capability", &sat)?, &sat)?;
                             if !effect.str_at(&["module"]).is_some_and(is_digest) {
@@ -878,6 +883,51 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
     Ok(asks)
 }
 
+/// Each event the run announced, inside the envelope the platform declares in its evidence policy
+/// (paper 04, section 4). Each carried record keeps the fields its event names, as they stand at
+/// commit. `trigger` is `command`, so the request causes the event and the run correlates it.
+fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    for a in &ran.announced {
+        let event = a.str_at(&["event"]).unwrap_or("").to_string();
+        let declared = snap.artifacts.get(&event).ok_or_else(|| format!("the snapshot holds no {event}"))?;
+        let mut carries = Vec::new();
+        for c in a.at(&["carries"]).map(Value::list).unwrap_or(&[]) {
+            let (record, state) = (c.str_at(&["record"]).unwrap_or(""), c.str_at(&["state"]).unwrap_or(""));
+            let with: Vec<&str> = declared.at(&["declaration", "carries", state, "with"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+            let mut item = vec![("record", s(record)), ("state", s(state))];
+            if !with.is_empty() {
+                let fields = store.get(state, record).ok_or_else(|| format!("{event} carries {state} {record}, which the store does not hold at commit"))?;
+                let mut kept = Vec::new();
+                for f in with {
+                    let v = fields.get(f).cloned().ok_or_else(|| format!("{event} carries the field {f} of {state} {record}, which the record does not hold"))?;
+                    kept.push((f, v));
+                }
+                item.push(("fields", map(kept)));
+            }
+            carries.push(map(item));
+        }
+        let carries = Value::List(carries);
+        let content = digest(&canonical_value(&carries).map_err(|r| r.0)?);
+        let event_id = digest(&canonical_value(&map(vec![("event", s(&event)), ("run", s(run_id))])).map_err(|r| r.0)?);
+        out.push(map(vec![
+            ("event_id", s(&event_id)),
+            ("event", s(&event)),
+            ("occurred_at", s(at)),
+            ("workflow", s(&ran.workflow)),
+            ("run", s(run_id)),
+            ("snapshot", s(&snap.identity)),
+            ("trigger", s("command")),
+            ("causation_id", s(&ran.interaction_digest)),
+            ("initiating_actor_id", s(actor)),
+            ("correlation_id", s(run_id)),
+            ("content_digest", s(&content)),
+            ("carries", carries),
+        ]));
+    }
+    Ok(out)
+}
+
 /// Run one request through the plan, then settle its store: a run that ends in a declared outcome
 /// keeps its changes, and any other run discards them. When the domain keeps a request log and the
 /// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
@@ -908,6 +958,11 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         return Ok(ran);
     };
     let mut sc = scope.borrow_mut();
+    // the run's identity: its request, the domain's chain head before it, and the snapshot. A replay
+    // of the run from the same state gives the same identity, and the next run a new one
+    let previous = std::fs::read_to_string(chain_head(&places_at.data, &ns)).map(|t| t.trim().to_string()).ok();
+    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("snapshot", s(&snap.identity))]
+        .into_iter().chain(previous.map(|p| ("previous", s(&p)))).collect())).map_err(|r| r.0)?);
     // a faulty component may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
     if ran.failure.is_none() && ran.refused_by.is_none() {
@@ -925,11 +980,17 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         let state_of = |kind: &str| affects.iter()
             .find(|a| a.str_at(&["target"]).and_then(|t| t.split_once("::")).and_then(|(_, n)| n.split_once('_')).is_some_and(|(_, n)| n.eq_ignore_ascii_case(kind)))
             .and_then(|a| a.str_at(&["to"])).map(String::from);
-        sc.store.stamp(&ran.workflow, &ran.interaction_digest, &snap.identity, state_of);
+        sc.store.stamp(&ran.workflow, &run_id, &snap.identity, state_of);
     }
     if reached && log {
+        let at = now_ms();
+        let actor = match &sc.account_id {
+            Some(account) => account.clone(),
+            None => captured_input("caller", &s(caller))?,
+        };
+        let enveloped = envelope(snap, &ran, &sc.store, &run_id, &at, &actor)?;
         let mut entry = vec![
-            ("at", s(&now_ms())),
+            ("at", s(&at)),
             ("changed", Value::List(sc.store.changes())),
             ("decisions", Value::List(ran.rules.iter().map(|(r, ok)| map(vec![("holds", Value::Bool(*ok)), ("rule", s(r))])).collect())),
             ("operation", s(public)),
@@ -938,8 +999,8 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             ("result_class", s(&ran.result_class)),
         ];
         // the events the run announced, so the log's announcing entries are the domain's event ledger
-        if !ran.announced.is_empty() {
-            entry.insert(0, ("announced", Value::List(ran.announced.clone())));
+        if !enveloped.is_empty() {
+            entry.insert(0, ("announced", Value::List(enveloped)));
         }
         match &sc.account_id {
             Some(account) => entry.push(("account", s(account))),
@@ -1120,6 +1181,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no component for it (3d §6)")));
             }
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
+            // the step runs on its binding's budget (B1); the node's fuel is only a ceiling over it
+            let budget = int(handler.get("budget")) as u64;
+            if budget > fuel {
+                return Ok(stop(ran, Some(record), format!("{component} has a budget of {budget} fuel, above this node's ceiling of {fuel}")));
+            }
+            let fuel = budget;
             let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
                 None => match module(host, snap, &component, &bound) {
@@ -1338,7 +1405,7 @@ mod tests {
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
         map(vec![("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
-            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s(""))]))])
+            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("budget", Value::Int(0))]))])
     }
 
     fn end(outcome: i64, word: i64) -> Value {
@@ -1396,7 +1463,7 @@ mod tests {
         if let Value::Map(m) = &mut s {
             for (k, v) in m.0.iter_mut() {
                 if k == "handler" {
-                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest"))]);
+                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("budget", Value::Int(1))]);
                 }
             }
         }

@@ -335,7 +335,10 @@ fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
         Ok(bytes) => {
             let v = from_canonical(&bytes).map_err(|r| r.0)?;
             let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
-            Ok((log, String::from_utf8_lossy(&canonical(&Value::List(v.get("log").map(Value::list).unwrap_or(&[]).to_vec())).map_err(|r| r.0)?).into_owned()))
+            // a carried field is the one value an entry may hold, since its event declares it and a
+            // ledger law keeps personal data out of it (paper 04, section 4); the text leaves it out
+            let bare: Vec<Value> = log.iter().map(without_carried_fields).collect();
+            Ok((log, String::from_utf8_lossy(&canonical(&Value::List(bare)).map_err(|r| r.0)?).into_owned()))
         }
         Err(_) => Ok((Vec::new(), String::new())),
     }
@@ -506,8 +509,11 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
                 wrong.push(format!("the log entry names changes {named:?}, and the store shows {done:?}"));
             }
             // the entry keeps the events the run announced, so the log is the domain's event ledger
-            let logged = last.get("announced").map(Value::list).unwrap_or(&[]).to_vec();
-            if logged != ran.announced {
+            // each logged event wraps the run's event in the platform's envelope; the event and the
+            // records it carries must match, and check_envelopes.py holds the envelope itself
+            let logged: Vec<(String, Vec<(String, String)>)> = last.get("announced").map(Value::list).unwrap_or(&[]).iter().map(event_of).collect();
+            let announced: Vec<(String, Vec<(String, String)>)> = ran.announced.iter().map(event_of).collect();
+            if logged != announced {
                 wrong.push(format!("the log entry names the events {logged:?}, and the run announced {:?}", ran.announced));
             }
         }
@@ -616,4 +622,33 @@ fn now_utc() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
+}
+
+/// An announced event as its identity and each record it carries, by state and identifier.
+fn event_of(e: &Value) -> (String, Vec<(String, String)>) {
+    let carried = e.get("carries").map(Value::list).unwrap_or(&[]).iter()
+        .map(|c| (c.str_at(&["state"]).unwrap_or("").to_string(), c.str_at(&["record"]).unwrap_or("").to_string())).collect();
+    (e.str_at(&["event"]).unwrap_or("").to_string(), carried)
+}
+
+/// A log entry with the field values its announced events carry left out.
+fn without_carried_fields(entry: &Value) -> Value {
+    let Some(m) = entry.as_map() else { return entry.clone() };
+    let mut out = m.clone();
+    if let Some(events) = m.get("announced").and_then(Value::as_list) {
+        let events = events.iter().map(|e| {
+            let Some(em) = e.as_map() else { return e.clone() };
+            let mut em = em.clone();
+            if let Some(carries) = em.get("carries").and_then(Value::as_list) {
+                let carries = carries.iter().map(|c| match c.as_map() {
+                    Some(cm) => { let mut cm = cm.clone(); cm.0.retain(|(k, _)| k != "fields"); Value::Map(cm) }
+                    None => c.clone(),
+                }).collect();
+                em.insert("carries".into(), Value::List(carries));
+            }
+            Value::Map(em)
+        }).collect();
+        out.insert("announced".into(), Value::List(events));
+    }
+    Value::Map(out)
 }
