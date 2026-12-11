@@ -1,7 +1,7 @@
 //! A domain's record store (M6, plan §2 B). One file per domain holds every record the domain keeps,
 //! by type and identifier, as canonical JSON:
 //!
-//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
 //! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
@@ -207,6 +207,28 @@ impl RecordStore {
         let mut log = data.get("log").and_then(|l| l.as_list().map(<[Value]>::to_vec)).unwrap_or_default();
         log.push(entry);
         data.insert("log".into(), Value::List(log));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
+    /// The store's request log, oldest first: the domain's activity trail, whose entries hold the
+    /// events each run announced.
+    pub fn log(&self) -> Vec<Value> {
+        map(&self.data).get("log").map(|l| l.list().to_vec()).unwrap_or_default()
+    }
+
+    /// The listener's own part of the store (paper 04, section 7): `cursors`, by workflow and
+    /// partition; `deliveries`, one per attempt; `parked`, each with the events it holds; and `retry`,
+    /// the events an operator released, by workflow, in order. A component never reaches it.
+    pub fn listener(&self) -> Map {
+        map(&self.data).get("listener").map(map).unwrap_or_default()
+    }
+
+    /// Stage the listener's part. It commits with the store's other writes, so a run started by an
+    /// event commits its records, its log entry, its delivery record and its cursor together.
+    pub fn set_listener(&mut self, part: Map) {
+        let mut data = map(&self.data);
+        data.insert("listener".into(), Value::Map(part));
         self.data = Value::Map(data);
         self.staged = true;
     }

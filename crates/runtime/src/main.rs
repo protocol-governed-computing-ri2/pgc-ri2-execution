@@ -1,8 +1,9 @@
 //! `run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [<input>=<value>...]`:
-//! reconcile any intent without a receipt, run one request, and print what it gave.
+//! reconcile any intent without a receipt, run one request, and print what it gave, and each
+//! delivery the platform scheduler made after it.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{reconcile, serve, Places, Snapshot};
+use pgc_ri2_runtime::{reconcile, serve_all, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -46,7 +47,17 @@ fn go() -> Result<i32, String> {
     for id in reconcile(&snap, &places.data)? {
         println!("reconciled intent {id}");
     }
-    let (ran, record) = serve(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &flag("caller")?, &request, fuel, &HashMap::new())?;
+    let ((ran, record), delivered) = serve_all(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &flag("caller")?, &request, fuel, &HashMap::new())?;
+    print_run(&ran, &record);
+    for (ran, record) in &delivered {
+        println!("delivered an event to {}", ran.workflow);
+        print_run(ran, record);
+    }
+    Ok(0)
+}
+
+/// What one run gave, and its record.
+fn print_run(ran: &Ran, record: &str) {
     println!("{}: {} ({})", ran.operation, ran.outcome, ran.result_class);
     if let (Some(rule), Some(says)) = (&ran.refused_by, &ran.says) {
         println!("refused by {rule}: {says}");
@@ -63,7 +74,6 @@ fn go() -> Result<i32, String> {
         }
     }
     println!("record {record}");
-    Ok(0)
 }
 
 fn show(v: &Value) -> String {

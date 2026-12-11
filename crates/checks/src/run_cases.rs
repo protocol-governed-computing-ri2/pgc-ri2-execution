@@ -49,7 +49,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{captured_input, reconcile, serve, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -476,7 +476,9 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let before = records(&state, domain)?;
     let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
     let sent = strings(case.get("request"), &ids);
-    let (ran, record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
+    // the case checks its own run; the earlier requests above let the scheduler deliver, so the
+    // state the case starts from holds what their events started
+    let (ran, record) = serve_one(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
     wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
     let after = records(&state, domain)?;
     let (log, log_text) = log_of(&state, domain)?;
