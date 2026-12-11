@@ -49,7 +49,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, reconcile, serve, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{captured_input, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -453,9 +453,10 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
         let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
         let sent = strings(g.get("request"), &ids);
-        let (ran, given_record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
+        let ((ran, given_record), delivered) = serve_all(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
         wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
-        reached += usize::from(!ran.path.is_empty());
+        // each run an earlier request's event started also reached the domain's log
+        reached += usize::from(!ran.path.is_empty()) + delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
         let want = g.str_at(&["expect"]).unwrap_or("");
         if ran.outcome != want {
             wrong.push(format!("earlier request {} ({public} by {caller}) ends in {}, and expects {want}", i + 1, ran.outcome));
