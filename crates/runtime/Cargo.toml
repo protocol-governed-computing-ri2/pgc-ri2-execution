@@ -9,6 +9,10 @@ publish = false
 name = "run"
 path = "src/main.rs"
 
+[[bin]]
+name = "deliver"
+path = "src/deliver.rs"
+
 [dependencies]
 # Declared need: the host that runs each bound module under fuel, and side effects through the platform.
 pgc-ri2-host = { path = "../host" }

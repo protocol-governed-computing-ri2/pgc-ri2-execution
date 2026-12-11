@@ -74,6 +74,11 @@ Every component is a core WebAssembly module with one interface: it exports `mem
 `run`, and takes and gives canonical JSON. The host runs it in the `wasmi` interpreter, with fuel
 metering and deterministic arithmetic, on a fresh instance each time.
 
+**A run earns its fuel from the data it is handed** (B1). Its binding declares `base`, `per_record`
+and `per_byte`. The runtime starts the run with `base` plus `per_byte` for each byte of its request.
+The host adds `per_record` for each record and `per_byte` for each byte each store reply hands back.
+The node's ceiling caps the total, and the run record keeps each step's fuel and credit.
+
 **A side effect reaches the world only through the platform.** The host links one function into a
 domain side effect: the one its step's door serves. `pgc.mutate_external` runs the platform's effect
 component, which writes an intent, hands the entry to the bound place and writes a receipt.
@@ -165,7 +170,7 @@ record:
 |---|---|
 | interface | The component exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
 | imports | The component imports only what its declaration names |
-| budget | Every run replies before its fuel runs out |
+| budget | Every run replies before its fuel runs out. Each input set also runs handed each listed record eight times, with each input eight times as long, and with each text the store hands back eight times as long. The record keeps each run's fuel, records and bytes, from which the build works out the binding's costs |
 | determinism | Two runs on one request give identical bytes |
 | cases | Every run gives the outcome its case or input set expects |
 | identity | The record names the component by digest, a planted component differs from it, and the effect component is the one the platform binds |
@@ -178,8 +183,22 @@ catch it.
 **It owns:**
 
 - **the host:** loading, linking and running a component under fuel;
-- **the component checks**, and `run-cases`, which runs every run case of a domain end to end;
+- **the component checks**, and `run-cases`, which runs every run case of a domain end to end. A
+  case that names `delivers` also checks the runs its own events start. `run-scenario` replays a
+  domain's scenario, counts the runs the scheduler starts, and lets time pass in a step that names
+  `time`;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
+- **the listener** (`crates/runtime/src/listener.rs`): after each request, the platform scheduler
+  delivers the domain's events to the operations whose ingress listens for them. A standing policy,
+  a row of the domain's constitution, authorizes each such run. Each delivery commits the run's
+  records, its log entry, its delivery record and its cursor together. A repeat drops by its delivery
+  key, and a run that stops at the platform's bound parks its event, holding the later events about
+  the same record. A join takes its event only while the carried record stands in a state its
+  `when` lists, and any other state settles the delivery as `not_taken`, with no run. The scheduler
+  is the only part that reads the clock. After each request it raises each time event that has come
+  due, in a trail entry of its own, and the listener delivers it to the deadline path that waits for
+  it. A time event whose record has moved on settles as `not_taken`. The `deliver` binary delivers
+  on demand, takes the time with `--now`, and is the operator's way to release a parked event;
 - **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
   records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
   alone. It runs each view, an operation that finds the caller's account, takes no input and only
@@ -192,7 +211,9 @@ catch it.
 - **loads a component from outside the snapshot.** It loads each component from its component leaf, and
   checks it against the digest its binding names.
 - **lets a component touch the world directly.** Only the platform's effect component writes.
-- **runs without a record.** A refusal, a closure failure and a success each write one.
+- **runs without a record.** A refusal, a closure failure and a success each write one. A run an
+  event started names that event as its `cause`.
+- **lets an event authorize a run.** Only the standing policy its event path names does.
 - **answers another site.** The web edge refuses a request whose `Host` or `Origin` names anything
   but itself.
 
@@ -229,7 +250,8 @@ door. Try the name `someone else`, and the ingress refuses it by its own rule, w
 crates/
     host/        crate pgc-ri2-host: load, link and run a component under fuel
     mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
-    runtime/     crate pgc-ri2-runtime, binary run: one request through the plan
+    runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
+                 binary deliver: the listener on demand at a given time, a parked event's release, a repeat delivery
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end

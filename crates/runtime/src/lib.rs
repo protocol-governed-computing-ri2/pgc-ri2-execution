@@ -45,8 +45,12 @@
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
 pub mod address;
+pub mod listener;
 pub mod outside;
 pub mod records;
+
+pub use listener::{deliver, deliver_again, raise_due, release, Cause, Delivery};
+use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
 use pgc_ri2_host::{secret_from_hex, Component, Door, Effects, Host, Keyed, Run, Target};
@@ -154,6 +158,8 @@ pub struct Step {
     pub effect_module: Option<String>,
     pub outcome: String,
     pub fuel: u64,
+    /// The fuel the step earned: its base, its request's bytes and the records it read (B1).
+    pub credit: u64,
     pub outputs: Map,
     /// Why the run stopped at this step, for a closure failure.
     pub stopped: Option<String>,
@@ -502,6 +508,11 @@ impl Snapshot {
                         if !module.is_empty() && !is_digest(module) {
                             return Err(format!("{sat} names a component that is no digest"));
                         }
+                        // a bound component earns its fuel from a base and two rates (B1), and an unbound one has none
+                        let (base, per_record, per_byte) = (num(handler, "base", &sat)?, num(handler, "per_record", &sat)?, num(handler, "per_byte", &sat)?);
+                        if module.is_empty() != (base == 0) || base < 0 || per_record < 0 || per_byte < 0 {
+                            return Err(format!("{sat} gives its component a base of {base} and rates of {per_record} and {per_byte}, and a bound component needs a base of at least one and no rate below none"));
+                        }
                         if let Some(effect) = handler.get("effect") {
                             identity(num(effect, "capability", &sat)?, &sat)?;
                             if !effect.str_at(&["module"]).is_some_and(is_digest) {
@@ -549,20 +560,20 @@ impl Snapshot {
             if auth != 0 && auth != ingress {
                 return Err("an operation takes its authorization from another ingress".into());
             }
-            if auth != 0 && self.artifact(auth)?.str_at(&["declaration", "authorization", "when"]).is_none() {
+            if auth != 0 && command_path(self.artifact(auth)?).and_then(|c| c.str_at(&["authorization", "when"])).is_none() {
                 return Err(format!("{} declares no authorization rule", self.name(auth)?));
             }
             if auth != 0 {
                 let a = self.artifact(auth)?;
-                let on = a.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]);
-                if let Some(account) = a.at(&["declaration", "authorization", "account"]) {
+                let on = command_path(a).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]);
+                if let Some(account) = command_path(a).and_then(|c| c.at(&["authorization", "account"])) {
                     self.object_type(account.str_at(&["object_type"]).ok_or("an account names no object type")?)?;
                     if !matches!(account.str_at(&["if_none"]), Some("refuse" | "admit")) || account.str_at(&["field"]).is_none() {
                         return Err(format!("{} names an account with no field, or no if_none of refuse or admit", self.name(auth)?));
                     }
                 }
                 if !on.is_empty() {
-                    if a.at(&["declaration", "authorization", "account"]).is_none() {
+                    if command_path(a).and_then(|c| c.at(&["authorization", "account"])).is_none() {
                         return Err(format!("{} checks records, and names no account", self.name(auth)?));
                     }
                     for r in on {
@@ -588,13 +599,13 @@ impl Snapshot {
             let (Ok(operation), Some(w)) = (self.name(int(o.get("operation"))), self.workflows().iter().find(|w| int(w.get("workflow")) == int(o.get("workflow")))) else { continue };
             let ingress = self.artifact(int(o.get("ingress"))).ok();
             let inputs = list(w, "inputs").iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
-                let hint = ingress.and_then(|g| g.at(&["declaration", "normalization"])).map(Value::list).unwrap_or(&[]).iter()
+                let hint = ingress.and_then(command_path).and_then(|c| c.at(&["normalization"])).map(Value::list).unwrap_or(&[]).iter()
                     .find(|n| n.str_at(&["input"]) == Some(name)).and_then(|n| n.str_at(&["from"])).unwrap_or("").to_string();
                 (name.to_string(), hint)
             }).collect();
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
-            let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
+            let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| command_path(a).and_then(|c| c.at(&["authorization", "account"])).is_some());
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.iter().all(|(_, c)| *c == "read"));
             let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
                 .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
@@ -676,8 +687,35 @@ fn module(host: &Host, snap: &Snapshot, component: &str, digest_named: &str) -> 
 }
 
 fn now_ms() -> String {
-    let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-    let (secs, ms) = (d.as_secs() as i64, d.subsec_millis());
+    iso_of(clock_ms())
+}
+
+/// The platform's clock, in milliseconds since 1970. Only the scheduler and the observational
+/// stamps read it.
+pub fn clock_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64
+}
+
+/// A time as the trail stamps it, in milliseconds since 1970, or none for text that is no such time.
+pub fn ms_of(t: &str) -> Option<i64> {
+    let b = t.as_bytes();
+    if b.len() != 24 || &t[4..5] != "-" || &t[7..8] != "-" || &t[10..11] != "T" || &t[13..14] != ":" || &t[16..17] != ":" || &t[19..20] != "." || &t[23..] != "Z" {
+        return None;
+    }
+    let n = |r: std::ops::Range<usize>| t.get(r).filter(|x| x.bytes().all(|c| c.is_ascii_digit())).and_then(|x| x.parse::<i64>().ok());
+    let (y, m, d, hh, mm, ss, ms) = (n(0..4)?, n(5..7)?, n(8..10)?, n(11..13)?, n(14..16)?, n(17..19)?, n(20..23)?);
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(((days * 86_400 + hh * 3_600 + mm * 60 + ss) * 1000) + ms)
+}
+
+/// A time in milliseconds since 1970, as the trail stamps it.
+pub fn iso_of(at: i64) -> String {
+    let (secs, ms) = (at.div_euclid(1000), at.rem_euclid(1000));
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -837,7 +875,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str
     let ns = workflow.split("::").next().unwrap_or("");
     let mut store = records::RecordStore::open(path)?;
     store.secret = secret;
-    let account = match decl.and_then(|d| d.at(&["declaration", "authorization", "account"])) {
+    let account = match decl.and_then(|d| command_path(d).and_then(|c| c.at(&["authorization", "account"]))) {
         Some(a) => {
             let (object, _) = snap.object_type(a.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
             Some((object, a.str_at(&["field"]).ok_or("the account names no field")?.to_string()))
@@ -853,7 +891,7 @@ fn owns_every_record(snap: &Snapshot, decl: &Value, scope: &records::Scope, requ
     if scope.account_id.is_none() {
         return Ok(false);
     }
-    for r in decl.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]) {
+    for r in command_path(decl).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]) {
         let input = r.str_at(&["input"]).ok_or("an on_record entry names no input")?;
         let (object, _) = snap.object_type(r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?)?;
         let Some(id) = request.get(input).and_then(Value::as_str) else { return Ok(false) };
@@ -878,6 +916,66 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
     Ok(asks)
 }
 
+/// The command path of an ingress: the one path that holds `command` (T1). It holds the public
+/// name, the authorization and the normalization of the entries a caller sends.
+fn command_path(ingress: &Value) -> Option<&Value> {
+    ingress.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command"))
+}
+
+/// Each event the run announced, inside the envelope the platform declares in its evidence policy
+/// (paper 04, section 4). Each carried record keeps the fields its event names, as they stand at
+/// commit. A request causes the event of a run it starts, and the run correlates it. An event that
+/// starts a run causes that run's event, which keeps the first event's actor and correlation.
+fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str, cause: Option<&Cause>) -> Result<Vec<Value>, String> {
+    let from_cause = |key: &str| cause.and_then(|c| c.event.str_at(&[key])).map(String::from);
+    let (trigger, causation, initiating, correlation) = match cause {
+        // time has no actor: the scheduler raised the event, which starts a new correlation
+        Some(c) if c.by_time() => ("deadline", from_cause("event_id").unwrap_or_default(), "scheduler".to_string(), from_cause("event_id").unwrap_or_default()),
+        Some(_) => ("event", from_cause("event_id").unwrap_or_default(), from_cause("initiating_actor_id").unwrap_or_default(),
+                    from_cause("correlation_id").unwrap_or_default()),
+        None => ("command", ran.interaction_digest.clone(), actor.to_string(), run_id.to_string()),
+    };
+    let mut out = Vec::new();
+    for a in &ran.announced {
+        let event = a.str_at(&["event"]).unwrap_or("").to_string();
+        let declared = snap.artifacts.get(&event).ok_or_else(|| format!("the snapshot holds no {event}"))?;
+        let mut carries = Vec::new();
+        for c in a.at(&["carries"]).map(Value::list).unwrap_or(&[]) {
+            let (record, state) = (c.str_at(&["record"]).unwrap_or(""), c.str_at(&["state"]).unwrap_or(""));
+            let with: Vec<&str> = declared.at(&["declaration", "carries", state, "with"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+            let mut item = vec![("record", s(record)), ("state", s(state))];
+            if !with.is_empty() {
+                let fields = store.get(state, record).ok_or_else(|| format!("{event} carries {state} {record}, which the store does not hold at commit"))?;
+                let mut kept = Vec::new();
+                for f in with {
+                    let v = fields.get(f).cloned().ok_or_else(|| format!("{event} carries the field {f} of {state} {record}, which the record does not hold"))?;
+                    kept.push((f, v));
+                }
+                item.push(("fields", map(kept)));
+            }
+            carries.push(map(item));
+        }
+        let carries = Value::List(carries);
+        let content = digest(&canonical_value(&carries).map_err(|r| r.0)?);
+        let event_id = digest(&canonical_value(&map(vec![("event", s(&event)), ("run", s(run_id))])).map_err(|r| r.0)?);
+        out.push(map(vec![
+            ("event_id", s(&event_id)),
+            ("event", s(&event)),
+            ("occurred_at", s(at)),
+            ("workflow", s(&ran.workflow)),
+            ("run", s(run_id)),
+            ("snapshot", s(&snap.identity)),
+            ("trigger", s(trigger)),
+            ("causation_id", s(&causation)),
+            ("initiating_actor_id", s(&initiating)),
+            ("correlation_id", s(&correlation)),
+            ("content_digest", s(&content)),
+            ("carries", carries),
+        ]));
+    }
+    Ok(out)
+}
+
 /// Run one request through the plan, then settle its store: a run that ends in a declared outcome
 /// keeps its changes, and any other run discards them. When the domain keeps a request log and the
 /// run reached the domain, one entry joins the same commit (C-5, C13). The entry names the caller's
@@ -885,8 +983,16 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
 /// events the run announced, if any, and the request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
+    run_with(snap, host, places_at, public, caller, request, fuel, overrides, None, None)
+}
+
+/// [`run`], for a request or for an event. A run an event starts commits its delivery record and
+/// its cursor with its records and its log entry, whatever its outcome (paper 04, section 7.3).
+#[allow(clippy::too_many_arguments)]
+fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
+    cause: Option<&Cause>, delivery: Option<&Delivery>) -> Result<Ran, String> {
     let slot = RefCell::new(None);
-    let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot)?;
+    let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot, cause)?;
     let ns = ran.workflow.split("::").next().unwrap_or("").to_string();
     let reached = !ran.path.is_empty();
     let log = match keeps_request_log(snap, &ns) {
@@ -894,7 +1000,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         Err(e) => return Ok(stop(ran, None, e)),
     };
     let mut scope = slot.into_inner();
-    if reached && log && scope.is_none() {
+    if ((reached && log) || delivery.is_some()) && scope.is_none() {
         match open_scope(snap, None, &places_at.data, &ran.workflow, caller) {
             Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
             Err(e) => return Ok(stop(ran, None, format!("the request log: {e}"))),
@@ -908,6 +1014,11 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         return Ok(ran);
     };
     let mut sc = scope.borrow_mut();
+    // the run's identity: its request, the domain's chain head before it, and the snapshot. A replay
+    // of the run from the same state gives the same identity, and the next run a new one
+    let previous = std::fs::read_to_string(chain_head(&places_at.data, &ns)).map(|t| t.trim().to_string()).ok();
+    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("snapshot", s(&snap.identity))]
+        .into_iter().chain(previous.map(|p| ("previous", s(&p)))).collect())).map_err(|r| r.0)?);
     // a faulty component may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
     if ran.failure.is_none() && ran.refused_by.is_none() {
@@ -925,11 +1036,17 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         let state_of = |kind: &str| affects.iter()
             .find(|a| a.str_at(&["target"]).and_then(|t| t.split_once("::")).and_then(|(_, n)| n.split_once('_')).is_some_and(|(_, n)| n.eq_ignore_ascii_case(kind)))
             .and_then(|a| a.str_at(&["to"])).map(String::from);
-        sc.store.stamp(&ran.workflow, &ran.interaction_digest, &snap.identity, state_of);
+        sc.store.stamp(&ran.workflow, &run_id, &snap.identity, state_of);
     }
     if reached && log {
+        let at = now_ms();
+        let actor = match &sc.account_id {
+            Some(account) => account.clone(),
+            None => captured_input("caller", &s(caller))?,
+        };
+        let enveloped = envelope(snap, &ran, &sc.store, &run_id, &at, &actor, cause)?;
         let mut entry = vec![
-            ("at", s(&now_ms())),
+            ("at", s(&at)),
             ("changed", Value::List(sc.store.changes())),
             ("decisions", Value::List(ran.rules.iter().map(|(r, ok)| map(vec![("holds", Value::Bool(*ok)), ("rule", s(r))])).collect())),
             ("operation", s(public)),
@@ -938,15 +1055,20 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             ("result_class", s(&ran.result_class)),
         ];
         // the events the run announced, so the log's announcing entries are the domain's event ledger
-        if !ran.announced.is_empty() {
-            entry.insert(0, ("announced", Value::List(ran.announced.clone())));
+        if !enveloped.is_empty() {
+            entry.insert(0, ("announced", Value::List(enveloped)));
         }
-        match &sc.account_id {
-            Some(account) => entry.push(("account", s(account))),
+        match (&sc.account_id, cause) {
+            (Some(account), _) => entry.push(("account", s(account))),
+            // a run an event starts names the event
+            (None, Some(c)) => entry.push(("event", s(c.event.str_at(&["event_id"]).unwrap_or("")))),
             // a domain with no accounts names who asked by the digest its execution record captures
-            None => entry.push(("caller", s(&captured_input("caller", &s(caller))?))),
+            (None, None) => entry.push(("caller", s(&captured_input("caller", &s(caller))?))),
         }
         sc.store.append_log(map(entry));
+    }
+    if let Some(d) = delivery {
+        settle_delivery(&mut sc.store, d, &ran, &run_id);
     }
     if let Err(e) = sc.store.commit() {
         drop(sc);
@@ -957,7 +1079,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 
 #[allow(clippy::too_many_arguments)]
 fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
-    slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>) -> Result<Ran, String> {
+    slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>, cause: Option<&Cause>) -> Result<Ran, String> {
     // the edge: the public name becomes its address
     let op = *snap.words.get(public).ok_or_else(|| format!("the plan serves no operation {public}"))?;
     let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("operation")) == op)
@@ -980,18 +1102,29 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         }
     }
     let request_digest = digest(&canonical_value(&Value::Map(request.clone())).map_err(|r| r.0)?);
-    let interaction = map(vec![("caller", s(caller)), ("operation", s(public)), ("request", Value::Map(request.clone()))]);
+    // a run an event starts names the event, so each delivery is its own interaction
+    let interaction = map(vec![("caller", s(caller)), ("operation", s(public)), ("request", Value::Map(request.clone()))].into_iter()
+        .chain(cause.map(|c| ("event", s(c.event.str_at(&["event_id"]).unwrap_or(""))))).collect());
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new() };
 
-    // the authorization, before the entries
-    let auth = int(entry.get("authorization"));
+    // the authorization, before the entries. A run an event starts has no caller to authorize: the
+    // standing policy its event path names authorizes it instead (paper 04, section 5)
+    let auth = if cause.is_some() { 0 } else { int(entry.get("authorization")) };
+    if let Some(c) = cause {
+        if let Err(why) = standing_policy(snap, &mut ran, c, intent, &ingress, &class_of) {
+            return Ok(stop(ran, None, why));
+        }
+        if ran.refused_by.is_some() {
+            return Ok(ran);
+        }
+    }
     if auth != 0 {
         let rule = format!("{ingress}#authorization");
         let decl = snap.artifact(auth)?;
-        let when = decl.str_at(&["declaration", "authorization", "when"]).ok_or_else(|| format!("{ingress} declares no authorization rule"))?;
+        let when = command_path(decl).and_then(|c| c.str_at(&["authorization", "when"])).ok_or_else(|| format!("{ingress} declares no authorization rule"))?;
         let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
         let ok = match holds(when, vec![("actor".into(), actor)]) {
             Ok(ok) => ok,
@@ -1002,7 +1135,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             ran.outcome = "refused".into();
             ran.result_class = class_of("refused");
             ran.refused_by = Some(rule);
-            ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+            ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
             return Ok(ran);
         }
     }
@@ -1023,7 +1156,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut scope: Option<Rc<RefCell<records::Scope>>> = None;
     if auth != 0 {
         let decl = snap.artifact(auth)?;
-        if let Some(account) = decl.at(&["declaration", "authorization", "account"]) {
+        if let Some(account) = command_path(decl).and_then(|c| c.at(&["authorization", "account"])) {
             let rule = format!("{ingress}#account");
             let opened = match open_scope(snap, Some(decl), &places_at.data, &ran.workflow, caller) {
                 Ok(s) => s,
@@ -1035,10 +1168,10 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 ran.outcome = "refused".into();
                 ran.result_class = class_of("refused");
                 ran.refused_by = Some(rule);
-                ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+                ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
                 return Ok(ran);
             }
-            if decl.at(&["declaration", "authorization", "on_record"]).is_some() {
+            if command_path(decl).and_then(|c| c.at(&["authorization", "on_record"])).is_some() {
                 let rule = format!("{ingress}#on_record");
                 let ok = match owns_every_record(snap, decl, &opened, &request) {
                     Ok(ok) => ok,
@@ -1049,7 +1182,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     ran.outcome = "refused".into();
                     ran.result_class = class_of("refused");
                     ran.refused_by = Some(rule);
-                    ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+                    ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
                     return Ok(ran);
                 }
             }
@@ -1120,6 +1253,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no component for it (3d §6)")));
             }
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
+            // the step earns its fuel from the data it is handed (B1); the node's fuel is only a ceiling
+            let (base, per_record, per_byte) = (int(handler.get("base")) as u64, int(handler.get("per_record")) as u64, int(handler.get("per_byte")) as u64);
+            if base > fuel {
+                return Ok(stop(ran, Some(record), format!("{component} has a base of {base} fuel, above this node's ceiling of {fuel}")));
+            }
+            let ceiling = fuel;
             let module_now = match overrides.get(&component) {
                 Some(c) => c.clone(),
                 None => match module(host, snap, &component, &bound) {
@@ -1128,6 +1267,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 },
             };
             let request_bytes = canonical_value(&Value::Map(inputs.clone())).map_err(|r| r.0)?;
+            let fuel = base.saturating_add(per_byte.saturating_mul(request_bytes.len() as u64)).min(ceiling);
+            let mut credit = fuel;
             let run = match handler.get("effect") {
                 Some(effect) => {
                     let capability = snap.name(int(effect.get("capability")))?.to_string();
@@ -1174,7 +1315,13 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                                 *slot.borrow_mut() = scope.clone();
                             }
                             let records: Rc<RefCell<dyn pgc_ri2_host::Records>> = scope.clone().expect("the scope is open");
-                            host.run_with_store(&module_now, &request_bytes, fuel, &Door { platform, records })
+                            let before = records.borrow().returned();
+                            let handed = Rc::new(std::cell::Cell::new(0));
+                            let door = Door { platform, records: records.clone(), per_record, per_byte, ceiling, handed: handed.clone() };
+                            let run = host.run_with_store(&module_now, &request_bytes, fuel, &door);
+                            credit = credit.saturating_add(per_record.saturating_mul(records.borrow().returned() - before))
+                                .saturating_add(per_byte.saturating_mul(handed.get())).min(ceiling);
+                            run
                         }
                         other => return Ok(stop(ran, Some(record), format!("{capability} serves {}, which this runtime links to nothing", other.unwrap_or("no import")))),
                     }
@@ -1184,6 +1331,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             match run {
                 Run::Reply { bytes, fuel } => {
                     record.fuel = fuel;
+                    record.credit = credit;
                     let reply = match from_canonical(&bytes) {
                         Ok(r) => r,
                         Err(r) => return Ok(stop(ran, Some(record), format!("{component} replied with no canonical JSON: {}", r.0))),
@@ -1191,7 +1339,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     (reply.str_at(&["outcome"]).unwrap_or("").to_string(), reply.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default())
                 }
                 Run::OutOfFuel => {
-                    record.fuel = fuel;
+                    record.fuel = credit;
+                    record.credit = credit;
                     (BUDGET_EXHAUSTED.to_string(), Map::default())
                 }
                 Run::Trap(e) => return Ok(stop(ran, Some(record), format!("{component} stopped with a trap: {e}"))),
@@ -1237,12 +1386,42 @@ pub fn captured_input(input: &str, value: &Value) -> Result<String, String> {
 }
 
 /// Run one request end to end: debug log, the run, and its execution record. Gives the run and
-/// the record's identity. Every run writes a record, whether it ends, is refused or stops.
+/// the record's identity. Every run writes a record, whether it ends, is refused or stops. The
+/// platform scheduler then delivers each event the domain's trail owes a listener (paper 04,
+/// section 7), each delivery a run with its own record.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<(Ran, String), String> {
+    Ok(serve_all(snap, host, places_at, evidence, public, caller, request, fuel, overrides)?.0)
+}
+
+/// [`serve`] with no delivery after it, so a check sees the request's own run alone.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_one(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<(Ran, String), String> {
+    serve_with(snap, host, places_at, evidence, public, caller, request, fuel, overrides, None, None)
+}
+
+/// [`serve`], giving the request's run and record, and each delivery the scheduler made after it,
+/// once it has raised the time events due now.
+#[allow(clippy::too_many_arguments)]
+pub fn serve_all(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>)
+    -> Result<((Ran, String), Vec<(Ran, String)>), String> {
+    let served = serve_with(snap, host, places_at, evidence, public, caller, request, fuel, overrides, None, None)?;
+    let ns = served.0.workflow.split("::").next().unwrap_or("").to_string();
+    // the scheduler raises the time events due now, and the listener delivers them with the rest
+    let delivered = if ns.is_empty() { Vec::new() } else {
+        raise_due(snap, places_at, &ns, clock_ms())?;
+        deliver(snap, host, places_at, evidence, fuel, overrides, &ns)?
+    };
+    Ok((served, delivered))
+}
+
+/// [`serve`] for one run, started by a request or by an event, with no delivery after it.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
+    cause: Option<&Cause>, delivery: Option<&Delivery>) -> Result<(Ran, String), String> {
     let started = Instant::now();
     debug_line(snap, &places_at.data, &format!("{} run_start {public}", now_ms()))?;
-    let ran = run(snap, host, places_at, public, caller, request, fuel, overrides);
+    let ran = run_with(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery);
     match &ran {
         Ok(r) => debug_line(snap, &places_at.data, &format!("{} run_end {public} {} {}{}", now_ms(), r.outcome, r.result_class,
             r.failure.as_ref().map(|f| format!(" error {f}")).unwrap_or_default()))?,
@@ -1256,6 +1435,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             m.push(("component", s(c)));
             m.push(("module", s(d)));
             m.push(("fuel", Value::Int(p.fuel as i64)));
+            m.push(("credit", Value::Int(p.credit as i64)));
         }
         if let Some(e) = &p.effect_module {
             m.push(("effect_module", s(e)));
@@ -1298,7 +1478,11 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("resulting_state", s(&resulting_state)),
             ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
-        ].into_iter().chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
+            // the path that started the run, and for an event or deadline path the event that started it
+            ("trigger", s(match cause { Some(c) if c.by_time() => "deadline", Some(_) => "event", None => "command" })),
+        ].into_iter()
+            .chain(cause.map(|c| ("cause", s(c.event.str_at(&["event_id"]).unwrap_or("")))))
+            .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
         ("observational", map(vec![
             ("occurred_at", s(&now_ms())),
             ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
@@ -1320,6 +1504,7 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
 
     const WF: i64 = 1;
     const STEP_A: i64 = 3;
@@ -1338,7 +1523,7 @@ mod tests {
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
         map(vec![("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
-            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s(""))]))])
+            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("base", Value::Int(0)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]))])
     }
 
     fn end(outcome: i64, word: i64) -> Value {
@@ -1396,7 +1581,7 @@ mod tests {
         if let Value::Map(m) = &mut s {
             for (k, v) in m.0.iter_mut() {
                 if k == "handler" {
-                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest"))]);
+                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("base", Value::Int(1)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]);
                 }
             }
         }
@@ -1424,12 +1609,12 @@ mod tests {
         };
         artifacts.insert("d::DPOT_ACCOUNT".into(), ot("account", None));
         artifacts.insert("d::DPOT_CONTACT".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
+        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("paths", Value::List(vec![map(vec![("command", map(vec![("authorization", map(vec![
             ("when", s("actor.name != ''")),
             ("refuses_with", s("Not authorized.")),
             ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
             ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT"))])])),
-        ]))]))]));
+        ]))]))])]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
         let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
@@ -1516,4 +1701,147 @@ mod tests {
         assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT"));
     }
 
+
+    // the listener: a parked event holds the later events about its own record, the others flow on,
+    // and the operator's release delivers the parked event and then the held ones, in order
+    fn event_about(id: &str, record: &str) -> Value {
+        map(vec![("event_id", s(id)), ("event", s("d::DBEV_CHANGED")),
+            ("carries", Value::List(vec![map(vec![("record", s(record)), ("state", s("thing"))])]))])
+    }
+
+    fn ran_that(stopped: bool) -> Ran {
+        Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
+            failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new() }
+    }
+
+    #[test]
+    fn a_parked_event_holds_only_its_own_record() {
+        let mut snap = snap(map(vec![]));
+        snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false }];
+        let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
+            .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
+        let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("records.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        let next = |store: &records::RecordStore| next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d);
+
+        // e1 stops on its only attempt, so it parks and the cursor moves past it
+        let d = next(&store).unwrap();
+        assert_eq!((d.event_id.as_str(), d.cursor_to, d.attempt), ("e1", Some(1), 1));
+        settle_delivery(&mut store, &d, &ran_that(true), "r1");
+        // e2 is about the same record, so it waits; e3 flows on, and its delivery records e2's hold
+        let d = next(&store).unwrap();
+        assert_eq!((d.event_id.as_str(), d.cursor_to), ("e3", Some(3)));
+        assert_eq!(d.held, vec![("1".to_string(), "e2".to_string())]);
+        settle_delivery(&mut store, &d, &ran_that(false), "r3");
+        assert!(next(&store).is_none(), "the listener owes nothing while e1 is parked");
+        let parked = list_of(&store.listener(), "parked");
+        assert_eq!(parked.len(), 1);
+        assert_eq!(parked[0].at(&["holds"]).map(|h| h.list().to_vec()), Some(vec![s("e2")]));
+
+        // the operator's release puts e1 and then e2 first, and each completes in turn
+        let mut part = store.listener();
+        part.insert("parked".into(), Value::List(Vec::new()));
+        let mut retry = Map::default();
+        retry.insert("d::DBWF_ACT".into(), Value::List(vec![s("e1"), s("e2")]));
+        part.insert("retry".into(), Value::Map(retry));
+        store.set_listener(part);
+        let d = next(&store).unwrap();
+        assert_eq!((d.event_id.as_str(), d.cursor_to, d.attempt), ("e1", None, 2));
+        settle_delivery(&mut store, &d, &ran_that(false), "r1b");
+        let d = next(&store).unwrap();
+        assert_eq!((d.event_id.as_str(), d.cursor_to), ("e2", None));
+        settle_delivery(&mut store, &d, &ran_that(false), "r2");
+        assert!(next(&store).is_none(), "every event is settled");
+        let outcomes: Vec<String> = list_of(&store.listener(), "deliveries").iter().map(|d| format!("{}:{}", d.str_at(&["event_id"]).unwrap(), d.str_at(&["outcome"]).unwrap())).collect();
+        assert_eq!(outcomes, ["e1:parked", "e3:completed", "e1:completed", "e2:completed"]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_time_reads_back_as_the_trail_stamps_it() {
+        for t in ["1970-01-01T00:00:00.000Z", "2024-02-29T23:59:59.999Z", "2026-12-11T09:30:15.042Z", "2100-03-01T00:00:00.001Z"] {
+            assert_eq!(iso_of(ms_of(t).unwrap()), t);
+        }
+        assert_eq!(ms_of("1970-01-01T00:00:01.000Z"), Some(1000));
+        for bad in ["2026-12-11", "2026-12-11T09:30:15Z", "2026-12-11T09:30:15.04xZ"] {
+            assert_eq!(ms_of(bad), None, "{bad}");
+        }
+    }
+
+    // a store with one thing, in `state`, last changed at `at`
+    fn store_with(dir: &str, state: &str, at: &str) -> (PathBuf, records::RecordStore) {
+        let path = std::env::temp_dir().join(format!("pgc-ri2-{dir}-{}", std::process::id())).join("records.json");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let envelope = map(vec![("revision", Value::Int(1)), ("snapshot", s("x")), ("state", s(state)),
+            ("written_by", map(vec![("run", s("r")), ("workflow", s("d::DBWF_ACT"))]))]);
+        let data = map(vec![
+            ("envelopes", map(vec![("thing", map(vec![("1", envelope)]))])),
+            ("log", Value::List(vec![map(vec![("at", s(at)), ("changed", Value::List(vec![map(vec![("change", s("created")), ("id", s("1")), ("type", s("thing"))])]))])])),
+            ("next", map(vec![])),
+            ("records", map(vec![("thing", map(vec![("1", map(vec![]))]))])),
+        ]);
+        records::RecordStore::begin(&path, &canonical_value(&data).unwrap()).unwrap();
+        let store = records::RecordStore::open(path.clone()).unwrap();
+        (path, store)
+    }
+
+    fn snap_with_thing() -> Snapshot {
+        let mut snap = snap(map(vec![]));
+        snap.artifacts.insert("d::DPOT_THING".into(), map(vec![("declaration", map(vec![("object", s("thing"))]))]));
+        snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing")),
+            ("carries", map(vec![("thing", map(vec![("of", s("d::DPOT_THING"))]))]))]))]));
+        snap
+    }
+
+    // a join takes its event only while the carried record stands in a state its `when` lists, and
+    // a delivery it does not take settles as not_taken and moves the cursor on
+    #[test]
+    fn a_join_takes_its_event_only_in_a_listed_state() {
+        let snap = snap_with_thing();
+        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: false,
+            path: map(vec![("event", s("d::DBEV_CHANGED")), ("when", map(vec![("carried", s("thing")),
+                ("in", Value::List(states.iter().map(|x| s(x)).collect()))]))]) };
+        let (path, mut store) = store_with("join", "paid", "2026-12-11T09:00:00.000Z");
+        let log = vec![map(vec![("announced", Value::List(vec![event_about("e1", "1")]))])];
+        assert!(!takes(&snap, &store, &log, &join(&["ready"]), &event_about("e1", "1")).unwrap());
+        assert!(takes(&snap, &store, &log, &join(&["paid", "ready"]), &event_about("e1", "1")).unwrap());
+        assert!(!takes(&snap, &store, &log, &join(&["paid"]), &event_about("e1", "2")).unwrap(), "a record the store lacks stands in no state");
+
+        let ls = vec![join(&["ready"])];
+        let d = next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d).unwrap();
+        settle(&mut store, &d, "not_taken", "");
+        assert!(next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().is_none(), "a delivery not taken is settled");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // a time event reaches only the deadline path of its record type, state and seconds; its identity
+    // is its facts, and the listener takes it only while the record stands where it waited
+    #[test]
+    fn a_deadline_takes_its_time_event_only_while_the_record_waits() {
+        let snap = snap_with_thing();
+        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: true,
+            path: map(vec![("record", s("d::DPOT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
+        let at = "2026-12-11T09:00:00.000Z";
+        let ev = time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap();
+        assert_eq!(ev, time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap(), "the same facts give the same event");
+        assert_ne!(ev.str_at(&["event_id"]), time_event("d::DPOT_THING", "1", "placed", "2026-12-11T09:00:00.001Z", 60).unwrap().str_at(&["event_id"]));
+        let log = vec![map(vec![("at", s(at)), ("time_event", ev.clone())])];
+        let (path, store) = store_with("deadline", "placed", at);
+        let own = store.log();
+        assert!(next_delivery(&snap, &[deadline(30)], &log, &store.listener(), 1, 1).unwrap().is_none(), "another deadline's seconds");
+        assert!(next_delivery(&snap, &[deadline(60)], &log, &store.listener(), 1, 1).unwrap().is_some());
+        assert!(takes(&snap, &store, &own, &deadline(60), &ev).unwrap());
+        // the record moved on, or left the state and came back later: the deadline changes nothing
+        let (moved_at, moved) = store_with("deadline-moved", "paid", at);
+        assert!(!takes(&snap, &moved, &moved.log(), &deadline(60), &ev).unwrap());
+        let (again_at, again) = store_with("deadline-again", "placed", "2026-12-11T10:00:00.000Z");
+        assert!(!takes(&snap, &again, &again.log(), &deadline(60), &ev).unwrap());
+        for p in [path, moved_at, again_at] {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
 }

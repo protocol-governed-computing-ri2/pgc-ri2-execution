@@ -242,6 +242,50 @@ fn judge_reply(found: &mut Found, label: &str, bytes: &[u8], outcomes: &[Value])
 }
 
 /// The first run's reply, or the finding that stopped it.
+/// How many times longer a measuring run makes each text input, and how many times over it hands
+/// back each record a list gives (B1).
+const SCALE: u64 = 8;
+
+/// The request with each text input and each list `SCALE` times as long: a text's first character
+/// repeated before it, and a list's items repeated in turn. A run on it mostly keeps the outcome the
+/// set expects, as names, addresses and numbers stay valid.
+fn lengthened(request: &[u8]) -> Result<Vec<u8>, String> {
+    fn longer(v: &Value) -> Value {
+        match v {
+            Value::Str(t) => match t.chars().next() {
+                Some(c) => Value::Str(c.to_string().repeat(t.chars().count() * (SCALE as usize - 1)) + t),
+                None => Value::Str(String::new()),
+            },
+            Value::List(l) => Value::List((0..SCALE).flat_map(|_| l.iter().map(longer)).collect()),
+            Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, v)| (k.clone(), longer(v))).collect())),
+            other => other.clone(),
+        }
+    }
+    canonical_value(&longer(&from_canonical(request).map_err(|r| r.0)?)).map_err(|r| r.0)
+}
+
+/// The outcome a reply names, or none.
+fn outcome_of(reply: &[u8]) -> String {
+    from_canonical(reply).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).unwrap_or_default()
+}
+
+/// One measuring run: how it was scaled, its outcome, and the fuel, records and request bytes it
+/// took. A run that gives no reply measures nothing.
+fn scaled(by: &str, run: &Run, records: u64, bytes: usize) -> Option<Value> {
+    match run {
+        Run::Reply { fuel, bytes: reply } => Some(map(vec![("by", s(by)), ("outcome", s(&outcome_of(reply))), ("fuel", Value::Int(*fuel as i64)),
+            ("records", Value::Int(records as i64)), ("bytes", Value::Int(bytes as i64))])),
+        _ => None,
+    }
+}
+
+/// What a run's fuel is measured against (B1): the records the store handed back, the bytes of the
+/// request and of every store reply, and the measuring runs beside it. The generator works out the binding's costs from them.
+fn measured(fuel: u64, records: u64, bytes: usize, reply: &[u8], scaled: Vec<Option<Value>>) -> Vec<(&'static str, Value)> {
+    vec![("outcome", s(&outcome_of(reply))), ("fuel", Value::Int(fuel as i64)), ("records", Value::Int(records as i64)), ("bytes", Value::Int(bytes as i64)),
+         ("scaled", Value::List(scaled.into_iter().flatten().collect()))]
+}
+
 fn replied(found: &mut Found, label: &str, run: Run, fuel: u64) -> Option<(Vec<u8>, u64)> {
     match run {
         Run::Reply { bytes, fuel } => Some((bytes, fuel)),
@@ -360,16 +404,19 @@ fn check() -> Result<bool, String> {
             let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
             let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
             let refuses = set.str_at(&["place"]) == Some("refuses");
-            let mut runs = Vec::new();
-            for _ in 0..2 {
+            let once = |request: &[u8]| -> Result<(Run, (Vec<u8>, Vec<u8>)), String> {
                 let dir = scratch()?;
                 let place = dir.join("place");
                 let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses };
-                let run = host.run_effect(&component, &request, a.fuel, &effects);
+                let run = host.run_effect(&component, request, a.fuel, &effects);
                 let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&place).unwrap_or_default());
-                runs.push((run, stores));
                 let _ = std::fs::remove_dir_all(&dir);
-            }
+                Ok((run, stores))
+            };
+            let runs = vec![once(&request)?, once(&request)?];
+            let long = lengthened(&request)?;
+            let by_bytes = scaled("bytes", &once(&long)?.0, 0, long.len());
+            let mut runs = runs;
             let (second, second_stores) = runs.pop().unwrap();
             let (first, first_stores) = runs.pop().unwrap();
             let Some((reply, fuel)) = replied(&mut found, &name, first, a.fuel) else { continue };
@@ -384,8 +431,7 @@ fn check() -> Result<bool, String> {
                 ("reply", s(&digest(&reply))),
                 ("log", s(&digest(&first_stores.0))),
                 ("place", s(&digest(&first_stores.1))),
-                ("fuel", Value::Int(fuel as i64)),
-            ]));
+            ].into_iter().chain(measured(fuel, 0, request.len(), &reply, vec![by_bytes])).collect()));
             let Some((outcome, _)) = judge_reply(&mut found, &name, &reply, outcomes) else { continue };
             let expected = set.str_at(&["expect"]).unwrap_or("");
             if outcome != expected {
@@ -435,6 +481,8 @@ fn check() -> Result<bool, String> {
             ran += 1;
             let first = host.run(comp, &request, a.fuel);
             let second = host.run(comp, &request, a.fuel);
+            let long = lengthened(&request)?;
+            let by_bytes = scaled("bytes", &host.run(comp, &long, a.fuel), 0, long.len());
             let Some((reply, fuel)) = replied(&mut found, &label, first, a.fuel) else { continue };
             if deterministic && !matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) {
                 found.add("determinism", format!("{label}: a second run gave different bytes"));
@@ -444,8 +492,7 @@ fn check() -> Result<bool, String> {
                 ("module", s(&used)),
                 ("request", s(&digest(&request))),
                 ("reply", s(&digest(&reply))),
-                ("fuel", Value::Int(fuel as i64)),
-            ]));
+            ].into_iter().chain(measured(fuel, 0, request.len(), &reply, vec![by_bytes])).collect()));
             let Some((outcome, outputs)) = judge_reply(&mut found, &label, &reply, outcomes) else { continue };
             let ends = leads.iter().find(|(o, _)| *o == outcome).map(|(_, e)| e.clone()).unwrap_or_default();
             let expected = expect.str_at(&["outcome"]).unwrap_or("");
@@ -539,6 +586,8 @@ fn keyed_sets(a: &Args, host: &Host, component: &Component, platform: &Component
         let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
         let first = host.run_with_secret(component, &request, a.fuel, &keyed);
         let second = host.run_with_secret(component, &request, a.fuel, &keyed);
+        let long = lengthened(&request)?;
+        let by_bytes = scaled("bytes", &host.run_with_secret(component, &long, a.fuel, &keyed), 0, long.len());
         let Some((reply, fuel)) = replied(found, &name, first, a.fuel) else { continue };
         ran += 1;
         if deterministic && !matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) {
@@ -553,8 +602,7 @@ fn keyed_sets(a: &Args, host: &Host, component: &Component, platform: &Component
             ("platform", s(platform_digest)),
             ("request", s(&digest(&request))),
             ("reply", s(&digest(&reply))),
-            ("fuel", Value::Int(fuel as i64)),
-        ]));
+        ].into_iter().chain(measured(fuel, 0, request.len(), &reply, vec![by_bytes])).collect()));
         let Some((outcome, outputs)) = judge_reply(found, &name, &reply, outcomes) else { continue };
         let expected = set.str_at(&["expect"]).unwrap_or("");
         if outcome != expected {
@@ -589,26 +637,39 @@ fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component
             None => None,
         };
         let after = canonical_value(set.get("after").ok_or_else(|| format!("{name}: names no store after"))?).map_err(|r| format!("{name}: {}", r.0))?;
-        let mut runs = Vec::new();
-        for _ in 0..2 {
+        // one run on a fresh store; `repeat` hands back each listed record that many times (B1)
+        let once = |request: &[u8], repeat: u64, stretch: u64| -> Result<(Run, Vec<u8>, u64, u64), String> {
             let dir = scratch()?;
             let path = dir.join("records.json");
             if let Some(b) = &before {
                 pgc_ri2_runtime::records::RecordStore::begin(&path, b)?;
             }
             let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller, Some(secret_from_hex(STAND_IN_SECRET)?))?));
+            scope.borrow_mut().repeat = repeat;
+            scope.borrow_mut().stretch = stretch;
             let records: Rc<RefCell<dyn Records>> = scope.clone();
-            let run = host.run_with_store(component, &request, a.fuel, &Door { platform: platform.clone(), records });
+            let handed = Rc::new(std::cell::Cell::new(0));
+            let run = host.run_with_store(component, request, a.fuel, &Door { platform: platform.clone(), records, per_record: 0, per_byte: 0, ceiling: a.fuel, handed: handed.clone() });
             if let Run::Reply { bytes, .. } = &run {
                 if from_canonical(bytes).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).is_some_and(|o| declared(&o)) && scope.borrow().check().is_ok() {
                     scope.borrow_mut().store.commit()?;
                 }
             }
-            runs.push((run, std::fs::read(&path).unwrap_or_default()));
+            let returned = scope.borrow().returned();
+            let stored = std::fs::read(&path).unwrap_or_default();
             let _ = std::fs::remove_dir_all(&dir);
-        }
-        let (second, second_store) = runs.pop().unwrap();
-        let (first, first_store) = runs.pop().unwrap();
+            Ok((run, stored, returned, handed.get()))
+        };
+        // a run's bytes are its request's and every store reply's (B1)
+        let (first, first_store, returned, handed) = once(&request, 1, 1)?;
+        let (second, second_store, _, _) = once(&request, 1, 1)?;
+        let (wide, _, wide_records, wide_handed) = once(&request, SCALE, 1)?;
+        let long = lengthened(&request)?;
+        let (longer, _, long_records, long_handed) = once(&long, 1, 1)?;
+        let (fuller, _, full_records, full_handed) = once(&request, 1, SCALE)?;
+        let by = vec![scaled("records", &wide, wide_records, request.len() + wide_handed as usize),
+                      scaled("bytes", &longer, long_records, long.len() + long_handed as usize),
+                      scaled("bytes", &fuller, full_records, request.len() + full_handed as usize)];
         let Some((reply, fuel)) = replied(found, &name, first, a.fuel) else { continue };
         ran += 1;
         if deterministic && (!matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) || second_store != first_store) {
@@ -622,8 +683,7 @@ fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component
             ("store", s(&digest(before.as_deref().unwrap_or_default()))),
             ("reply", s(&digest(&reply))),
             ("after", s(&digest(&first_store))),
-            ("fuel", Value::Int(fuel as i64)),
-        ]));
+        ].into_iter().chain(measured(fuel, returned, request.len() + handed as usize, &reply, by)).collect()));
         let Some((outcome, outputs)) = judge_reply(found, &name, &reply, outcomes) else { continue };
         let expected = set.str_at(&["expect"]).unwrap_or("");
         if outcome != expected {

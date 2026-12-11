@@ -1,7 +1,7 @@
 //! A domain's record store (M6, plan §2 B). One file per domain holds every record the domain keeps,
 //! by type and identifier, as canonical JSON:
 //!
-//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
 //! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
@@ -211,6 +211,28 @@ impl RecordStore {
         self.staged = true;
     }
 
+    /// The store's request log, oldest first: the domain's activity trail, whose entries hold the
+    /// events each run announced.
+    pub fn log(&self) -> Vec<Value> {
+        map(&self.data).get("log").map(|l| l.list().to_vec()).unwrap_or_default()
+    }
+
+    /// The listener's own part of the store (paper 04, section 7): `cursors`, by workflow and
+    /// partition; `deliveries`, one per attempt; `parked`, each with the events it holds; and `retry`,
+    /// the events an operator released, by workflow, in order. A component never reaches it.
+    pub fn listener(&self) -> Map {
+        map(&self.data).get("listener").map(map).unwrap_or_default()
+    }
+
+    /// Stage the listener's part. It commits with the store's other writes, so a run started by an
+    /// event commits its records, its log entry, its delivery record and its cursor together.
+    pub fn set_listener(&mut self, part: Map) {
+        let mut data = map(&self.data);
+        data.insert("listener".into(), Value::Map(part));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
     /// Each record that differs from the store as it was opened, as `{type, id, change}`, by type
     /// and then identifier. It names records only by their identifiers.
     pub fn changes(&self) -> Vec<Value> {
@@ -236,6 +258,17 @@ impl RecordStore {
             }
         }
         out
+    }
+
+    /// The lifecycle state a record's envelope holds, or none for a record the store lacks.
+    pub fn state_of(&self, kind: &str, id: &str) -> Option<String> {
+        map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id, "state"])).and_then(Value::as_str).map(String::from)
+    }
+
+    /// Each record of type `kind` with the lifecycle state its envelope holds, in identifier order.
+    pub fn states(&self, kind: &str) -> Vec<(String, String)> {
+        let table = map(&self.data).get("envelopes").and_then(|e| e.get(kind)).map(map).unwrap_or_default();
+        table.0.iter().map(|(id, e)| (id.clone(), e.str_at(&["state"]).unwrap_or("").to_string())).collect()
     }
 
     /// The record of type `kind` with identifier `id`, as the store holds it now.
@@ -409,6 +442,14 @@ pub struct Scope {
     /// The caller's account, once it exists.
     pub account_id: Option<String>,
     grant: Grant,
+    /// The records the store's replies have handed back so far (B1).
+    returned: u64,
+    /// How many times each record a list gives appears. One in every run; the component check
+    /// raises it to measure the fuel a record costs (B1).
+    pub repeat: u64,
+    /// How many times longer each text a store reply hands back is. One in every run; the component
+    /// check raises it to measure the fuel a reply's byte costs (B1).
+    pub stretch: u64,
 }
 
 impl Scope {
@@ -419,7 +460,7 @@ impl Scope {
             Some((kind, field)) => store.find(kind, field, caller)?,
             None => None,
         };
-        Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant })
+        Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant, returned: 0, repeat: 1, stretch: 1 })
     }
 
     /// Check the whole store against the declared rules before it commits: each record holds its
@@ -499,12 +540,27 @@ impl Scope {
         }
     }
 
+    /// The rows a list gives, each `repeat` times. A measuring run hands each record back more than
+    /// once, each copy that has an id under its own (B1).
+    fn repeated(&self, rows: Vec<Value>) -> Vec<Value> {
+        (0..self.repeat.max(1)).flat_map(|k| rows.iter().map(move |r| match (k, r) {
+            (0, _) => r.clone(),
+            (_, Value::Map(m)) if m.get("id").is_some() => {
+                let mut m = m.clone();
+                let id = m.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                m.insert("id".into(), Value::Str(format!("{id}~{k}")));
+                Value::Map(m)
+            }
+            _ => r.clone(),
+        })).collect()
+    }
+
     fn scoped(&mut self, cmd: &Map) -> Result<Value, String> {
         let op = text(cmd, "op")?.to_string();
         if op == "log" {
             let log = map(&self.store.data).get("log").map(Value::list).unwrap_or(&[]).to_vec();
             let own = log.into_iter().rev().filter(|e| e.str_at(&["account"]).is_some() && e.str_at(&["account"]) == self.account_id.as_deref()).collect();
-            return Ok(reply("listed", vec![("records", Value::List(own))]));
+            return Ok(reply("listed", vec![("records", Value::List(self.repeated(own)))]));
         }
         let kind = text(cmd, "type")?.to_string();
         let t = self.types.get(&kind).cloned().ok_or_else(|| format!("the domain declares no record type `{kind}`"))?;
@@ -581,20 +637,49 @@ impl Scope {
             }
             "list" => {
                 let out = self.store.command(&Value::Map(cmd))?;
-                let rows = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter()
+                let rows: Vec<Value> = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter()
                     .filter(|r| r.str_at(&["id"]).is_some_and(|id| self.reaches(&kind, id))).cloned().collect();
-                Ok(reply("listed", vec![("records", Value::List(rows))]))
+                Ok(reply("listed", vec![("records", Value::List(self.repeated(rows)))]))
             }
             other => Err(format!("unknown op `{other}`")),
         }
     }
 }
 
+/// A reply with each text `times` as long, its first character repeated before it. Ids and the
+/// outcome stay as they are, so the component still finds what it reads.
+fn stretched(v: &Value, times: usize) -> Value {
+    match v {
+        Value::Str(t) => match t.chars().next() {
+            Some(c) => Value::Str(c.to_string().repeat(t.chars().count() * (times - 1)) + t),
+            None => Value::Str(String::new()),
+        },
+        Value::List(l) => Value::List(l.iter().map(|x| stretched(x, times)).collect()),
+        Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, x)| {
+            (k.clone(), if k == "id" || k == "outcome" { x.clone() } else { stretched(x, times) })
+        }).collect())),
+        other => other.clone(),
+    }
+}
+
 impl Records for Scope {
     fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String> {
         let cmd = from_canonical(command).map_err(|e| format!("the command is not canonical JSON: {}", e.0))?;
-        let out = self.scoped(cmd.as_map().ok_or("the command is not a mapping")?)?;
+        let mut out = self.scoped(cmd.as_map().ok_or("the command is not a mapping")?)?;
+        if self.stretch > 1 {
+            out = stretched(&out, self.stretch as usize);
+        }
+        // each record handed back counts toward the fuel the run earns (B1)
+        self.returned += match out.str_at(&["outcome"]) {
+            Some("found") => 1,
+            Some("listed") => out.at(&["outputs", "records"]).map(|r| r.list().len() as u64).unwrap_or(0),
+            _ => 0,
+        };
         canonical_value(&out).map_err(|e| e.0)
+    }
+
+    fn returned(&self) -> u64 {
+        self.returned
     }
 }
 

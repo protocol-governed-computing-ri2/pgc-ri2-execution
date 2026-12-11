@@ -107,6 +107,14 @@ pub struct Effects {
 pub struct Door {
     pub platform: Component,
     pub records: Rc<RefCell<dyn Records>>,
+    /// The fuel the host adds to the side effect for each record a store read returns (B1).
+    pub per_record: u64,
+    /// The fuel the host adds for each byte of each store reply (B1).
+    pub per_byte: u64,
+    /// The most fuel the run may hold in all: the node's ceiling.
+    pub ceiling: u64,
+    /// The bytes of every store reply the side effect was handed, so far.
+    pub handed: Rc<std::cell::Cell<u64>>,
 }
 
 /// The door to a domain's secret: the platform's keyed-hash component, and the secret it hashes with.
@@ -160,6 +168,11 @@ pub enum Run {
 /// command, as canonical JSON, with one reply. An error stops the component with a trap.
 pub trait Records {
     fn call(&mut self, command: &[u8]) -> Result<Vec<u8>, String>;
+    /// How many records the store's replies have handed back so far: one for each record read, and
+    /// one for each record a list gives. The host credits fuel for them (B1).
+    fn returned(&self) -> u64 {
+        0
+    }
 }
 
 #[derive(Default)]
@@ -174,6 +187,10 @@ struct Ctx {
     /// Fuel the platform's effect component used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
+    /// The fuel the run started with.
+    start: u64,
+    /// Fuel the host added during the run, for the records the store handed back (B1).
+    credited: u64,
 }
 
 impl Default for Host {
@@ -267,10 +284,23 @@ impl Host {
             let command = read(&caller, at, len)?;
             let door = caller.data().door.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
             let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
+            let before = door.records.borrow().returned();
             let ctx = Ctx { records: Some(door.records.clone()), ..Ctx::default() };
             match run_on(&store_linker(&engine), ctx, &door.platform, &command, left) {
                 Run::Reply { bytes, fuel } => {
                     caller.data_mut().nested += fuel;
+                    // each record and each byte the store handed back earns the side effect its fuel,
+                    // up to the node's ceiling (B1)
+                    door.handed.set(door.handed.get() + bytes.len() as u64);
+                    let held = caller.data().start.saturating_add(caller.data().credited);
+                    let earned = door.per_record.saturating_mul(door.records.borrow().returned().saturating_sub(before))
+                        .saturating_add(door.per_byte.saturating_mul(bytes.len() as u64))
+                        .min(door.ceiling.saturating_sub(held));
+                    if earned > 0 {
+                        let now = caller.get_fuel()?;
+                        caller.set_fuel(now + earned)?;
+                        caller.data_mut().credited += earned;
+                    }
                     give(&mut caller, &bytes)
                 }
                 Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
@@ -396,7 +426,7 @@ fn read(caller: &Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::E
 }
 
 fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8], fuel: u64) -> Run {
-    let mut store = Store::new(linker.engine(), ctx);
+    let mut store = Store::new(linker.engine(), Ctx { start: fuel, ..ctx });
     if let Err(e) = store.set_fuel(fuel) {
         return Run::Trap(e.to_string());
     }
@@ -414,9 +444,10 @@ fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8],
         Ok::<_, wasmi::Error>(bytes)
     })();
     let left = store.get_fuel().unwrap_or(0);
-    let used = (fuel - left).saturating_add(store.data().nested);
+    let given = fuel.saturating_add(store.data().credited);
+    let used = (given - left).saturating_add(store.data().nested);
     match outcome {
-        Ok(_) if used > fuel => Run::OutOfFuel,
+        Ok(_) if used > given => Run::OutOfFuel,
         Ok(bytes) => Run::Reply { bytes, fuel: used },
         Err(e) if left == 0 || e.as_trap_code() == Some(TrapCode::OutOfFuel) => Run::OutOfFuel,
         Err(e) => Run::Trap(e.to_string()),
@@ -467,6 +498,27 @@ mod tests {
         // RFC 4231, test case 6: a 131-byte key of 0xaa is hashed first
         assert_eq!(keyed_hash(&[0xaa; 131], b"Test Using Larger Than Block-Size Key - Hash Key First"),
                    "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54");
+    }
+
+    // a component that loops and never calls the host earns no fuel, so it stops at the fuel it
+    // started with (B1, F-3): memory, `alloc` that gives 0, and `run` that loops forever
+    const LOOPS: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+        0x01, 0x0c, 0x02, 0x60, 0x01, 0x7f, 0x01, 0x7f, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7e,
+        0x03, 0x03, 0x02, 0x00, 0x01,
+        0x05, 0x03, 0x01, 0x00, 0x01,
+        0x07, 0x18, 0x03, 0x06, b'm', b'e', b'm', b'o', b'r', b'y', 0x02, 0x00,
+        0x05, b'a', b'l', b'l', b'o', b'c', 0x00, 0x00, 0x03, b'r', b'u', b'n', 0x00, 0x01,
+        0x0a, 0x10, 0x02, 0x04, 0x00, 0x41, 0x00, 0x0b, 0x09, 0x00, 0x03, 0x40, 0x0c, 0x00, 0x0b, 0x42, 0x00, 0x0b,
+    ];
+
+    #[test]
+    fn a_loop_that_calls_no_host_function_stops_at_its_starting_fuel() {
+        let host = Host::default();
+        let component = host.load(LOOPS).expect("the module loads");
+        for fuel in [1_000, 50_000] {
+            assert!(matches!(host.run(&component, b"{}", fuel), Run::OutOfFuel), "a loop given {fuel} fuel runs out");
+        }
     }
 
     #[test]

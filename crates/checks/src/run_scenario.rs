@@ -4,7 +4,13 @@
 //! A scenario is a story in requests. Each step names its `caller`, its public `operation`, its
 //! `request` and the outcome it must `expect`. A step that names `as` keeps the identifier its run
 //! gives, and later requests write `@name` for it, as run cases do. Each step runs through the
-//! runtime's own door, so it leaves its execution record in the evidence folder.
+//! runtime's own door, so it leaves its execution record in the evidence folder, and the scheduler
+//! then delivers the events the step's run announced.
+//!
+//! A step that names `time` lets time pass instead: `+<seconds>` past the clock. The scheduler raises
+//! each time event due by then, and the listener delivers it. A step that names `delivers` lists the
+//! outcomes of the runs the scheduler started after it, in order, and the tool refuses any other.
+//! Each run the scheduler starts counts toward the operations and outcomes the scenario reaches.
 //!
 //! The tool refuses a domain whose folder under the data folder already holds a file: a scenario
 //! starts from an empty store, and the tool never removes one. It refuses a step that ends in another outcome than it
@@ -21,7 +27,7 @@
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{reconcile, serve, Places, Snapshot};
+use pgc_ri2_runtime::{clock_ms, deliver, raise_due, reconcile, serve_all, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -96,6 +102,18 @@ fn go() -> Result<bool, String> {
     let steps = story.get("steps").map(Value::list).unwrap_or(&[]);
     for (n, s) in steps.iter().enumerate() {
         let n = n + 1;
+        // a time step: the scheduler raises what is due by then, and the listener delivers it
+        if let Some(t) = s.str_at(&["time"]) {
+            let secs = t.strip_prefix('+').and_then(|x| x.parse::<i64>().ok()).ok_or_else(|| format!("step {n}: time {t} is not +<seconds>"))?;
+            let raised = raise_due(&snap, &places, domain, clock_ms() + secs * 1000)?;
+            let delivered = deliver(&snap, &Host::default(), &places, &evidence, fuel, &HashMap::new(), domain)?;
+            println!("step {n}: {secs} seconds pass: {raised} time events");
+            rows.push(format!("| {n} | (time) | {secs} seconds pass | {raised} time events | {} | | |", cell(&then(&delivered))));
+            if !delivers_as_expected(n, s, &delivered, &mut reached, &mut rows, &store, domain, &story, &snap.identity)? {
+                return Ok(false);
+            }
+            continue;
+        }
         let caller = s.str_at(&["caller"]).ok_or_else(|| format!("step {n} names no caller"))?;
         let public = s.str_at(&["operation"]).ok_or_else(|| format!("step {n} names no operation"))?;
         let want = s.str_at(&["expect"]).ok_or_else(|| format!("step {n} expects no outcome"))?;
@@ -103,11 +121,12 @@ fn go() -> Result<bool, String> {
             Value::Map(m) => m,
             _ => return Err(format!("step {n}: its request is not a mapping")),
         };
-        let (ran, record) = serve(&snap, &Host::default(), &places, &evidence, public, caller, &request, fuel, &HashMap::new())?;
+        let ((ran, record), delivered) = serve_all(&snap, &Host::default(), &places, &evidence, public, caller, &request, fuel, &HashMap::new())?;
         println!("step {n}: {public} by {caller}: {} ({}) · record {record}", ran.outcome, ran.result_class);
         let sent: Vec<String> = request.0.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect();
-        rows.push(format!("| {n} | {} | `{public}` | {} | {}{} | {} | [{}…]({}) |", if caller.is_empty() { "(no name)" } else { caller },
-            cell(&sent.join(", ")), ran.outcome, ran.says.as_ref().map(|w| format!(": {}", cell(w))).unwrap_or_default(), ran.result_class,
+        rows.push(format!("| {n} | {} | `{public}` | {} | {}{}{} | {} | [{}…]({}) |", if caller.is_empty() { "(no name)" } else { caller },
+            cell(&sent.join(", ")), ran.outcome, ran.says.as_ref().map(|w| format!(": {}", cell(w))).unwrap_or_default(),
+            if delivered.is_empty() { String::new() } else { format!("; {}", cell(&then(&delivered))) }, ran.result_class,
             &record[..record.len().min(12)], link(&store, &evidence.join(format!("{record}.json")))));
         if ran.outcome != want {
             println!("FAIL step {n} ends in {}, and expects {want}{}", ran.outcome,
@@ -117,6 +136,9 @@ fn go() -> Result<bool, String> {
             return Ok(false);
         }
         reached.entry(public.to_string()).or_default().insert(ran.outcome.clone());
+        if !delivers_as_expected(n, s, &delivered, &mut reached, &mut rows, &store, domain, &story, &snap.identity)? {
+            return Ok(false);
+        }
         if let Some(name) = s.str_at(&["as"]) {
             let step = ran.path.iter().rev().find(|p| p.outputs.get("id").and_then(Value::as_str).is_some())
                 .ok_or_else(|| format!("step {n} names `as: {name}`, and its run gives no id"))?;
@@ -159,6 +181,32 @@ fn go() -> Result<bool, String> {
     report(&store, domain, &story, &snap.identity, &rows, &coverage, "**Complete:** every operation ran at least once.")?;
     println!("{} steps, every operation exercised; the records stay in {}", steps.len(), places.data.join(domain).display());
     Ok(true)
+}
+
+/// What the scheduler's runs after a step gave: each operation and its outcome.
+fn then(delivered: &[(Ran, String)]) -> String {
+    let each: Vec<String> = delivered.iter().map(|(d, _)| format!("then {} {}", d.operation, d.outcome)).collect();
+    each.join(", ")
+}
+
+/// Count each run the scheduler started after step `n` as reached, and check the outcomes the step
+/// names in `delivers`, in order. On a mismatch it writes the report and gives false.
+#[allow(clippy::too_many_arguments)]
+fn delivers_as_expected(n: usize, s: &Value, delivered: &[(Ran, String)], reached: &mut BTreeMap<String, BTreeSet<String>>, rows: &mut [String],
+    store: &Path, domain: &str, story: &Value, snapshot: &str) -> Result<bool, String> {
+    for (d, _) in delivered {
+        reached.entry(d.operation.clone()).or_default().insert(d.outcome.clone());
+    }
+    let Some(want) = s.get("delivers").map(Value::list) else { return Ok(true) };
+    let got: Vec<&str> = delivered.iter().map(|(d, _)| d.outcome.as_str()).collect();
+    let want: Vec<&str> = want.iter().filter_map(Value::as_str).collect();
+    if got == want {
+        return Ok(true);
+    }
+    println!("FAIL step {n}: the scheduler's runs end in [{}], and the step delivers [{}]", got.join(", "), want.join(", "));
+    let verdict = format!("**Stopped at step {n}:** the scheduler's runs ended in [{}], and the scenario expects [{}].", got.join(", "), want.join(", "));
+    report(store, domain, story, snapshot, rows, &[], &verdict)?;
+    Ok(false)
 }
 
 /// Text fit for one table cell: no pipe, no new line.

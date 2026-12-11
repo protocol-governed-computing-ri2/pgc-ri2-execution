@@ -17,7 +17,9 @@
 //! `@name.<type>` for it. Then the case's request
 //! runs, and the store must change exactly as the case's `changes` say: a created record holds at
 //! least the fields shown, an updated record changes exactly the fields shown, and nothing else
-//! changes. A case's `announces` names, in order, each event its run must announce. A case's `gives_each` names, for each field, the values the records a step gives hold,
+//! changes. A case's `announces` names, in order, each event its run must announce. A case's
+//! `delivers` names, in order, the outcome of each run the scheduler starts from the case's own events;
+//! the store's changes stay the case's own run's. A case's `gives_each` names, for each field, the values the records a step gives hold,
 //! in order. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
@@ -49,7 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -335,7 +337,10 @@ fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
         Ok(bytes) => {
             let v = from_canonical(&bytes).map_err(|r| r.0)?;
             let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
-            Ok((log, String::from_utf8_lossy(&canonical(&Value::List(v.get("log").map(Value::list).unwrap_or(&[]).to_vec())).map_err(|r| r.0)?).into_owned()))
+            // a carried field is the one value an entry may hold, since its event declares it and a
+            // ledger law keeps personal data out of it (paper 04, section 4); the text leaves it out
+            let bare: Vec<Value> = log.iter().map(without_carried_fields).collect();
+            Ok((log, String::from_utf8_lossy(&canonical(&Value::List(bare)).map_err(|r| r.0)?).into_owned()))
         }
         Err(_) => Ok((Vec::new(), String::new())),
     }
@@ -450,9 +455,10 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
         let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
         let sent = strings(g.get("request"), &ids);
-        let (ran, given_record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
+        let ((ran, given_record), delivered) = serve_all(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
         wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
-        reached += usize::from(!ran.path.is_empty());
+        // each run an earlier request's event started also reached the domain's log
+        reached += usize::from(!ran.path.is_empty()) + delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
         let want = g.str_at(&["expect"]).unwrap_or("");
         if ran.outcome != want {
             wrong.push(format!("earlier request {} ({public} by {caller}) ends in {}, and expects {want}", i + 1, ran.outcome));
@@ -473,14 +479,31 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let before = records(&state, domain)?;
     let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
     let sent = strings(case.get("request"), &ids);
-    let (ran, record) = serve(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
-    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
+    // the case checks its own run; the earlier requests above let the scheduler deliver, so the
+    // state the case starts from holds what their events started. A case that names `delivers` also
+    // lets the scheduler deliver its own events, and checks the outcome of each run they start
+    let delivers = expect.get("delivers").map(Value::list);
+    let (ran, record) = serve_one(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
+    // the case's changes are its own run's, so the store is read before the scheduler delivers
     let after = records(&state, domain)?;
+    let delivered = match delivers {
+        Some(_) => deliver(snap, host, &places, evidence, fuel, overrides, domain)?,
+        None => Vec::new(),
+    };
+    if let Some(want) = delivers {
+        let got: Vec<&str> = delivered.iter().map(|(d, _)| d.outcome.as_str()).collect();
+        let want: Vec<&str> = want.iter().filter_map(Value::as_str).collect();
+        if got != want {
+            wrong.push(format!("its events start runs that end in [{}], and the case delivers [{}]", got.join(", "), want.join(", ")));
+        }
+    }
+    let after_own = delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
+    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
     let (log, log_text) = log_of(&state, domain)?;
     let _ = std::fs::remove_dir_all(&state);
     let keeps_log = keeps;
     if keeps_log {
-        reached += usize::from(!ran.path.is_empty());
+        reached += usize::from(!ran.path.is_empty()) + after_own;
         if log.len() != reached {
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
@@ -490,7 +513,9 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             wrong.push(format!("the request log holds the content {v:?}"));
         }
         if !ran.path.is_empty() {
-            let last = log.last().cloned().unwrap_or(Value::Map(Map::default()));
+            // the case's own entry comes before the entries of the runs its events started
+            let own = log.len().saturating_sub(after_own + 1);
+            let last = log.get(own).cloned().unwrap_or(Value::Map(Map::default()));
             if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
                 wrong.push("the last log entry names another operation or outcome".into());
             }
@@ -506,8 +531,11 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
                 wrong.push(format!("the log entry names changes {named:?}, and the store shows {done:?}"));
             }
             // the entry keeps the events the run announced, so the log is the domain's event ledger
-            let logged = last.get("announced").map(Value::list).unwrap_or(&[]).to_vec();
-            if logged != ran.announced {
+            // each logged event wraps the run's event in the platform's envelope; the event and the
+            // records it carries must match, and check_envelopes.py holds the envelope itself
+            let logged: Vec<(String, Vec<(String, String)>)> = last.get("announced").map(Value::list).unwrap_or(&[]).iter().map(event_of).collect();
+            let announced: Vec<(String, Vec<(String, String)>)> = ran.announced.iter().map(event_of).collect();
+            if logged != announced {
                 wrong.push(format!("the log entry names the events {logged:?}, and the run announced {:?}", ran.announced));
             }
         }
@@ -616,4 +644,33 @@ fn now_utc() -> String {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = yoe + era * 400 + i64::from(m <= 2);
     format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3_600, rem % 3_600 / 60, rem % 60)
+}
+
+/// An announced event as its identity and each record it carries, by state and identifier.
+fn event_of(e: &Value) -> (String, Vec<(String, String)>) {
+    let carried = e.get("carries").map(Value::list).unwrap_or(&[]).iter()
+        .map(|c| (c.str_at(&["state"]).unwrap_or("").to_string(), c.str_at(&["record"]).unwrap_or("").to_string())).collect();
+    (e.str_at(&["event"]).unwrap_or("").to_string(), carried)
+}
+
+/// A log entry with the field values its announced events carry left out.
+fn without_carried_fields(entry: &Value) -> Value {
+    let Some(m) = entry.as_map() else { return entry.clone() };
+    let mut out = m.clone();
+    if let Some(events) = m.get("announced").and_then(Value::as_list) {
+        let events = events.iter().map(|e| {
+            let Some(em) = e.as_map() else { return e.clone() };
+            let mut em = em.clone();
+            if let Some(carries) = em.get("carries").and_then(Value::as_list) {
+                let carries = carries.iter().map(|c| match c.as_map() {
+                    Some(cm) => { let mut cm = cm.clone(); cm.0.retain(|(k, _)| k != "fields"); Value::Map(cm) }
+                    None => c.clone(),
+                }).collect();
+                em.insert("carries".into(), Value::List(carries));
+            }
+            Value::Map(em)
+        }).collect();
+        out.insert("announced".into(), Value::List(events));
+    }
+    Value::Map(out)
 }

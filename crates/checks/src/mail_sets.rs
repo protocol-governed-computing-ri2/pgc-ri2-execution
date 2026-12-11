@@ -8,7 +8,7 @@
 //! Through the effect component, the log must hold one intent and, unless the outcome is `unknown`,
 //! its receipt.
 
-use super::{judge_reply, lines, map, read_file, read_json, replied, s, scratch, Args, Found};
+use super::{judge_reply, lengthened, lines, map, measured, read_file, read_json, replied, s, scaled, scratch, Args, Found};
 use pgc_ri2_host::{Component, Effects, Host, Target};
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state, Mailbox};
 use pgc_ri2_mail::MailServer;
@@ -27,15 +27,21 @@ pub fn run(a: &Args, host: &Host, component: &Component, platform: &Component, p
     for set in &sets {
         let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
         let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
-        let (server, account) = stand_in(set.get("mailbox").unwrap_or(&Value::Map(Map::default())))?;
-        let dir = scratch()?;
-        let log = dir.join("intents_and_receipts");
-        let mailbox = Mailbox { server: MailServer::new(account) };
-        let effects = Effects { platform: platform.clone(), serves: serves.to_string(), log: log.clone(),
-                                target: Target::Outside(Rc::new(RefCell::new(mailbox))), target_refuses: false };
-        let ran = host.run_effect(component, &request, a.fuel, &effects);
-        let written = read_file(&log).unwrap_or_default();
-        let _ = std::fs::remove_dir_all(&dir);
+        let once = |request: &[u8]| -> Result<(pgc_ri2_host::Run, Vec<u8>, _), String> {
+            let (server, account) = stand_in(set.get("mailbox").unwrap_or(&Value::Map(Map::default())))?;
+            let dir = scratch()?;
+            let log = dir.join("intents_and_receipts");
+            let mailbox = Mailbox { server: MailServer::new(account) };
+            let effects = Effects { platform: platform.clone(), serves: serves.to_string(), log: log.clone(),
+                                    target: Target::Outside(Rc::new(RefCell::new(mailbox))), target_refuses: false };
+            let ran = host.run_effect(component, request, a.fuel, &effects);
+            let written = read_file(&log).unwrap_or_default();
+            let _ = std::fs::remove_dir_all(&dir);
+            Ok((ran, written, server))
+        };
+        let (ran, written, server) = once(&request)?;
+        let long = lengthened(&request)?;
+        let by_bytes = scaled("bytes", &once(&long)?.0, 0, long.len());
         let Some((reply, fuel)) = replied(found, &name, ran, a.fuel) else { continue };
         captured.push(map(vec![
             ("input_set", s(&name)),
@@ -44,8 +50,7 @@ pub fn run(a: &Args, host: &Host, component: &Component, platform: &Component, p
             ("request", s(&digest(&request))),
             ("reply", s(&digest(&reply))),
             ("log", s(&digest(&written))),
-            ("fuel", Value::Int(fuel as i64)),
-        ]));
+        ].into_iter().chain(measured(fuel, 0, request.len(), &reply, vec![by_bytes])).collect()));
         let Some((outcome, _)) = judge_reply(found, &name, &reply, outcomes) else { continue };
         let expected = set.str_at(&["expect"]).unwrap_or("");
         if outcome != expected {
