@@ -554,20 +554,20 @@ impl Snapshot {
             if auth != 0 && auth != ingress {
                 return Err("an operation takes its authorization from another ingress".into());
             }
-            if auth != 0 && self.artifact(auth)?.str_at(&["declaration", "authorization", "when"]).is_none() {
+            if auth != 0 && command_path(self.artifact(auth)?).and_then(|c| c.str_at(&["authorization", "when"])).is_none() {
                 return Err(format!("{} declares no authorization rule", self.name(auth)?));
             }
             if auth != 0 {
                 let a = self.artifact(auth)?;
-                let on = a.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]);
-                if let Some(account) = a.at(&["declaration", "authorization", "account"]) {
+                let on = command_path(a).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]);
+                if let Some(account) = command_path(a).and_then(|c| c.at(&["authorization", "account"])) {
                     self.object_type(account.str_at(&["object_type"]).ok_or("an account names no object type")?)?;
                     if !matches!(account.str_at(&["if_none"]), Some("refuse" | "admit")) || account.str_at(&["field"]).is_none() {
                         return Err(format!("{} names an account with no field, or no if_none of refuse or admit", self.name(auth)?));
                     }
                 }
                 if !on.is_empty() {
-                    if a.at(&["declaration", "authorization", "account"]).is_none() {
+                    if command_path(a).and_then(|c| c.at(&["authorization", "account"])).is_none() {
                         return Err(format!("{} checks records, and names no account", self.name(auth)?));
                     }
                     for r in on {
@@ -593,13 +593,13 @@ impl Snapshot {
             let (Ok(operation), Some(w)) = (self.name(int(o.get("operation"))), self.workflows().iter().find(|w| int(w.get("workflow")) == int(o.get("workflow")))) else { continue };
             let ingress = self.artifact(int(o.get("ingress"))).ok();
             let inputs = list(w, "inputs").iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
-                let hint = ingress.and_then(|g| g.at(&["declaration", "normalization"])).map(Value::list).unwrap_or(&[]).iter()
+                let hint = ingress.and_then(command_path).and_then(|c| c.at(&["normalization"])).map(Value::list).unwrap_or(&[]).iter()
                     .find(|n| n.str_at(&["input"]) == Some(name)).and_then(|n| n.str_at(&["from"])).unwrap_or("").to_string();
                 (name.to_string(), hint)
             }).collect();
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
-            let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| a.at(&["declaration", "authorization", "account"]).is_some());
+            let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| command_path(a).and_then(|c| c.at(&["authorization", "account"])).is_some());
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.iter().all(|(_, c)| *c == "read"));
             let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
                 .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
@@ -842,7 +842,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str
     let ns = workflow.split("::").next().unwrap_or("");
     let mut store = records::RecordStore::open(path)?;
     store.secret = secret;
-    let account = match decl.and_then(|d| d.at(&["declaration", "authorization", "account"])) {
+    let account = match decl.and_then(|d| command_path(d).and_then(|c| c.at(&["authorization", "account"]))) {
         Some(a) => {
             let (object, _) = snap.object_type(a.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
             Some((object, a.str_at(&["field"]).ok_or("the account names no field")?.to_string()))
@@ -858,7 +858,7 @@ fn owns_every_record(snap: &Snapshot, decl: &Value, scope: &records::Scope, requ
     if scope.account_id.is_none() {
         return Ok(false);
     }
-    for r in decl.at(&["declaration", "authorization", "on_record"]).map(Value::list).unwrap_or(&[]) {
+    for r in command_path(decl).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]) {
         let input = r.str_at(&["input"]).ok_or("an on_record entry names no input")?;
         let (object, _) = snap.object_type(r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?)?;
         let Some(id) = request.get(input).and_then(Value::as_str) else { return Ok(false) };
@@ -881,6 +881,12 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
         return Err(format!("{ns} asks for a request log, and the platform keeps none"));
     }
     Ok(asks)
+}
+
+/// The command path of an ingress: the one path that holds `command` (T1). It holds the public
+/// name, the authorization and the normalization of the entries a caller sends.
+fn command_path(ingress: &Value) -> Option<&Value> {
+    ingress.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command"))
 }
 
 /// Each event the run announced, inside the envelope the platform declares in its evidence policy
@@ -1052,7 +1058,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     if auth != 0 {
         let rule = format!("{ingress}#authorization");
         let decl = snap.artifact(auth)?;
-        let when = decl.str_at(&["declaration", "authorization", "when"]).ok_or_else(|| format!("{ingress} declares no authorization rule"))?;
+        let when = command_path(decl).and_then(|c| c.str_at(&["authorization", "when"])).ok_or_else(|| format!("{ingress} declares no authorization rule"))?;
         let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
         let ok = match holds(when, vec![("actor".into(), actor)]) {
             Ok(ok) => ok,
@@ -1063,7 +1069,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             ran.outcome = "refused".into();
             ran.result_class = class_of("refused");
             ran.refused_by = Some(rule);
-            ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+            ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
             return Ok(ran);
         }
     }
@@ -1084,7 +1090,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut scope: Option<Rc<RefCell<records::Scope>>> = None;
     if auth != 0 {
         let decl = snap.artifact(auth)?;
-        if let Some(account) = decl.at(&["declaration", "authorization", "account"]) {
+        if let Some(account) = command_path(decl).and_then(|c| c.at(&["authorization", "account"])) {
             let rule = format!("{ingress}#account");
             let opened = match open_scope(snap, Some(decl), &places_at.data, &ran.workflow, caller) {
                 Ok(s) => s,
@@ -1096,10 +1102,10 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 ran.outcome = "refused".into();
                 ran.result_class = class_of("refused");
                 ran.refused_by = Some(rule);
-                ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+                ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
                 return Ok(ran);
             }
-            if decl.at(&["declaration", "authorization", "on_record"]).is_some() {
+            if command_path(decl).and_then(|c| c.at(&["authorization", "on_record"])).is_some() {
                 let rule = format!("{ingress}#on_record");
                 let ok = match owns_every_record(snap, decl, &opened, &request) {
                     Ok(ok) => ok,
@@ -1110,7 +1116,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     ran.outcome = "refused".into();
                     ran.result_class = class_of("refused");
                     ran.refused_by = Some(rule);
-                    ran.says = decl.str_at(&["declaration", "authorization", "refuses_with"]).map(String::from);
+                    ran.says = command_path(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).map(String::from);
                     return Ok(ran);
                 }
             }
@@ -1365,6 +1371,8 @@ pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, 
             ("resulting_state", s(&resulting_state)),
             ("captured_inputs", Value::List(captured)),
             ("path", Value::List(path)),
+            // the path that started the run: a request through the command path, until slice 2b
+            ("trigger", s("command")),
         ].into_iter().chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
         ("observational", map(vec![
             ("occurred_at", s(&now_ms())),
@@ -1491,12 +1499,12 @@ mod tests {
         };
         artifacts.insert("d::DPOT_ACCOUNT".into(), ot("account", None));
         artifacts.insert("d::DPOT_CONTACT".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("authorization", map(vec![
+        artifacts.insert("d::DBTI_T".into(), map(vec![("declaration", map(vec![("paths", Value::List(vec![map(vec![("command", map(vec![("authorization", map(vec![
             ("when", s("actor.name != ''")),
             ("refuses_with", s("Not authorized.")),
             ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
             ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT"))])])),
-        ]))]))]));
+        ]))]))])]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
         let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
