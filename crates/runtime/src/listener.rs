@@ -23,6 +23,10 @@
 //!   the digest of the record type, the record, the state, the time the record entered the state and
 //!   the seconds, so raising it again adds nothing. The listener delivers it like any event, and
 //!   settles it as `not_taken` when the record has moved on since.
+//! - **Another member's event enters only as a relayed event** (paper 01, section 7). The relay
+//!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
+//!   entry of its own. A member event path takes it like any event, and the subscriber's own
+//!   constitution authorizes the run.
 
 use crate::{command_path, holds, int, list, map, records, s, said, serve_with, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
@@ -100,6 +104,10 @@ pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, intent:
         let record = c.path.str_at(&["record"]).unwrap_or("");
         (format!("the deadline of {record}"), row.str_at(&["authorizes", "on_deadline", "record"]) == object_of(snap, record)
             && row.str_at(&["authorizes", "on_deadline", "state"]) == c.path.str_at(&["state"]))
+    } else if let Some(from) = c.path.str_at(&["from"]) {
+        // another member's event: the row names its domain and its event word (law T3)
+        let word = c.path.str_at(&["on_event"]).unwrap_or("");
+        (format!("{from}'s {word}"), row.str_at(&["authorizes", "on_event"]) == Some(word) && row.str_at(&["authorizes", "from"]) == Some(from))
     } else {
         let event = c.path.str_at(&["event"]).unwrap_or("");
         (event.to_string(), row.str_at(&["authorizes", "on_event"]) == snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "event"])))
@@ -210,8 +218,9 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
     for wf in workflows {
         let Some(ingress) = snap.artifacts[wf].str_at(&["declaration", "ingress"]) else { continue };
         let ing = snap.artifacts.get(ingress).ok_or_else(|| format!("the snapshot holds no {ingress}"))?;
-        let paths: Vec<(&Value, bool)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
-            .filter_map(|p| p.get("event").map(|e| (e, false)).or_else(|| p.get("deadline").map(|e| (e, true)))).collect();
+        let paths: Vec<(Value, bool)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
+            .filter_map(|p| p.get("event").map(|e| (e.clone(), false)).or_else(|| p.get("member_event").map(|m| (member_path(m), false)))
+                .or_else(|| p.get("deadline").map(|e| (e.clone(), true)))).collect();
         if paths.is_empty() {
             continue;
         }
@@ -219,9 +228,19 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
         let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("ingress")) == at)
             .ok_or_else(|| format!("the plan serves no operation through {ingress}"))?;
         let public = snap.name(int(entry.get("operation")))?.to_string();
-        out.extend(paths.into_iter().map(|(p, deadline)| Listener { workflow: wf.clone(), public: public.clone(), path: p.clone(), deadline }));
+        out.extend(paths.into_iter().map(|(p, deadline)| Listener { workflow: wf.clone(), public: public.clone(), path: p, deadline }));
     }
     Ok(out)
+}
+
+/// A member event path as the listener reads it: `event` names the publisher's event by its full
+/// identity, as the relayed event does, and `on_event` keeps the word the path declares.
+pub(crate) fn member_path(m: &Value) -> Value {
+    let (from, word) = (m.str_at(&["from"]).unwrap_or(""), m.str_at(&["event"]).unwrap_or(""));
+    let mut out = m.as_map().cloned().unwrap_or_default();
+    out.insert("event".into(), s(&format!("{from}::DBEV_{}", word.to_uppercase())));
+    out.insert("on_event".into(), s(word));
+    Value::Map(out)
 }
 
 /// The platform's listener settings (C15): its partitions and the attempts a delivery gets.
@@ -264,6 +283,11 @@ pub(crate) fn inputs_of(path: &Value, ev: &Value) -> Result<Map, String> {
             request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), s(ev.str_at(&["record"]).unwrap_or("")));
             continue;
         }
+        // a member event path may fill an input with a fixed text
+        if let Some(v) = i.get("value") {
+            request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), v.clone());
+            continue;
+        }
         let (input, carried) = (i.str_at(&["input"]).unwrap_or(""), i.str_at(&["carried"]).unwrap_or(""));
         let item = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
             .ok_or_else(|| format!("{} carries no {carried}", ev.str_at(&["event"]).unwrap_or("the event")))?;
@@ -276,11 +300,12 @@ pub(crate) fn inputs_of(path: &Value, ev: &Value) -> Result<Map, String> {
     Ok(request)
 }
 
-/// The events one trail entry holds: those its run announced, and the time event the scheduler
-/// raised in an entry of its own.
+/// The events one trail entry holds: those its run announced, the time event the scheduler raised
+/// in an entry of its own, and the event the relay copied from another member.
 pub(crate) fn events_in(entry: &Value) -> Vec<Value> {
     let mut out = entry.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec();
     out.extend(entry.get("time_event").cloned());
+    out.extend(entry.get("relayed_event").cloned());
     out
 }
 
@@ -502,3 +527,43 @@ pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &s
     Ok(dropped)
 }
 
+
+/// The platform's relay (paper 01, section 7). For each subscription the federation's manifest
+/// lists, it copies each event the publisher's trail holds into the subscriber's trail, in an entry
+/// of its own, committed alone. It reads the manifest only from its sealed, accepted snapshot. An
+/// event the subscriber's trail holds already, by its `event_id`, it copies no more. Gives each
+/// event it copied, as the subscriber and the `event_id`.
+pub fn relay(manifest: &Path, places_at: &Places, now: i64) -> Result<Vec<(String, String)>, String> {
+    use pgc_ri2_snapshot_format::accept;
+    accept::check(manifest)?;
+    let decl = accept::artifacts(manifest)?.into_iter().map(|(_, a)| a)
+        .find(|a| a.str_at(&["envelope", "kind"]) == Some("federation_manifest"))
+        .and_then(|a| a.get("declaration").cloned()).ok_or("the snapshot holds no federation manifest")?;
+    let members: BTreeSet<&str> = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|m| m.str_at(&["domain"])).collect();
+    let mut out = Vec::new();
+    for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
+        let (publisher, word, subscriber) = (sub.str_at(&["publisher"]).unwrap_or(""), sub.str_at(&["event"]).unwrap_or(""), sub.str_at(&["subscriber"]).unwrap_or(""));
+        if !members.contains(publisher) || !members.contains(subscriber) {
+            return Err(format!("the manifest subscribes {subscriber} to {publisher}, and one of them is no member"));
+        }
+        let event = format!("{publisher}::DBEV_{}", word.to_uppercase());
+        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("records.json"))?.log().iter()
+            .flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec())
+            .filter(|ev| ev.str_at(&["event"]) == Some(event.as_str())).collect();
+        if published.is_empty() {
+            continue;
+        }
+        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("records.json"))?;
+        let mut held: BTreeSet<String> = store.log().iter().flat_map(events_in).filter_map(|ev| ev.str_at(&["event_id"]).map(String::from)).collect();
+        for ev in published {
+            let id = ev.str_at(&["event_id"]).unwrap_or("").to_string();
+            if !held.insert(id.clone()) {
+                continue;
+            }
+            store.append_log(map(vec![("at", s(&iso_of(now))), ("relayed_event", ev)]));
+            store.commit()?;
+            out.push((subscriber.to_string(), id));
+        }
+    }
+    Ok(out)
+}

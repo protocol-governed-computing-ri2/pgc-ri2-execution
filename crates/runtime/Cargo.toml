@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "deliver"
 path = "src/deliver.rs"
 
+[[bin]]
+name = "relay"
+path = "src/relay.rs"
+
 [dependencies]
 # Declared need: the host that runs each bound module under fuel, and side effects through the platform.
 pgc-ri2-host = { path = "../host" }
