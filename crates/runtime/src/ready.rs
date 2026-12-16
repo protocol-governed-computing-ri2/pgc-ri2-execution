@@ -1,7 +1,8 @@
-//! `ready <snapshot> --data <dir>`: readiness (decision 3). For each namespace of the snapshot that
-//! seals record types, call `CREATE_RECORD_TYPE` for each type its store has not established, and
-//! print each call. Readiness establishes types only in a store that holds no record. A release
-//! runs it once, before the first request.
+//! `ready <snapshot> --data <dir>`: readiness at a release (decision 3). For each namespace of the
+//! snapshot that seals record types, bring the store's record types in line with the snapshot:
+//! `CREATE_RECORD_TYPE` for a new type, `UPDATE_RECORD_TYPE` with the platform's migration for a
+//! changed one, and `DELETE_RECORD_TYPE` for a type the snapshot no longer seals. It prints each call.
+//! A release runs it once, before the first request.
 
 use pgc_ri2_runtime::{ready, Snapshot};
 use std::path::PathBuf;
@@ -26,7 +27,13 @@ fn go() -> Result<(), String> {
     }
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
     for (ns, kind, outcome) in ready(&snap, &PathBuf::from(data))? {
-        println!("platform::PBSW_CREATE_RECORD_TYPE {ns} {kind}: {outcome}");
+        let call = match outcome.as_str() {
+            "created" => "platform::PBSW_CREATE_RECORD_TYPE",
+            "updated" => "platform::PBSW_UPDATE_RECORD_TYPE",
+            "retired" => "platform::PBSW_DELETE_RECORD_TYPE",
+            _ => "no call",
+        };
+        println!("{call} {ns} {kind}: {outcome}");
     }
     Ok(())
 }

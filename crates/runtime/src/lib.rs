@@ -923,32 +923,90 @@ fn check_ready(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> Resul
     Ok(())
 }
 
-/// Readiness (decision 3): for each namespace of the snapshot that seals record types, call
-/// `CREATE_RECORD_TYPE` for each type its store has not established. Readiness establishes types
-/// only in a store that holds no record. It gives each call, as `(namespace, record type, outcome)`:
-/// `created`, or `ready` for a type the store already holds as the snapshot declares it.
+/// The shape of each field a record type declares, as readiness keeps it: name, type and whether
+/// it is required. `UPDATE_RECORD_TYPE` compares two shapes to plan its migration.
+fn field_shapes(snap: &Snapshot, id: &str) -> Vec<Value> {
+    let fields = snap.artifacts.get(id).and_then(|a| a.at(&["declaration", "fields"])).map(Value::list).unwrap_or(&[]);
+    fields.iter().map(|f| map(vec![
+        ("name", s(f.str_at(&["name"]).unwrap_or(""))),
+        ("required", Value::Bool(f.get("required") == Some(&Value::Bool(true)))),
+        ("type", s(f.str_at(&["type"]).unwrap_or(""))),
+    ])).collect()
+}
+
+/// Readiness at a release (decision 3): for each namespace of the snapshot that seals record types,
+/// bring the store's record types in line with the snapshot, one state workflow call each:
+/// - `CREATE_RECORD_TYPE` for a type the store has not established: `created`;
+/// - `UPDATE_RECORD_TYPE` for a type the store holds as another release declared it, with the
+///   platform's migration: each new optional field takes its empty value in every record, and each
+///   removed field leaves every record. A field that changes its type or becomes required needs a
+///   declared migration, which this platform does not offer, so the call is refused: `updated`;
+/// - `DELETE_RECORD_TYPE` for a type the store holds and the snapshot no longer seals, once no
+///   record of it remains: `retired`.
+///
+/// A type the store already holds as the snapshot declares it gives `ready`. Any refusal stops
+/// readiness, and the store keeps what it held. It gives each call as `(namespace, record type, outcome)`.
 pub fn ready(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, String)>, String> {
     let mut calls = Vec::new();
     for ns in namespaces_with_records(snap) {
         let mut store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
         let mut types = store.part("types");
-        let mut created = false;
-        for (name, id, declared) in sealed_types(snap, &ns)? {
-            match types.get(&name) {
-                Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.clone(), name, "ready".into())),
-                Some(_) => return Err(format!("the store holds `{name}` as another release declared it; UPDATE_RECORD_TYPE changes it, and readiness does not ({id})")),
-                None if store.holds_records() => return Err(format!("the store of {ns} holds records, so readiness does not establish `{name}` in it")),
+        if types.0.is_empty() && store.holds_records() {
+            return Err(format!("the store of {ns} holds records and no record type, so readiness establishes nothing in it"));
+        }
+        let sealed = sealed_types(snap, &ns)?;
+        let mut migrated = false;
+        for (name, id, declared) in &sealed {
+            let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
+                ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision))]);
+            match types.get(name).cloned() {
+                Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.clone(), name.clone(), "ready".into())),
+                Some(t) => {
+                    let shape = |v: &Value| (v.str_at(&["name"]).unwrap_or("").to_string(), v.clone());
+                    let old: Vec<(String, Value)> = t.get("fields").map(Value::list).unwrap_or(&[]).iter().map(shape).collect();
+                    let new: Vec<(String, Value)> = field_shapes(snap, id).iter().map(shape).collect();
+                    let mut add = Vec::new();
+                    for (f, v) in &new {
+                        match old.iter().find(|(o, _)| o == f) {
+                            Some((_, before)) if before != v => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` changes its type or whether it is required, which needs a declared migration")),
+                            Some(_) => {}
+                            None if v.get("required") == Some(&Value::Bool(true)) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is required, and no migration gives existing records a value")),
+                            None => add.push((f.clone(), match v.str_at(&["type"]) {
+                                Some("yes_no") => Value::Bool(false),
+                                Some("text") => s(""),
+                                other => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is of type {}, which has no empty value", other.unwrap_or("none"))),
+                            })),
+                        }
+                    }
+                    let drop: Vec<String> = old.iter().filter(|(o, _)| !new.iter().any(|(f, _)| f == o)).map(|(o, _)| o.clone()).collect();
+                    store.migrate(name, &add, &drop);
+                    migrated = true;
+                    let revision = match t.get("revision") { Some(Value::Int(r)) => *r, _ => 1 } + 1;
+                    types.insert(name.clone(), entry(revision));
+                    calls.push((ns.clone(), name.clone(), "updated".into()));
+                }
                 None => {
-                    types.insert(name.clone(), map(vec![("declared_by", s(&id)), ("digest", s(&declared)), ("established_by", s(&snap.identity))]));
-                    calls.push((ns.clone(), name, "created".into()));
-                    created = true;
+                    types.insert(name.clone(), entry(1));
+                    calls.push((ns.clone(), name.clone(), "created".into()));
                 }
             }
         }
-        if created {
-            store.set_part("types", types);
-            store.commit()?;
+        let retired: Vec<String> = types.0.iter().map(|(k, _)| k.clone()).filter(|k| !sealed.iter().any(|(n, _, _)| n == k)).collect();
+        for name in retired {
+            let held = store.records_of(&name).0.len();
+            if held > 0 {
+                return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: {held} of its records remain, and the store keeps them"));
+            }
+            types.0.retain(|(k, _)| k != &name);
+            calls.push((ns.clone(), name, "retired".into()));
         }
+        if migrated {
+            store.stamp("platform::PBSW_UPDATE_RECORD_TYPE", &snap.identity, &snap.identity, |_| None);
+        }
+        if types != store.part("types") {
+            store.set_part("types", types);
+        }
+        store.commit()?;
         write_views(snap, &ns, &store, state)?;
     }
     Ok(calls)
@@ -2039,6 +2097,42 @@ mod tests {
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
         (snap, Places { data: state.to_path_buf() })
+    }
+
+    /// A release brings the store's record types in line with its snapshot: it creates a new type,
+    /// migrates a changed one, and retires a type it no longer seals once no record remains (decision 3).
+    #[test]
+    fn a_release_creates_updates_and_retires_record_types() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-release-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let (mut snap, _) = guarded(&state);
+        let outcomes = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, k, o)| format!("{k} {o}")).collect::<Vec<_>>();
+        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account created", "contact created"]);
+        let path = state.join("d").join("records.json");
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
+        store.commit().unwrap();
+        let with_field = |required: bool| map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+            ("object", s("contact")), ("object_owner", s("account")),
+            ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(required)), ("type", s("text"))])])),
+        ]))]);
+        // a new required field needs a declared migration
+        snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(true));
+        assert!(ready(&snap, &state).unwrap_err().contains("is required"));
+        // a new optional field takes its empty value in every record
+        snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(false));
+        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account ready", "contact updated"]);
+        let store = records::RecordStore::open(path.clone()).unwrap();
+        assert_eq!(store.records_of("contact").get("1").and_then(|r| r.str_at(&["phone"])), Some(""));
+        assert_eq!(store.part("types").get("contact").and_then(|t| t.get("revision").cloned()), Some(Value::Int(2)));
+        // a type the snapshot no longer seals retires once no record of it remains
+        snap.artifacts.remove("d::DPOT_CONTACT");
+        assert!(ready(&snap, &state).unwrap_err().contains("1 of its records remain"));
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        pgc_ri2_host::Records::call(&mut store, br#"{"id":"1","op":"remove","type":"contact"}"#).unwrap();
+        store.commit().unwrap();
+        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account ready", "contact retired"]);
+        assert!(records::RecordStore::open(path).unwrap().part("types").get("contact").is_none());
     }
 
     /// No component reaches a record (D104): the host provides neither store import, so a component

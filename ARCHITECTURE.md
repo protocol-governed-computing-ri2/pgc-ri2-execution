@@ -225,7 +225,7 @@ catch it.
 
 ## 7. Try it: run Collatz
 
-Seal and build everything with the regression first (`.github/process/regression.sh --live`). Then
+Seal and build everything with the regression first (`pgc-ri2-conformance/conform.sh --clean`). Then
 run every run case, and serve the web edge:
 
 ```sh
@@ -281,7 +281,7 @@ crates/
 
 ```sh
 cargo test
-cd ~/protocol-governed-computing-ri2 && bash .github/process/regression.sh
+cd ~/protocol-governed-computing-ri2 && bash pgc-ri2-conformance/conform.sh
 ```
 
 The unit tests plant broken plans that the runtime must refuse. The regression builds each

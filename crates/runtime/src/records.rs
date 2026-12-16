@@ -242,6 +242,31 @@ impl RecordStore {
         map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id])).cloned()
     }
 
+    /// Migrate every record of `kind` to its successor declaration (`UPDATE_RECORD_TYPE`): each record
+    /// takes the value `add` gives each new field, and drops each field `drop` names. The caller stamps
+    /// the envelopes. Gives how many records changed.
+    pub fn migrate(&mut self, kind: &str, add: &[(String, Value)], drop: &[String]) -> usize {
+        let mut table = self.table(kind);
+        let mut changed = 0;
+        for (_, r) in table.0.iter_mut() {
+            let mut m = map(r);
+            let before = m.0.len();
+            for (f, v) in add {
+                if m.get(f).is_none() {
+                    m.insert(f.clone(), v.clone());
+                }
+            }
+            m.0.retain(|(k, _)| !drop.contains(k));
+            m.0.sort_by(|x, y| x.0.cmp(&y.0));
+            if m.0.len() != before || !add.is_empty() {
+                changed += 1;
+            }
+            *r = Value::Map(m);
+        }
+        self.set_table(kind, table);
+        changed
+    }
+
     /// Each record of type `kind`, by identifier.
     pub fn records_of(&self, kind: &str) -> Map {
         self.table(kind)
