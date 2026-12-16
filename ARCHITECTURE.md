@@ -117,7 +117,8 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   a list leaves it out.
 - **A component writes only the types and fields the domain declares.** Anything else stops the run.
 - **A run makes only the changes its operation declares (K2, K5).** The runtime grants each create,
-  update and remove that the intent's `affects` names. An object type changes by its declared
+  update and remove that the intent's `affects` names, and grants an erase as an update. An erase
+  drops fields the type declares and no record of it requires. An object type changes by its declared
   transition, and a link type as the intent `adds` or `ends` it. Any other write stops the run, so
   an operation that declares no change only reads.
 - **The store keeps every declared rule when it commits.** Before the commit, the runtime checks the
