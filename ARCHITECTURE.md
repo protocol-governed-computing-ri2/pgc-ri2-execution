@@ -117,7 +117,8 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   a list leaves it out.
 - **A component writes only the types and fields the domain declares.** Anything else stops the run.
 - **A run makes only the changes its operation declares (K2, K5).** The runtime grants each create,
-  update and remove that the intent's `affects` names. An object type changes by its declared
+  update and remove that the intent's `affects` names, and grants an erase as an update. An erase
+  drops fields the type declares and no record of it requires. An object type changes by its declared
   transition, and a link type as the intent `adds` or `ends` it. Any other write stops the run, so
   an operation that declares no change only reads.
 - **The store keeps every declared rule when it commits.** Before the commit, the runtime checks the
@@ -199,6 +200,11 @@ catch it.
   due, in a trail entry of its own, and the listener delivers it to the deadline path that waits for
   it. A time event whose record has moved on settles as `not_taken`. The `deliver` binary delivers
   on demand, takes the time with `--now`, and is the operator's way to release a parked event;
+- **the relay:** the `relay` binary carries events between the members of a federation. It reads
+  the manifest only from its sealed, accepted snapshot. For each subscription it copies each event
+  the publisher's trail holds into the subscriber's trail, in an entry of its own, and skips one
+  the trail holds already. The subscriber's listener reaches it through a member event path, and
+  the subscriber's own constitution authorizes the run;
 - **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
   records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
   alone. It runs each view, an operation that finds the caller's account, takes no input and only
@@ -252,6 +258,7 @@ crates/
     mail/        crate pgc-ri2-mail: IMAP and SMTP over TLS, and a stand-in mail server
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
                  binary deliver: the listener on demand at a given time, a parked event's release, a repeat delivery
+                 binary relay: each event a federation's manifest subscribes, into the subscriber's trail
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end

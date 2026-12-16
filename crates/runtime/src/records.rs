@@ -33,6 +33,7 @@
 //! | `create` | `type`, `record`, and `id` for a record named by its fields, such as a link | `created` with `id`, or `exists` |
 //! | `read` | `type`, `id` | `found` with `record`, or `not_found` |
 //! | `update` | `type`, `id`, `record`: the fields to change | `updated` with `record`, or `not_found` |
+//! | `erase` | `type`, `id`, `fields`: the fields to drop from the record | `erased` with `record`, or `not_found` |
 //! | `remove` | `type`, `id` | `removed`, or `not_found` |
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
 //! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
@@ -46,7 +47,8 @@
 //!   field its type does not declare, is an error.
 //! - **It grants only the changes the run's operation declares (K2, K5).** Each create, update or
 //!   remove must be one the operation's intent names in its `affects`. Any other write is an error,
-//!   so an operation that declares no change can only read.
+//!   so an operation that declares no change can only read. An erase is an update: it drops fields
+//!   its type declares and no record of the type requires.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
 //!   A new owned record takes the caller's account in its owner field. A component never names either.
 //! - **The caller reaches only their own records.** A record another account owns reads as
@@ -363,6 +365,19 @@ impl RecordStore {
                 self.set_table(&kind, table);
                 Ok(reply("updated", vec![("record", Value::Map(record))]))
             }
+            "erase" => {
+                let id = text(cmd, "id")?.to_string();
+                let fields = cmd.get("fields").map(Value::list).ok_or("erase needs a `fields` list")?.to_vec();
+                let Some(old) = table.get(&id) else { return Ok(reply("not_found", vec![])) };
+                let mut record = map(old);
+                for f in &fields {
+                    let f = f.as_str().ok_or("each erased field is text")?;
+                    record.0.retain(|(k, _)| k != f);
+                }
+                table.insert(id, Value::Map(record.clone()));
+                self.set_table(&kind, table);
+                Ok(reply("erased", vec![("record", Value::Map(record))]))
+            }
             "remove" => {
                 let id = text(cmd, "id")?;
                 if !table.contains(id) {
@@ -564,7 +579,8 @@ impl Scope {
         }
         let kind = text(cmd, "type")?.to_string();
         let t = self.types.get(&kind).cloned().ok_or_else(|| format!("the domain declares no record type `{kind}`"))?;
-        if let Some(change) = ["create", "update", "remove"].into_iter().find(|c| *c == op) {
+        if let Some(change) = ["create", "update", "remove", "erase"].into_iter().find(|c| *c == op) {
+            let change = if change == "erase" { "update" } else { change };
             if !self.grant.contains(&(kind.clone(), change)) {
                 return Err(format!("the operation declares no {change} of `{kind}`"));
             }
@@ -583,6 +599,16 @@ impl Scope {
             }
             if let Some((f, _)) = t.numbered.iter().find(|(f, _)| record.get(f).is_some()) {
                 return Err(format!("a component writes `{kind}.{f}`, which only the store numbers"));
+            }
+        }
+        if op == "erase" {
+            for f in cmd.get("fields").map(Value::list).unwrap_or(&[]).iter().map(|f| f.as_str().unwrap_or("")) {
+                if !t.fields.iter().any(|d| d == f) {
+                    return Err(format!("`{kind}` declares no field `{f}`"));
+                }
+                if t.required.iter().any(|r| r == f) || t.identity.iter().any(|i| i == f) {
+                    return Err(format!("a component erases `{kind}.{f}`, which every record of the type keeps"));
+                }
             }
         }
         let not_found = || Ok(reply("not_found", vec![]));
@@ -629,7 +655,7 @@ impl Scope {
                 }
                 Ok(out)
             }
-            "read" | "update" | "remove" => {
+            "read" | "update" | "erase" | "remove" => {
                 if !self.reaches(&kind, text(&cmd, "id")?) {
                     return not_found();
                 }
@@ -768,6 +794,15 @@ mod tests {
         let link = r#"{"id":"1/2","op":"create","record":{"contact":"1","group":"2"},"type":"group_membership"}"#;
         assert_eq!(call(&mut s, link), r#"{"outcome":"created","outputs":{"id":"1/2"}}"#);
         assert_eq!(call(&mut s, link), r#"{"outcome":"exists","outputs":{"id":"1/2"}}"#);
+    }
+
+    #[test]
+    fn erase_drops_fields_and_keeps_the_rest() {
+        let path = tmp("erase");
+        let mut s = RecordStore::open(path).unwrap();
+        call(&mut s, r#"{"op":"create","record":{"email":"a@b","name":"Ann"},"type":"contact"}"#);
+        assert_eq!(call(&mut s, r#"{"fields":["email"],"id":"1","op":"erase","type":"contact"}"#), r#"{"outcome":"erased","outputs":{"record":{"name":"Ann"}}}"#);
+        assert_eq!(call(&mut s, r#"{"fields":["email"],"id":"9","op":"erase","type":"contact"}"#), r#"{"outcome":"not_found","outputs":{}}"#);
     }
 
     #[test]
