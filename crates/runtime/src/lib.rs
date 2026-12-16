@@ -923,7 +923,7 @@ fn command_path(ingress: &Value) -> Option<&Value> {
 }
 
 /// Each event the run announced, inside the envelope the platform declares in its evidence policy
-/// (paper 04, section 4). Each carried record keeps the fields its event names, as they stand at
+/// (design 3c §4). Each carried record keeps the fields its event names, as they stand at
 /// commit. A request causes the event of a run it starts, and the run correlates it. An event that
 /// starts a run causes that run's event, which keeps the first event's actor and correlation.
 fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str, cause: Option<&Cause>) -> Result<Vec<Value>, String> {
@@ -987,7 +987,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 }
 
 /// [`run`], for a request or for an event. A run an event starts commits its delivery record and
-/// its cursor with its records and its log entry, whatever its outcome (paper 04, section 7.3).
+/// its cursor with its records and its log entry, whatever its outcome (design 3c §7.3).
 #[allow(clippy::too_many_arguments)]
 fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     cause: Option<&Cause>, delivery: Option<&Delivery>) -> Result<Ran, String> {
@@ -1030,7 +1030,7 @@ fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, call
         sc.store.discard();
     } else {
         ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());
-        // each changed record carries its State Atom envelope (paper 03, section 4.5)
+        // each changed record carries its record envelope (design 3b §2.3)
         let affects: Vec<Value> = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "intent", "affects"]))
             .map(|l| l.list().to_vec()).unwrap_or_default();
         let state_of = |kind: &str| affects.iter()
@@ -1111,7 +1111,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new() };
 
     // the authorization, before the entries. A run an event starts has no caller to authorize: the
-    // standing policy its event path names authorizes it instead (paper 04, section 5)
+    // standing policy its event path names authorizes it instead (design 3c §5)
     let auth = if cause.is_some() { 0 } else { int(entry.get("authorization")) };
     if let Some(c) = cause {
         if let Err(why) = standing_policy(snap, &mut ran, c, intent, &ingress, &class_of) {
@@ -1387,8 +1387,8 @@ pub fn captured_input(input: &str, value: &Value) -> Result<String, String> {
 
 /// Run one request end to end: debug log, the run, and its execution record. Gives the run and
 /// the record's identity. Every run writes a record, whether it ends, is refused or stops. The
-/// platform scheduler then delivers each event the domain's trail owes a listener (paper 04,
-/// section 7), each delivery a run with its own record.
+/// platform scheduler then delivers each event the domain's trail owes a listener (design 3c
+/// §7), each delivery a run with its own record.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<(Ran, String), String> {
     Ok(serve_all(snap, host, places_at, evidence, public, caller, request, fuel, overrides)?.0)

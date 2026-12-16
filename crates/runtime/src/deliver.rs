@@ -1,5 +1,5 @@
 //! `deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--release <event_id> | --again <event_id>]`:
-//! the platform scheduler's listener, on demand (paper 04, section 7).
+//! the platform scheduler's listener, on demand (design 3c §7).
 //!
 //! - **With no option, it delivers what the domain's trail owes.** Each event goes to every
 //!   operation whose ingress listens for it, one delivery at a time, until the listener owes none.
@@ -7,7 +7,7 @@
 //!   release.
 //! - **`--release <event_id>` is the operator's release of a parked event (E4).** The listener then
 //!   delivers it, and the events about the same record that waited behind it, in order.
-//! - **`--now <time>` gives the scheduler the time** (paper 05, section 2.4). It raises each time
+//! - **`--now <time>` gives the scheduler the time** (design 3d §2.4). It raises each time
 //!   event due by then before it delivers, so a test needs no waiting. The time is one the trail
 //!   stamps, such as `2026-12-11T09:00:00.000Z`, or `+<seconds>` past the clock. With no `--now`,
 //!   the scheduler reads the clock.

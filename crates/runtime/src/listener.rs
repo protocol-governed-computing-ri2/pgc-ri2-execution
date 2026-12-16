@@ -1,4 +1,4 @@
-//! The listener (paper 04, sections 5 to 7): what a run an event starts needs, and the platform
+//! The listener (design 3c §5 to §7): what a run an event starts needs, and the platform
 //! scheduler that delivers a domain's events to the operations they start.
 //!
 //! - **A standing policy authorizes each run an event starts.** The ingress's event path names a row
@@ -14,16 +14,16 @@
 //!   same record wait behind it. The operator's release delivers them in order.
 //! - **A repeat drops by its delivery key,** the workflow and the `event_id`, and a delivery record
 //!   says so.
-//! - **A join takes an event only when its record stands in a listed state** (paper 05, section 3).
+//! - **A join takes an event only when its record stands in a listed state** (design 3d §3).
 //!   The listener reads the state from the store at delivery. Any other state settles the delivery
 //!   as `not_taken`, with a delivery record and no run.
-//! - **Time enters only as a time event the scheduler raises** (paper 05, section 2.4). Each deadline
+//! - **Time enters only as a time event the scheduler raises** (design 3d §2.4). Each deadline
 //!   path waits for records of one type in one state. When a record has stood there for the path's
 //!   seconds, the scheduler adds a time event to the trail, in an entry of its own. Its identity is
 //!   the digest of the record type, the record, the state, the time the record entered the state and
 //!   the seconds, so raising it again adds nothing. The listener delivers it like any event, and
 //!   settles it as `not_taken` when the record has moved on since.
-//! - **Another member's event enters only as a relayed event** (paper 01, section 7). The relay
+//! - **Another member's event enters only as a relayed event** (design 2a §7). The relay
 //!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
 //!   entry of its own. A member event path takes it like any event, and the subscriber's own
 //!   constitution authorizes the run.
@@ -36,8 +36,8 @@ use crate::{iso_of, ms_of};
 use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 
-/// The event that starts a run, and the event path its ingress takes it through (paper 05,
-/// section 2.2).
+/// The event that starts a run, and the event path its ingress takes it through (design 3d
+/// §2.2).
 pub struct Cause {
     /// The event as the trail holds it, inside its envelope.
     pub event: Value,
@@ -53,7 +53,7 @@ impl Cause {
     }
 }
 
-/// What a delivery commits beside its run (paper 04, section 7.3).
+/// What a delivery commits beside its run (design 3c §7.3).
 pub struct Delivery {
     pub workflow: String,
     pub event_id: String,
@@ -81,7 +81,7 @@ pub(crate) fn carried(event: &Value) -> Value {
     }).collect()))
 }
 
-/// The standing policy that authorizes a run an event starts (paper 04, section 5). The event path
+/// The standing policy that authorizes a run an event starts (design 3c §5). The event path
 /// names a row of its own domain's constitution, and the row must authorize the workflow's operation
 /// on the event. A row with a condition holds the event to it. The decision joins the run's rules,
 /// and a condition that does not hold refuses the run. An error is why the run stops: a policy it
@@ -146,8 +146,8 @@ pub(crate) fn map_of(m: &Map, key: &str) -> Map {
     m.get(key).and_then(Value::as_map).cloned().unwrap_or_default()
 }
 
-/// The listener's bookkeeping for one delivery, staged in its run's own commit (paper 04, section
-/// 7.3). A declared outcome, a refusal included, completes the delivery and moves the cursor past
+/// The listener's bookkeeping for one delivery, staged in its run's own commit (design 3c
+/// §7.3). A declared outcome, a refusal included, completes the delivery and moves the cursor past
 /// the event. A run that stops is a failed attempt. Within the platform's bound the cursor stays,
 /// so the listener tries again. At the bound the listener parks the event and moves the cursor past
 /// it. The events the cursor passes that wait behind a parked event join that event's holds.
@@ -254,7 +254,7 @@ pub(crate) fn listener_settings(snap: &Snapshot) -> Result<(i64, i64), String> {
     Ok((p, a))
 }
 
-/// The partition key of an event (paper 04, section 7.1): the identifier of the record its event
+/// The partition key of an event (design 3c §7.1): the identifier of the record its event
 /// names as `subject`, or its own `event_id` when it names none. A time event's key is its record.
 pub(crate) fn key_of(snap: &Snapshot, ev: &Value) -> String {
     if ev.get("entered_at").is_some() {
@@ -362,7 +362,7 @@ pub(crate) fn time_event(record_type: &str, record: &str, state: &str, entered_a
     Ok(map(facts.into_iter().chain([("event_id", s(&event_id))]).collect()))
 }
 
-/// The platform scheduler's clock (paper 05, section 2.4). At `now`, in milliseconds, it raises each
+/// The platform scheduler's clock (design 3d §2.4). At `now`, in milliseconds, it raises each
 /// time event that has come due and that the trail does not hold yet, each in a log entry of its own,
 /// committed alone. Only the scheduler reads the clock. Gives the number of events raised.
 pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Result<usize, String> {
@@ -439,7 +439,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Valu
     Ok(None)
 }
 
-/// The platform scheduler's listener (paper 04, section 7). It delivers every event the domain's
+/// The platform scheduler's listener (design 3c §7). It delivers every event the domain's
 /// trail holds to each operation whose ingress listens for it, one delivery at a time, until it owes
 /// none. Each delivery is a run with its own execution record. Gives each run and its record.
 #[allow(clippy::too_many_arguments)]
@@ -528,7 +528,7 @@ pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &s
 }
 
 
-/// The platform's relay (paper 01, section 7). For each subscription the federation's manifest
+/// The platform's relay (design 2a §7). For each subscription the federation's manifest
 /// lists, it copies each event the publisher's trail holds into the subscriber's trail, in an entry
 /// of its own, committed alone. It reads the manifest only from its sealed, accepted snapshot. An
 /// event the subscriber's trail holds already, by its `event_id`, it copies no more. Gives each

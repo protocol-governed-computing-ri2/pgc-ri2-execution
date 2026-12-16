@@ -3,7 +3,7 @@
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
-//! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
+//! **Each stored record carries its record envelope** (design 3b §2.3), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
 //! `state`; `written_by`, the workflow and the run, by its interaction digest; and the `snapshot` the
 //! run executed under. The runtime stamps the envelopes of a run's changes before it commits. A
@@ -161,7 +161,7 @@ impl RecordStore {
         Ok(())
     }
 
-    /// Stamp the State Atom envelope of each record the run changed (paper 03, section 4.5). `state_of`
+    /// Stamp the record envelope of each record the run changed (design 3b §2.3). `state_of`
     /// gives the lifecycle state the run's workflow moves a type to, when it names one; otherwise a
     /// record keeps the state its envelope held. A removed record's envelope goes with it.
     pub fn stamp(&mut self, workflow: &str, run: &str, snapshot: &str, state_of: impl Fn(&str) -> Option<String>) {
@@ -219,7 +219,7 @@ impl RecordStore {
         map(&self.data).get("log").map(|l| l.list().to_vec()).unwrap_or_default()
     }
 
-    /// The listener's own part of the store (paper 04, section 7): `cursors`, by workflow and
+    /// The listener's own part of the store (design 3c §7): `cursors`, by workflow and
     /// partition; `deliveries`, one per attempt; `parked`, each with the events it holds; and `retry`,
     /// the events an operator released, by workflow, in order. A component never reaches it.
     pub fn listener(&self) -> Map {
