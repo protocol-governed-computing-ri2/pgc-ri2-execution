@@ -466,7 +466,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let request = inputs_of(&l.path, &ev)?;
         let caller = ev.str_at(&["initiating_actor_id"]).unwrap_or("").to_string();
         let cause = Cause { event: ev, path: l.path.clone() };
-        out.push(serve_with(snap, host, places_at, evidence, &l.public, &caller, &request, fuel, overrides, Some(&cause), Some(&d))?);
+        out.push(serve_with(snap, host, places_at, evidence, &l.public, &caller, &request, fuel, overrides, Some(&cause), Some(&d), None)?);
         // each delivery commits its record, so the listener never owes the same attempt twice
         if list_of(&records::RecordStore::open(path.clone())?.listener(), "deliveries").len() != before + 1 {
             return Err(format!("the delivery of {} to {} did not commit", d.event_id, d.workflow));

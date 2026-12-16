@@ -10,6 +10,10 @@ name = "run"
 path = "src/main.rs"
 
 [[bin]]
+name = "ready"
+path = "src/ready.rs"
+
+[[bin]]
 name = "deliver"
 path = "src/deliver.rs"
 

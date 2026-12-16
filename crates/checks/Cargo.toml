@@ -18,6 +18,10 @@ name = "run-scenario"
 path = "src/run_scenario.rs"
 
 [[bin]]
+name = "run-state-cases"
+path = "src/run_state_cases.rs"
+
+[[bin]]
 name = "stand-in"
 path = "src/stand_in.rs"
 

@@ -206,7 +206,9 @@ impl Default for Host {
 
 /// Every import this host provides, as `component.name`. A snapshot whose components import anything else
 /// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
-pub const PROVIDES: [&str; 9] = ["pgc.keyed_hash", "pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.secret_hash", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
+/// No component reaches a record: the platform's state workflows alone read and change records (D104),
+/// so the host provides neither `pgc.record` nor `pgc.store_records`.
+pub const PROVIDES: [&str; 7] = ["pgc.keyed_hash", "pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.secret_hash", "pgc.target_append", "pgc.target_query"];
 
 impl Host {
     /// Load a component. Refuses bytes that are not a valid core module.

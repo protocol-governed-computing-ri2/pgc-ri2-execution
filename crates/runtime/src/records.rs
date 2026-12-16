@@ -12,6 +12,12 @@
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
 //! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
 //!   that file over the store. A run that never commits leaves the file as it was (SM-7a).
+//! - **A commit takes the store's lock, checks the store's revision, and writes** (decision 8,
+//!   design 3b §7.1). The lock is a file beside the store, `records.lock`, that one commit creates and
+//!   removes. Under the lock, the commit compares the store on disk with the store the run opened. A
+//!   store another run changed in between refuses the commit, and the runtime runs the workflow
+//!   again against the new revision. The check covers the whole store, so it is stricter than one
+//!   check per record the run read; partitions wait for slice 3.
 //! - **A guard beside the store names its last commit.** Before the rename, a commit writes
 //!   `records.guard`: the digest of the store before it and after it. The store opens only when its
 //!   digest is one of the two, so a store changed outside the runtime is refused. A store that does
@@ -77,6 +83,32 @@ pub struct RecordStore {
     pub secret: Option<Vec<u8>>,
 }
 
+/// What a commit that lost the revision check says.
+pub const LOST: &str = "another run committed first, so the store's revision changed";
+
+/// The store's lock: a file one commit creates, and removes when it is done. A commit that finds
+/// it waits, within a bound.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(path: PathBuf) -> Result<Lock, String> {
+        for _ in 0..5000 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Lock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Err(format!("{} stays held, so the store cannot commit", path.display()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
 fn map(v: &Value) -> Map {
     v.as_map().cloned().unwrap_or_default()
 }
@@ -136,10 +168,29 @@ impl RecordStore {
         self.staged
     }
 
-    /// Write every staged change, whole: a new file beside the store, renamed over it.
+    /// Write every staged change, whole: a new file beside the store, renamed over it. An error
+    /// when another run committed since this store opened.
     pub fn commit(&mut self) -> Result<(), String> {
+        if self.commit_checked()? { Ok(()) } else { Err(LOST.to_string()) }
+    }
+
+    /// [`commit`](Self::commit), under the store's lock. False when the store on disk is no longer
+    /// the one this store opened: another run committed first, so this commit writes nothing.
+    pub fn commit_checked(&mut self) -> Result<bool, String> {
         if !self.staged {
-            return Ok(());
+            return Ok(true);
+        }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let _lock = Lock::take(self.path.with_extension("lock"))?;
+        let now = match std::fs::read(&self.path) {
+            Ok(bytes) => digest(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
+            Err(e) => return Err(format!("{}: {e}", self.path.display())),
+        };
+        if now != self.on_disk {
+            return Ok(false);
         }
         let bytes = canonical_value(&self.data).map_err(|e| e.0)?;
         if let Some(dir) = self.path.parent() {
@@ -158,7 +209,42 @@ impl RecordStore {
         self.on_disk = after;
         self.opened = self.data.clone();
         self.staged = false;
-        Ok(())
+        Ok(true)
+    }
+
+    /// The file that holds the store.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// One named part of the store beside its records: `types`, the record types readiness
+    /// established, or `requests`, each request identity the runtime bound.
+    pub fn part(&self, key: &str) -> Map {
+        map(&self.data).get(key).map(map).unwrap_or_default()
+    }
+
+    /// Stage one named part of the store. It commits with the store's other writes.
+    pub fn set_part(&mut self, key: &str, part: Map) {
+        let mut data = map(&self.data);
+        data.insert(key.into(), Value::Map(part));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
+    /// True when the store holds at least one record.
+    pub fn holds_records(&self) -> bool {
+        map(&self.data).get("records").map(map).unwrap_or_default().0.iter().any(|(_, t)| !map(t).0.is_empty())
+    }
+
+    /// The record envelope of the record of type `kind` with identifier `id`: its revision, state,
+    /// writer and snapshot.
+    pub fn envelope(&self, kind: &str, id: &str) -> Option<Value> {
+        map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id])).cloned()
+    }
+
+    /// Each record of type `kind`, by identifier.
+    pub fn records_of(&self, kind: &str) -> Map {
+        self.table(kind)
     }
 
     /// Stamp the record envelope of each record the run changed (design 3b §2.3). `state_of`
@@ -478,6 +564,24 @@ impl Scope {
         Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant, returned: 0, repeat: 1, stretch: 1 })
     }
 
+    /// The fields of `kind` that are unique within the service (design 3b §7.4).
+    pub fn unique_fields(&self, kind: &str) -> Vec<String> {
+        self.types.get(kind).map(|t| t.unique.iter().filter(|(_, w)| w == "service").map(|(f, _)| f.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The record of `kind`, other than `except`, whose `field` holds `value`, ignoring letter case and
+    /// the spaces at either end. A state workflow asks before it stages a create or an update, so a
+    /// value already in use ends in `duplicate`, and never in a failed commit.
+    pub fn holder(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> Option<String> {
+        let want = value.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        self.store.table(kind).0.iter()
+            .find(|(id, r)| Some(id.as_str()) != except && map(r).get(field).and_then(Value::as_str).is_some_and(|v| v.trim().to_lowercase() == want))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Check the whole store against the declared rules before it commits: each record holds its
     /// required fields, each unique field is unique within its owner or the service, no two records
     /// share an identity, each link joins two records that exist, and each link keeps its
@@ -525,7 +629,14 @@ impl Scope {
                         _ => String::new(),
                     };
                     if let Some(v) = record.get(field) {
-                        if !seen.insert((field.clone(), owner, String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned())) {
+                        // text compares as a state workflow compares it: ignoring letter case and the
+                        // spaces at either end; an empty text holds no value
+                        let value = match v {
+                            Value::Str(t) if t.trim().is_empty() => continue,
+                            Value::Str(t) => t.trim().to_lowercase(),
+                            _ => String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned(),
+                        };
+                        if !seen.insert((field.clone(), owner, value)) {
                             return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
                         }
                     }
@@ -984,6 +1095,38 @@ mod tests {
         assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
         std::fs::remove_file(&path).unwrap();
         assert!(RecordStore::open(path).is_err());
+    }
+
+    // ---------- the revision check at commit ----------
+
+    #[test]
+    fn a_commit_after_another_runs_commit_writes_nothing() {
+        let path = tmp("revision");
+        let (mut first, mut second) = (RecordStore::open(path.clone()).unwrap(), RecordStore::open(path.clone()).unwrap());
+        call(&mut first, ADD_ANN);
+        call(&mut second, ADD_BOB);
+        assert!(second.commit_checked().unwrap());
+        // the first store opened before the second committed, so its commit loses
+        assert!(!first.commit_checked().unwrap());
+        assert_eq!(first.commit().unwrap_err(), LOST);
+        let held = RecordStore::open(path.clone()).unwrap();
+        assert_eq!(held.records_of("contact").0.len(), 1);
+        assert!(!path.with_extension("lock").exists());
+        // a store opened after the commit commits on the new revision
+        let mut third = RecordStore::open(path.clone()).unwrap();
+        call(&mut third, ADD_ANN);
+        assert!(third.commit_checked().unwrap());
+    }
+
+    #[test]
+    fn a_held_lock_waits_and_then_refuses() {
+        let path = tmp("lock");
+        std::fs::write(path.with_extension("lock"), b"").unwrap();
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, ADD_ANN);
+        assert!(s.commit().unwrap_err().contains("stays held"));
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        assert!(s.commit_checked().unwrap());
     }
 
     // ---------- the request log ----------
