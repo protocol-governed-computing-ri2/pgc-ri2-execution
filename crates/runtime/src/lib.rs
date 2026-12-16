@@ -1361,6 +1361,9 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
     let duplicate = |sc: &records::Scope, except: Option<&str>| -> Option<String> {
         sc.unique_fields(&kind).into_iter().find(|f| inputs.get(f).and_then(Value::as_str).is_some_and(|v| sc.holder(&kind, f, v, except).is_some()))
     };
+    // a read shows only the fields its step makes visible (S9)
+    let visible: Vec<String> = handler.get("visible").map(Value::list).unwrap_or(&[]).iter().map(|w| snap.name(int(Some(w))).map(String::from)).collect::<Result<_, _>>()?;
+    let shown = |record: &Value| Value::Map(Map(record.as_map().map(|m| m.0.iter().filter(|(k, _)| visible.contains(k)).cloned().collect()).unwrap_or_default()));
     let gave = |o: &str, pairs: Vec<(&str, Value)>| StateDone::Gave(o.to_string(), Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()));
     // the record a read, update or delete names, as the caller may see it
     let current = |sc: &mut records::Scope| -> Result<Option<(String, Value)>, String> {
@@ -1383,7 +1386,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         "read" if id.is_some() => match current(&mut sc)? {
             None => Ok(gave("not_found", vec![])),
             Some((id, record)) if !guard_holds(&sc, &id, &record) => Ok(StateDone::Guarded),
-            Some((_, record)) => Ok(gave("found", vec![("record", record), ("revision", Value::Int(1))])),
+            Some((_, record)) => Ok(gave("found", vec![("record", shown(&record)), ("revision", Value::Int(1))])),
         },
         "read" => {
             // a selection: every record whose fields, or lifecycle state, match each given input
@@ -1396,6 +1399,13 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
                     want.is_empty() || held.is_some_and(|h| h.trim().to_lowercase() == want)
                 })
             }).cloned().collect();
+            // a selection shows at most its bound, in the order the records were created (S9)
+            let at_most = int(handler.get("at_most"));
+            if at_most < 1 {
+                return Err(format!("{} reads a selection of `{kind}` with no bound", workflow));
+            }
+            let rows = rows.into_iter().take(at_most as usize)
+                .map(|row| map(vec![("id", s(row.str_at(&["id"]).unwrap_or(""))), ("record", shown(row.get("record").unwrap_or(&Value::Int(0))))])).collect();
             Ok(gave("listed", vec![("records", Value::List(rows))]))
         }
         "update" | "delete" => {

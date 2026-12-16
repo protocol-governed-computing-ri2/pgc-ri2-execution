@@ -6,7 +6,10 @@
 //! - a request: its `caller`, `operation`, `request` and the outcome it must `expect`. It may name
 //!   `as`, to keep the identifier its run gives for later `@name`s; `request_id`, its request
 //!   identity; `replay: true`, when its run must return an earlier run's committed outcome; and
-//!   `unchanged: true`, when the store's records must stay as they were;
+//!   `unchanged: true`, when the store's records must stay as they were; `shows_only`, the fields a
+//!   read may show, so each record it gives holds no other; and `count`, how many records it gives;
+//! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
+//!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
 //!   before the first commits, so the first loses the revision check and runs again.
 //!
@@ -48,6 +51,16 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Result<Value, String> {
     })
 }
 
+/// A step with each `{n}` in its text replaced by `k`.
+fn numbered(v: &Value, k: i64) -> Value {
+    match v {
+        Value::Str(t) => Value::Str(t.replace("{n}", &k.to_string())),
+        Value::Map(m) => Value::Map(Map(m.0.iter().map(|(a, x)| (a.clone(), numbered(x, k))).collect())),
+        Value::List(l) => Value::List(l.iter().map(|x| numbered(x, k)).collect()),
+        other => other.clone(),
+    }
+}
+
 struct Ctx {
     snapshot: PathBuf,
     data: PathBuf,
@@ -79,6 +92,22 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     if step.get("unchanged") == Some(&Value::Bool(true)) && format!("{before:?}") != format!("{after:?}") {
         wrong.push(format!("step {n} changes the store's records, and expects none changed"));
     }
+    let given: Vec<Value> = ran.path.iter().rev().find_map(|p| p.outputs.get("records").map(|r| r.list().to_vec())
+        .or_else(|| p.outputs.get("record").map(|r| vec![Value::Map(Map(vec![("record".into(), r.clone())]))]))).unwrap_or_default();
+    if let Some(allowed) = step.get("shows_only").map(Value::list) {
+        for row in &given {
+            for (k, _) in row.get("record").and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
+                if !allowed.contains(&Value::Str(k.clone())) {
+                    wrong.push(format!("step {n} shows `{k}`, which it may not"));
+                }
+            }
+        }
+    }
+    if let Some(Value::Int(want)) = step.get("count") {
+        if given.len() as i64 != *want {
+            wrong.push(format!("step {n} gives {} records, and expects {want}", given.len()));
+        }
+    }
     if let Some(name) = step.str_at(&["as"]) {
         match ran.path.iter().rev().find_map(|s| s.outputs.get("id").and_then(Value::as_str)) {
             Some(id) => {
@@ -103,6 +132,15 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<Vec<Str
                 if outcome != want {
                     wrong.push(format!("step {n}: readiness gives {outcome} for {space} {kind}, and expects {want}"));
                 }
+            }
+            continue;
+        }
+        if let (Some(Value::Int(times)), Some(each)) = (step.get("repeat"), step.get("step")) {
+            for k in 1..=*times {
+                let one = numbered(each, k);
+                let before = open()?.part("records");
+                let ran = serve(snap, cx, &one, &ids)?;
+                judge(&one, &ran, n, &before, &open()?.part("records"), &mut ids, &mut wrong);
             }
             continue;
         }
