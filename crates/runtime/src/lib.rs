@@ -191,6 +191,9 @@ pub struct Ran {
     /// For a retry under a request identity already bound: the run whose committed outcome it
     /// returns. Such a retry runs no step and changes nothing.
     pub replay_of: Option<String>,
+    /// The public response: each output the egress declares, taken from the step that ended the
+    /// run. Every client shows this and nothing else (H5).
+    pub response: Map,
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -293,7 +296,9 @@ impl Snapshot {
                     let loose = a.str_at(&["declaration", "same_when"]) == Some("ignoring_case_and_repeated_spaces");
                     let keyed = a.str_at(&["declaration", "identified_by"]) == Some("keyed_address");
                     let numbered = declared.iter().filter_map(|f| Some((name(f)?, f.get("numbered_within")?.list().iter().filter_map(Value::as_str).map(String::from).collect()))).collect();
-                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered });
+                    let reserves = a.at(&["declaration", "reserves"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from).collect();
+                    let kinds = declared.iter().filter_map(|f| Some((name(f)?, f.str_at(&["type"])?.to_string()))).collect();
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered, reserves, kinds });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
@@ -853,6 +858,12 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
     ran.outcome = "stopped".into();
     ran.result_class = "unavailable".into();
     ran.failure = Some(why);
+    // a run that stopped committed nothing, so it shows nothing it staged (H9)
+    ran.response = Map::default();
+    ran.announced.clear();
+    for step in ran.path.iter_mut() {
+        step.outputs = Map::default();
+    }
     ran
 }
 
@@ -898,11 +909,35 @@ fn sealed_types(snap: &Snapshot, ns: &str) -> Result<Vec<(String, String, String
     Ok(out)
 }
 
-/// The namespaces of the snapshot that seal at least one record type, in order.
+/// The identities down a snapshot's chain: the snapshot itself, then each baseline, as far as the
+/// store's names index follows it. A release succeeds every release on its chain (H11).
+fn chain_of(snap: &Snapshot) -> Vec<String> {
+    let mut out = vec![snap.identity.clone()];
+    let mut at = snap.dir.clone();
+    loop {
+        let Ok(bytes) = std::fs::read(at.join("root.json")) else { break };
+        let id = digest(&bytes);
+        if !out.contains(&id) {
+            out.push(id);
+        }
+        let Some(baseline) = from_canonical(&bytes).ok().and_then(|r| r.str_at(&["provenance", "baseline"]).map(String::from)) else { break };
+        if out.contains(&baseline) && baseline != snap.identity {
+            break;
+        }
+        let Ok((_, _, store)) = pgc_ri2_snapshot_format::names::placed(&at) else { break };
+        match pgc_ri2_snapshot_format::names::locate(&store, &baseline) {
+            Ok(next) if next.join("root.json").is_file() && next != at => at = next,
+            _ => break,
+        }
+    }
+    out
+}
+
+/// The namespaces of the snapshot's domains, in order: every namespace but the platform's. A
+/// namespace whose last record type retired still counts, so readiness can retire it (H11).
 fn namespaces_with_records(snap: &Snapshot) -> Vec<String> {
-    let mut out: Vec<String> = snap.artifacts.iter()
-        .filter(|(_, a)| matches!(a.str_at(&["envelope", "kind"]), Some("object_type" | "link_type")))
-        .filter_map(|(id, _)| id.split_once("::").map(|(ns, _)| ns.to_string())).collect();
+    let mut out: Vec<String> = snap.artifacts.keys()
+        .filter_map(|id| id.split_once("::").map(|(ns, _)| ns.to_string())).filter(|ns| ns != "platform").collect();
     out.sort();
     out.dedup();
     out
@@ -955,12 +990,17 @@ pub fn ready(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, Strin
             return Err(format!("the store of {ns} holds records and no record type, so readiness establishes nothing in it"));
         }
         let sealed = sealed_types(snap, &ns)?;
+        // a release changes a record type only when it succeeds the release that established it (H11)
+        let chain = chain_of(snap);
+        let succeeds = |t: &Value| t.str_at(&["established_by"]).is_some_and(|e| chain.iter().any(|c| c == e));
         let mut migrated = false;
         for (name, id, declared) in &sealed {
             let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
                 ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision))]);
             match types.get(name).cloned() {
                 Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.clone(), name.clone(), "ready".into())),
+                Some(t) if !succeeds(&t) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it, {}",
+                    snap.identity, t.str_at(&["established_by"]).unwrap_or("none"))),
                 Some(t) => {
                     let shape = |v: &Value| (v.str_at(&["name"]).unwrap_or("").to_string(), v.clone());
                     let old: Vec<(String, Value)> = t.get("fields").map(Value::list).unwrap_or(&[]).iter().map(shape).collect();
@@ -979,6 +1019,10 @@ pub fn ready(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, Strin
                         }
                     }
                     let drop: Vec<String> = old.iter().filter(|(o, _)| !new.iter().any(|(f, _)| f == o)).map(|(o, _)| o.clone()).collect();
+                    // dropping a field loses what records hold, so it needs a migration the change request declares
+                    if let Some(f) = drop.first() {
+                        return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` leaves the type, and no declared migration keeps or discards its values"));
+                    }
                     store.migrate(name, &add, &drop);
                     migrated = true;
                     let revision = match t.get("revision") { Some(Value::Int(r)) => *r, _ => 1 } + 1;
@@ -993,6 +1037,9 @@ pub fn ready(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, Strin
         }
         let retired: Vec<String> = types.0.iter().map(|(k, _)| k.clone()).filter(|k| !sealed.iter().any(|(n, _, _)| n == k)).collect();
         for name in retired {
+            if !types.get(&name).is_some_and(|t| succeeds(t)) {
+                return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it", snap.identity));
+            }
             let held = store.records_of(&name).0.len();
             if held > 0 {
                 return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: {held} of its records remain, and the store keeps them"));
@@ -1037,7 +1084,7 @@ fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &
         pretty(&Value::Map(Map(types)), 0, &mut text);
         text.push('\n');
         let path = state.join(ns).join(format!("{file}.json"));
-        let next = path.with_extension("next");
+        let next = path.with_extension(format!("next.{}", std::process::id()));
         std::fs::write(&next, text).map_err(|e| format!("{}: {e}", next.display()))?;
         std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -1062,17 +1109,6 @@ fn pretty(v: &Value, depth: usize, out: &mut String) {
         }
         other => out.push_str(&String::from_utf8_lossy(&canonical_value(other).unwrap_or_default())),
     }
-}
-
-/// The scope a run of `workflow` gives `caller` over the store at `path`: the same scope the
-/// runtime builds, for the component checks.
-pub fn scope_for(snap: &Snapshot, workflow: &str, path: PathBuf, caller: &str, secret: Option<Vec<u8>>) -> Result<records::Scope, String> {
-    let wf = *snap.ids_of(workflow).ok_or_else(|| format!("the plan holds no workflow {workflow}"))?;
-    let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("workflow")) == wf)
-        .ok_or_else(|| format!("no operation runs {workflow}"))?;
-    let auth = int(entry.get("authorization"));
-    let decl = if auth != 0 { Some(snap.artifact(auth)?) } else { None };
-    scope_at(snap, decl, path, workflow, caller, secret)
 }
 
 fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str, caller: &str, secret: Option<Vec<u8>>) -> Result<records::Scope, String> {
@@ -1260,11 +1296,10 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         return Ok((ran, false));
     };
     let mut sc = scope.borrow_mut();
-    // the run's identity: its request, the domain's chain head before it, and the snapshot. A replay
-    // of the run from the same state gives the same identity, and the next run a new one
-    let previous = std::fs::read_to_string(chain_head(&places_at.data, &ns)).map(|t| t.trim().to_string()).ok();
-    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("snapshot", s(&snap.identity))]
-        .into_iter().chain(previous.map(|p| ("previous", s(&p)))).collect())).map_err(|r| r.0)?);
+    // the run's identity: its interaction, the snapshot, and the store's committed sequence. A
+    // replay of the same history gives the same identities; no clock enters them (H10)
+    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("sequence", Value::Int(sc.store.sequence())),
+        ("snapshot", s(&snap.identity))])).map_err(|r| r.0)?);
     // a faulty component may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
     if ran.failure.is_none() && ran.refused_by.is_none() {
@@ -1327,6 +1362,10 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         if let Some(w) = &ran.says {
             entry.push(("says", s(w)));
         }
+        // the binding keeps the response's plain values, such as an identifier or an answer, and
+        // never a record's content, so no personal field outlives a forgotten record in it
+        let kept: Vec<(String, Value)> = ran.response.0.iter().filter(|(_, v)| !matches!(v, Value::Map(_) | Value::List(_))).cloned().collect();
+        entry.push(("response", Value::Map(Map(kept))));
         bound.insert(digest(id.as_bytes()), map(entry));
         sc.store.set_part("requests", bound);
     }
@@ -1336,15 +1375,18 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             between();
         }
     }
-    match sc.store.commit_checked() {
-        Ok(true) if wrote => {
-            if let Err(e) = write_views(snap, &ns, &sc.store, &places_at.data) {
-                drop(sc);
-                ran = stop(ran, None, format!("the record store committed, and its view did not write: {e}"));
+    // the views follow the commit under the store's lock. A view that does not write leaves the
+    // commit and its outcome in place: a marker asks the next run to write it again (H9)
+    let stale = places_at.data.join(&ns).join("views.stale");
+    match sc.store.commit_then(|committed| write_views(snap, &ns, committed, &places_at.data)) {
+        Ok((true, refused)) => {
+            if wrote && refused.is_some() {
+                let _ = std::fs::write(&stale, b"");
+            } else if wrote {
+                let _ = std::fs::remove_file(&stale);
             }
         }
-        Ok(true) => {}
-        Ok(false) => return Ok((ran, true)),
+        Ok((false, _)) => return Ok((ran, true)),
         Err(e) => {
             drop(sc);
             ran = stop(ran, None, format!("the record store did not commit: {e}"));
@@ -1394,7 +1436,17 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(|a| a.str_at(&["to"])).map(String::from);
     let lifecycle = snap.artifact(rt)?.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[]).iter()
         .find(|f| f.str_at(&["role"]) == Some("lifecycle")).and_then(|f| f.str_at(&["name"])).map(String::from);
+    // the fields the record type normalizes: the platform stores and compares one form (H2)
+    let declared = snap.artifact(rt)?.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[]).to_vec();
+    let normalized: Vec<String> = declared.iter().filter(|f| f.str_at(&["normalize"]) == Some("lower_case_trimmed"))
+        .filter_map(|f| f.str_at(&["name"]).map(String::from)).collect();
+    let norm = |f: &str, v: &str| if normalized.iter().any(|n| n == f) { v.trim().to_lowercase() } else { v.to_string() };
     let mut inputs = inputs.clone();
+    for (k, v) in inputs.0.iter_mut() {
+        if let Value::Str(t) = v {
+            *t = norm(k, t);
+        }
+    }
     if let (Some(field), Some(to)) = (&lifecycle, &to) {
         if verb == "create" || verb == "update" {
             inputs.insert(field.clone(), s(to));
@@ -1406,7 +1458,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         guard.is_empty() || guard.iter().any(|alt| {
             let caller_is = alt.str_at(&["caller_is"]).is_none_or(|c| c == caller);
             let field = match alt.get("field") {
-                Some(f) => snap.name(int(Some(f))).ok().and_then(|f| record.str_at(&[f])) == Some(caller),
+                Some(f) => snap.name(int(Some(f))).ok().is_some_and(|f| record.str_at(&[f]) == Some(norm(f, caller).as_str())),
                 None => true,
             };
             let in_state = match alt.get("in_state") {
@@ -1416,8 +1468,20 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
             caller_is && field && in_state
         })
     };
+    // a create or a selection has no record to test, so its guard tests only the caller (H6)
+    let caller_holds = || -> Result<bool, String> {
+        if guard.iter().any(|alt| alt.get("field").is_some() || alt.get("in_state").is_some()) {
+            return Err(format!("{workflow} guards a {verb} with a record test, which only a step on one record may hold"));
+        }
+        Ok(guard.is_empty() || guard.iter().any(|alt| alt.str_at(&["caller_is"]) == Some(caller)))
+    };
+    // a value already held in its field, or anywhere in its reservation, ends in `duplicate` (H3)
     let duplicate = |sc: &records::Scope, except: Option<&str>| -> Option<String> {
-        sc.unique_fields(&kind).into_iter().find(|f| inputs.get(f).and_then(Value::as_str).is_some_and(|v| sc.holder(&kind, f, v, except).is_some()))
+        sc.unique_fields(&kind).into_iter().find(|f| inputs.get(f).and_then(Value::as_str).is_some_and(|v| sc.taken(&kind, f, v, except)))
+    };
+    let revision_of = |sc: &records::Scope, id: &str| match sc.store.envelope(&kind, id).and_then(|e| e.get("revision").cloned()) {
+        Some(Value::Int(n)) => n,
+        _ => 0,
     };
     // a read shows only the fields its step makes visible (S9)
     let visible: Vec<String> = handler.get("visible").map(Value::list).unwrap_or(&[]).iter().map(|w| snap.name(int(Some(w))).map(String::from)).collect::<Result<_, _>>()?;
@@ -1431,6 +1495,9 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
     };
     match verb.as_str() {
         "create" => {
+            if !caller_holds()? {
+                return Ok(StateDone::Guarded);
+            }
             if let Some(f) = duplicate(&sc, None) {
                 return Ok(gave("duplicate", vec![("field", s(&f))]));
             }
@@ -1444,19 +1511,33 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         "read" if id.is_some() => match current(&mut sc)? {
             None => Ok(gave("not_found", vec![])),
             Some((id, record)) if !guard_holds(&sc, &id, &record) => Ok(StateDone::Guarded),
-            Some((_, record)) => Ok(gave("found", vec![("record", shown(&record)), ("revision", Value::Int(1))])),
+            Some((id, record)) => Ok(gave("found", vec![("record", shown(&record)), ("revision", Value::Int(revision_of(&sc, &id)))])),
         },
         "read" => {
-            // a selection: every record whose fields, or lifecycle state, match each given input
+            if !caller_holds()? {
+                return Ok(StateDone::Guarded);
+            }
+            // a selection given no filter value lists nothing, when its query says so (H4)
+            let words = |k: &str| handler.get(k).map(Value::list).unwrap_or(&[]).iter().filter_map(|w| snap.name(int(Some(w))).ok().map(String::from)).collect::<Vec<_>>();
+            let empty_given = inputs.0.iter().any(|(_, v)| v.as_str().is_some_and(|t| t.trim().is_empty()));
+            let lists_nothing = handler.get("when_none").and_then(|w| snap.name(int(Some(w))).ok()) == Some("lists_nothing");
+            let states = words("states");
             let out = call(&mut sc, map(vec![("op", s("list")), ("type", s(&kind)), ("where", Value::Map(Map::default()))]))?;
-            let rows: Vec<Value> = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter().filter(|row| {
-                let rid = row.str_at(&["id"]).unwrap_or("");
-                inputs.0.iter().all(|(k, v)| {
-                    let want = v.as_str().unwrap_or("").trim().to_lowercase();
-                    let held = row.str_at(&["record", k]).map(String::from).or_else(|| sc.store.state_of(&kind, rid));
-                    want.is_empty() || held.is_some_and(|h| h.trim().to_lowercase() == want)
-                })
-            }).cloned().collect();
+            let rows: Vec<Value> = if lists_nothing && (inputs.0.is_empty() || empty_given) { Vec::new() } else {
+                out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter().filter(|row| {
+                    let rid = row.str_at(&["id"]).unwrap_or("");
+                    let state = sc.store.state_of(&kind, rid);
+                    (states.is_empty() || state.as_ref().is_some_and(|st| states.contains(st))) && inputs.0.iter().all(|(k, v)| {
+                        let want = v.as_str().unwrap_or("").trim().to_lowercase();
+                        let held = row.str_at(&["record", k]).map(String::from).or_else(|| state.clone());
+                        want.is_empty() || held.is_some_and(|h| h.trim().to_lowercase() == want)
+                    })
+                }).cloned().collect()
+            };
+            // a query that answers only whether a record matches gives that, and nothing else (H4)
+            if let Some(name) = handler.get("answers").and_then(|w| snap.name(int(Some(w))).ok()) {
+                return Ok(gave("listed", vec![(name, Value::Bool(!rows.is_empty()))]));
+            }
             // a selection shows at most its bound, in the order the records were created (S9)
             let at_most = int(handler.get("at_most"));
             if at_most < 1 {
@@ -1481,12 +1562,14 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
             if let Some(f) = duplicate(&sc, Some(&id)) {
                 return Ok(gave("duplicate", vec![("field", s(&f))]));
             }
-            let mut out = call(&mut sc, map(vec![("id", s(&id)), ("op", s("update")), ("record", Value::Map(inputs.clone())), ("type", s(&kind))]))?;
+            let revision = revision_of(&sc, &id) + 1;
+            call(&mut sc, map(vec![("id", s(&id)), ("op", s("update")), ("record", Value::Map(inputs.clone())), ("type", s(&kind))]))?;
             let erases: Vec<Value> = handler.get("erases").map(Value::list).unwrap_or(&[]).iter().filter_map(|w| snap.name(int(Some(w))).ok().map(s)).collect();
             if !erases.is_empty() {
-                out = call(&mut sc, map(vec![("fields", Value::List(erases)), ("id", s(&id)), ("op", s("erase")), ("type", s(&kind))]))?;
+                call(&mut sc, map(vec![("fields", Value::List(erases)), ("id", s(&id)), ("op", s("erase")), ("type", s(&kind))]))?;
             }
-            Ok(gave("updated", vec![("record", out.at(&["outputs", "record"]).cloned().unwrap_or(Value::Map(Map::default()))), ("revision", Value::Int(1))]))
+            // an update gives its revision, and never the stored record: only the egress decides what a caller sees (H5)
+            Ok(gave("updated", vec![("revision", Value::Int(revision))]))
         }
         other => Err(format!("a state step names the verb {other}, which no state workflow has")),
     }
@@ -1529,27 +1612,40 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
-        request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None };
+        request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default() };
 
     // readiness, before anything runs: a domain that keeps records runs only on a store readiness
     // established (decision 3)
-    if !sealed_types(snap, &ns)?.is_empty() {
+    // established (decision 3). The attempt opens its store once, here: readiness, the request
+    // identity and every step read the same opened store, so the commit's revision check covers
+    // them all (H8)
+    let auth_decl = if cause.is_none() && int(entry.get("authorization")) != 0 { Some(snap.artifact(int(entry.get("authorization")))?) } else { None };
+    if !sealed_types(snap, &ns)?.is_empty() || id.is_some() {
+        match open_scope(snap, auth_decl, &places_at.data, &ran.workflow, caller) {
+            Ok(opened) => *slot.borrow_mut() = Some(Rc::new(RefCell::new(opened))),
+            Err(why) => return Ok(stop(ran, None, why)),
+        }
+    }
+    // a view an earlier commit could not write is written again from the committed store (H9)
+    let stale = places_at.data.join(&ns).join("views.stale");
+    if stale.exists() {
         let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
-        if let Err(why) = check_ready(snap, &ns, &store) {
-            return Ok(stop(ran, None, why));
+        if write_views(snap, &ns, &store, &places_at.data).is_ok() {
+            let _ = std::fs::remove_file(&stale);
         }
     }
     // the request identity, before anything runs: a retry of the bound interaction returns its
     // committed outcome, and other input under the same identity is refused
     if let Some(id) = id {
-        let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
-        if let Some(bound) = store.part("requests").get(&digest(id.as_bytes())) {
+        let held = slot.borrow().as_ref().map(|sc| sc.borrow().store.part("requests")).unwrap_or_default();
+        if let Some(bound) = held.get(&digest(id.as_bytes())) {
             if bound.str_at(&["interaction"]) == Some(ran.interaction_digest.as_str()) {
                 ran.outcome = bound.str_at(&["outcome"]).unwrap_or("").to_string();
                 ran.result_class = bound.str_at(&["result_class"]).unwrap_or("").to_string();
                 ran.refused_by = bound.str_at(&["refused_by"]).map(String::from);
                 ran.says = bound.str_at(&["says"]).map(String::from);
                 ran.replay_of = bound.str_at(&["run"]).map(String::from);
+                ran.response = bound.get("response").and_then(Value::as_map).cloned().unwrap_or_default();
             } else {
                 let rule = format!("{ingress}{REQUEST_IDENTITY}");
                 ran.rules.push((rule.clone(), false));
@@ -1592,6 +1688,17 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         }
     }
 
+    // the entries: each declared yes or no entry holds yes or no, before any rule runs (H1)
+    if let Some(bad) = declared.iter().find(|n| intent.str_at(&["declaration", "intent", "inputs", n.as_str(), "holds"]) == Some("yes_no")
+        && !matches!(request.get(n.as_str()), Some(Value::Bool(_)))) {
+        let rule = format!("{ingress}#normalization");
+        ran.rules.push((rule.clone(), false));
+        ran.outcome = "refused".into();
+        ran.result_class = class_of("refused");
+        ran.refused_by = Some(rule);
+        ran.says = Some(format!("The request's {bad} is neither true nor false."));
+        return Ok(ran);
+    }
     // the entries: the request carries only what the intent declares
     if let Some(extra) = request.0.iter().map(|(k, _)| k).find(|k| !declared.contains(k)) {
         let rule = format!("{ingress}#normalization");
@@ -1605,15 +1712,19 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
 
     // the caller's account, found by the caller's name, never by the request; then every record the
     // request names belongs to that account (G3)
-    let mut scope: Option<Rc<RefCell<records::Scope>>> = None;
+    let mut scope: Option<Rc<RefCell<records::Scope>>> = slot.borrow().clone();
     if auth != 0 {
         let decl = snap.artifact(auth)?;
         if let Some(account) = command_path(decl).and_then(|c| c.at(&["authorization", "account"])) {
             let rule = format!("{ingress}#account");
-            let opened = match open_scope(snap, Some(decl), &places_at.data, &ran.workflow, caller) {
-                Ok(s) => s,
-                Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
+            let opened_rc = match slot.borrow().clone() {
+                Some(rc) => rc,
+                None => match open_scope(snap, Some(decl), &places_at.data, &ran.workflow, caller) {
+                    Ok(s) => Rc::new(RefCell::new(s)),
+                    Err(e) => return Ok(stop(ran, None, format!("{rule}: {e}"))),
+                },
             };
+            let opened = opened_rc.borrow();
             let ok = opened.account_id.is_some() || account.str_at(&["if_none"]) == Some("admit");
             ran.rules.push((rule.clone(), ok));
             if !ok {
@@ -1638,7 +1749,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     return Ok(ran);
                 }
             }
-            scope = Some(Rc::new(RefCell::new(opened)));
+            drop(opened);
+            scope = Some(opened_rc.clone());
             *slot.borrow_mut() = scope.clone();
         }
     }
@@ -1815,10 +1927,20 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         let end = int(routed.get("end"));
         record.continuation = if end != 0 { format!("end:{}", snap.name(end)?) } else { snap.name(int(routed.get("next")))?.to_string() };
         ran.path.push(record);
+        let ended_with = outputs.clone();
         results.insert(at, outputs);
         if end != 0 {
             ran.outcome = snap.name(end)?.to_string();
             ran.result_class = class_of(&ran.outcome);
+            // the public response: only the outputs the egress declares (H5)
+            let egress = int(entry.get("egress"));
+            if egress != 0 {
+                for n in snap.artifact(egress)?.at(&["declaration", "normalization"]).map(Value::list).unwrap_or(&[]) {
+                    if let Some(v) = n.str_at(&["output"]).and_then(|o| ended_with.get(o).map(|v| (o, v))) {
+                        ran.response.insert(v.0.to_string(), v.1.clone());
+                    }
+                }
+            }
             // the egress gives the sentence a person sees for this outcome, when it declares one (P-3)
             let egress = int(entry.get("egress"));
             if ran.says.is_none() && egress != 0 {
@@ -1893,6 +2015,8 @@ pub fn serve_identified(snap: &Snapshot, host: &Host, places_at: &Places, eviden
 pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>) -> Result<(Ran, String), String> {
     let started = Instant::now();
+    // the run's record must have a place before the run commits anything (H9)
+    std::fs::create_dir_all(evidence).map_err(|e| format!("the evidence folder {}: {e}", evidence.display()))?;
     debug_line(snap, &places_at.data, &format!("{} run_start {public}", now_ms()))?;
     let ran = run_with(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id);
     match &ran {
@@ -2242,7 +2366,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default() }
     }
 
     #[test]

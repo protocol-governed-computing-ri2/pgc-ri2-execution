@@ -533,6 +533,22 @@ fn run(edge: &Edge, fields: &[(String, String)]) -> String {
     layout(&operation, &format!("{body}{back}"))
 }
 
+/// Each record of a response, one line each: its identifier, then each field it shows.
+fn record_rows(items: &[Value]) -> String {
+    let plain = |v: &Value| match v {
+        Value::Str(t) => t.clone(),
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => if *b { "yes".into() } else { "no".into() },
+        _ => String::new(),
+    };
+    items.iter().map(|item| {
+        let fields = item.get("record").unwrap_or(item).as_map().cloned().unwrap_or_default();
+        let id = item.str_at(&["id"]).map(|i| format!("<strong>{}</strong> · ", esc(i))).unwrap_or_default();
+        let shown: Vec<String> = fields.0.iter().map(|(f, v)| format!("{}: {}", esc(&words(f)), esc(&plain(v)))).collect();
+        format!("<p class=\"list\">{id}{}</p>", shown.join(" · "))
+    }).collect()
+}
+
 fn shown(ran: &Ran, record: &str) -> String {
     let mut out = format!(
         "<p class=\"outcome {}\"><strong>{}</strong> · {}</p>",
@@ -544,8 +560,9 @@ fn shown(ran: &Ran, record: &str) -> String {
     if let Some(why) = &ran.failure {
         out.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(why)));
     }
-    if let Some(last) = ran.path.iter().rev().find(|s| s.component.is_some() && !s.outputs.0.is_empty()) {
-        for (k, v) in &last.outputs.0 {
+    // the public response, as the egress declares it, and nothing else (H5)
+    {
+        for (k, v) in &ran.response.0 {
             match v {
                 Value::List(items) if items.iter().all(|x| matches!(x, Value::Int(_))) => {
                     let nums: Vec<i64> = items.iter().map(|x| if let Value::Int(n) = x { *n } else { 0 }).collect();
@@ -554,7 +571,9 @@ fn shown(ran: &Ran, record: &str) -> String {
                 }
                 Value::Int(n) => out.push_str(&format!("<p><span class=\"k\">{}</span> {n}</p>", esc(&words(k)))),
                 Value::Str(s) => out.push_str(&format!("<p><span class=\"k\">{}</span> {}</p>", esc(&words(k)), esc(s))),
-                _ => {}
+                Value::Bool(b) => out.push_str(&format!("<p><span class=\"k\">{}</span> {}</p>", esc(&words(k)), if *b { "yes" } else { "no" })),
+                Value::Map(_) => out.push_str(&format!("<h3>{}</h3>{}", esc(&words(k)), record_rows(std::slice::from_ref(v)))),
+                Value::List(items) => out.push_str(&format!("<h3>{} <small>{}</small></h3>{}", esc(&words(k)), items.len(), record_rows(items))),
             }
         }
     }

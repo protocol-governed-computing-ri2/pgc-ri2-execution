@@ -34,10 +34,8 @@
 mod json;
 mod mail_sets;
 
-use pgc_ri2_host::{secret_from_hex, Component, Door, Effects, Host, Keyed, Records, Run, Target, STAND_IN_SECRET};
-use pgc_ri2_runtime::{scope_for, Snapshot};
+use pgc_ri2_host::{secret_from_hex, Component, Effects, Host, Keyed, Run, Target, STAND_IN_SECRET};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
-use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -384,10 +382,7 @@ fn check() -> Result<bool, String> {
 
     let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
-    let (ran, of) = if side_effect && serves == "store_records" {
-        let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
-        store_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
-    } else if side_effect && serves == "keyed_hash" {
+    let (ran, of) = if side_effect && serves == "keyed_hash" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         keyed_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
     } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some("mail_server") {
@@ -617,92 +612,6 @@ fn keyed_sets(a: &Args, host: &Host, component: &Component, platform: &Component
     }
     Ok((ran, sets.len()))
 }
-
-fn store_sets(a: &Args, host: &Host, component: &Component, platform: &Component, platform_digest: &str, module_digest: &str,
-    outcomes: &[Value], deterministic: bool, found: &mut Found, captured: &mut Vec<Value>) -> Result<(usize, usize), String> {
-    let snap = Snapshot::open(&a.snapshot)?;
-    let sets = read_json(a.inputs.as_ref().expect("a side effect has input sets"))?;
-    if sets.str_at(&["component"]) != Some(a.component.as_str()) {
-        return Err(format!("the input sets are for {}, not {}", sets.str_at(&["component"]).unwrap_or("nothing"), a.component));
-    }
-    let sets = sets.get("input_sets").map(Value::list).unwrap_or(&[]).to_vec();
-    let declared = |o: &str| outcomes.iter().any(|d| d.str_at(&["outcome"]) == Some(o));
-    let mut ran = 0;
-    for set in &sets {
-        let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
-        let caller = set.str_at(&["caller"]).ok_or_else(|| format!("{name}: names no caller"))?;
-        let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
-        let before = match set.get("store") {
-            Some(v) => Some(canonical_value(v).map_err(|r| format!("{name}: {}", r.0))?),
-            None => None,
-        };
-        let after = canonical_value(set.get("after").ok_or_else(|| format!("{name}: names no store after"))?).map_err(|r| format!("{name}: {}", r.0))?;
-        // one run on a fresh store; `repeat` hands back each listed record that many times (B1)
-        let once = |request: &[u8], repeat: u64, stretch: u64| -> Result<(Run, Vec<u8>, u64, u64), String> {
-            let dir = scratch()?;
-            let path = dir.join("records.json");
-            if let Some(b) = &before {
-                pgc_ri2_runtime::records::RecordStore::begin(&path, b)?;
-            }
-            let scope = Rc::new(RefCell::new(scope_for(&snap, &a.workflow, path.clone(), caller, Some(secret_from_hex(STAND_IN_SECRET)?))?));
-            scope.borrow_mut().repeat = repeat;
-            scope.borrow_mut().stretch = stretch;
-            let records: Rc<RefCell<dyn Records>> = scope.clone();
-            let handed = Rc::new(std::cell::Cell::new(0));
-            let run = host.run_with_store(component, request, a.fuel, &Door { platform: platform.clone(), records, per_record: 0, per_byte: 0, ceiling: a.fuel, handed: handed.clone() });
-            if let Run::Reply { bytes, .. } = &run {
-                if from_canonical(bytes).ok().and_then(|r| r.str_at(&["outcome"]).map(String::from)).is_some_and(|o| declared(&o)) && scope.borrow().check().is_ok() {
-                    scope.borrow_mut().store.commit()?;
-                }
-            }
-            let returned = scope.borrow().returned();
-            let stored = std::fs::read(&path).unwrap_or_default();
-            let _ = std::fs::remove_dir_all(&dir);
-            Ok((run, stored, returned, handed.get()))
-        };
-        // a run's bytes are its request's and every store reply's (B1)
-        let (first, first_store, returned, handed) = once(&request, 1, 1)?;
-        let (second, second_store, _, _) = once(&request, 1, 1)?;
-        let (wide, _, wide_records, wide_handed) = once(&request, SCALE, 1)?;
-        let long = lengthened(&request)?;
-        let (longer, _, long_records, long_handed) = once(&long, 1, 1)?;
-        let (fuller, _, full_records, full_handed) = once(&request, 1, SCALE)?;
-        let by = vec![scaled("records", &wide, wide_records, request.len() + wide_handed as usize),
-                      scaled("bytes", &longer, long_records, long.len() + long_handed as usize),
-                      scaled("bytes", &fuller, full_records, request.len() + full_handed as usize)];
-        let Some((reply, fuel)) = replied(found, &name, first, a.fuel) else { continue };
-        ran += 1;
-        if deterministic && (!matches!(&second, Run::Reply { bytes, .. } if *bytes == reply) || second_store != first_store) {
-            found.add("determinism", format!("{name}: a second run gave different bytes or left a different store"));
-        }
-        captured.push(map(vec![
-            ("input_set", s(&name)),
-            ("module", s(module_digest)),
-            ("platform", s(platform_digest)),
-            ("request", s(&digest(&request))),
-            ("store", s(&digest(before.as_deref().unwrap_or_default()))),
-            ("reply", s(&digest(&reply))),
-            ("after", s(&digest(&first_store))),
-        ].into_iter().chain(measured(fuel, returned, request.len() + handed as usize, &reply, by)).collect()));
-        let Some((outcome, outputs)) = judge_reply(found, &name, &reply, outcomes) else { continue };
-        let expected = set.str_at(&["expect"]).unwrap_or("");
-        if outcome != expected {
-            found.add("cases", format!("{name}: expects `{expected}`, the component gave `{outcome}`"));
-        }
-        if let Some(want) = set.get("outputs") {
-            if canonical_value(want).ok() != canonical_value(&Value::Map(outputs)).ok() {
-                found.add("cases", format!("{name}: the outputs differ from the ones the set expects"));
-            }
-        }
-        if first_store != after {
-            found.add("cases", format!("{name}: the store after the run differs from the one the set expects: {}", String::from_utf8_lossy(&first_store)));
-        }
-        println!("{name}: {outcome}, {fuel} fuel");
-    }
-    Ok((ran, sets.len()))
-}
-
-/// The current time in UTC, as `YYYY-MM-DDTHH:MM:SSZ`. An observational field, so nothing reads it.
 fn now_utc() -> String {
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));

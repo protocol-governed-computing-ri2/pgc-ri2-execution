@@ -177,8 +177,16 @@ impl RecordStore {
     /// [`commit`](Self::commit), under the store's lock. False when the store on disk is no longer
     /// the one this store opened: another run committed first, so this commit writes nothing.
     pub fn commit_checked(&mut self) -> Result<bool, String> {
+        self.commit_then(|_| Ok(())).map(|(won, _)| won)
+    }
+
+    /// [`commit_checked`](Self::commit_checked), then `after` over the committed store while the
+    /// lock is still held, so what it publishes follows the store's commits in order. It gives
+    /// whether the commit won, and what `after` refused, if anything. A refusal of `after` leaves
+    /// the commit in place.
+    pub fn commit_then(&mut self, published: impl FnOnce(&RecordStore) -> Result<(), String>) -> Result<(bool, Option<String>), String> {
         if !self.staged {
-            return Ok(true);
+            return Ok((true, None));
         }
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -190,8 +198,13 @@ impl RecordStore {
             Err(e) => return Err(format!("{}: {e}", self.path.display())),
         };
         if now != self.on_disk {
-            return Ok(false);
+            return Ok((false, None));
         }
+        // each commit advances the store's sequence, which run identities derive from (H10)
+        let mut data = map(&self.data);
+        data.insert("sequence".into(), Value::Int(self.sequence() + 1));
+        data.0.sort_by(|x, y| x.0.cmp(&y.0));
+        self.data = Value::Map(data);
         let bytes = canonical_value(&self.data).map_err(|e| e.0)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -209,7 +222,12 @@ impl RecordStore {
         self.on_disk = after;
         self.opened = self.data.clone();
         self.staged = false;
-        Ok(true)
+        Ok((true, published(self).err()))
+    }
+
+    /// How many commits the store holds: 0 for a new store.
+    pub fn sequence(&self) -> i64 {
+        match map(&self.data).get("sequence") { Some(Value::Int(n)) => *n, _ => 0 }
     }
 
     /// The file that holds the store.
@@ -541,6 +559,11 @@ pub struct RecordType {
     pub keyed: bool,
     /// Each field the store numbers, and the fields within whose values it numbers it (D50).
     pub numbered: Vec<(String, Vec<String>)>,
+    /// The fields that share one reservation: a value held in any of them is unavailable to every
+    /// other record, in any of them (H3).
+    pub reserves: Vec<String>,
+    /// Each field's declared type, so the store refuses a value of another type at commit (H1).
+    pub kinds: Vec<(String, String)>,
 }
 
 /// A field's value as text, so an identity may hold a whole number as well as text (D50).
@@ -597,6 +620,16 @@ impl Scope {
     /// The record of `kind`, other than `except`, whose `field` holds `value`, ignoring letter case and
     /// the spaces at either end. A state workflow asks before it stages a create or an update, so a
     /// value already in use ends in `duplicate`, and never in a failed commit.
+    /// True when another record holds `value` in `field`, or in any field that shares its reservation.
+    pub fn taken(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> bool {
+        let group = self.types.get(kind).map(|t| t.reserves.clone()).unwrap_or_default();
+        if group.iter().any(|f| f == field) {
+            group.iter().any(|f| self.holder(kind, f, value, except).is_some())
+        } else {
+            self.holder(kind, field, value, except).is_some()
+        }
+    }
+
     pub fn holder(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> Option<String> {
         let want = value.trim().to_lowercase();
         if want.is_empty() {
@@ -620,6 +653,28 @@ impl Scope {
             for (id, record) in self.store.table(kind).0 {
                 if let Some(f) = t.required.iter().find(|f| record.get(f).is_none_or(|v| v.as_str() == Some(""))) {
                     return Err(format!("`{kind}` {id} holds no `{f}`, which it requires"));
+                }
+                // each value is of its field's declared type (H1)
+                for (f, ty) in &t.kinds {
+                    let fits = match (ty.as_str(), record.get(f)) {
+                        (_, None) => true,
+                        ("yes_no", Some(v)) => matches!(v, Value::Bool(_)),
+                        ("text" | "identifier" | "reference", Some(v)) => matches!(v, Value::Str(_)),
+                        ("whole_number", Some(v)) => matches!(v, Value::Int(_)),
+                        _ => true,
+                    };
+                    if !fits {
+                        return Err(format!("`{kind}` {id} holds a `{f}` that is not {ty}"));
+                    }
+                }
+                // the fields of one reservation hold no value another record holds in any of them (H3)
+                let mut mine = std::collections::HashSet::new();
+                for f in &t.reserves {
+                    if let Some(v) = record.str_at(&[f.as_str()]).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
+                        if mine.insert(v.clone()) && !seen.insert(("reservation".to_string(), String::new(), v)) {
+                            return Err(format!("two `{kind}` records share one value across {}, which share one reservation", t.reserves.join(", ")));
+                        }
+                    }
                 }
                 if let Some((a, b)) = &t.ends {
                     for end in [a, b] {

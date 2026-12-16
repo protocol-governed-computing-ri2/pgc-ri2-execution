@@ -6,8 +6,12 @@
 //! - a request: its `caller`, `operation`, `request` and the outcome it must `expect`. It may name
 //!   `as`, to keep the identifier its run gives for later `@name`s; `request_id`, its request
 //!   identity; `replay: true`, when its run must return an earlier run's committed outcome; and
-//!   `unchanged: true`, when the store's records must stay as they were; `shows_only`, the fields a
-//!   read may show, so each record it gives holds no other; and `count`, how many records it gives;
+//!   `unchanged: true`, when the store's records must stay as they were; `response`, the exact public
+//!   response; `shows_only`, the fields a read may show, so each record its response gives holds no
+//!   other; `count`, how many records the response gives; `ids_in_order: true`, when those records are
+//!   identifiers 1, 2, 3 and on; and `revision`, the revision its last state step gives;
+//! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
+//!   beside the store, and take it away, so a write there fails;
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
@@ -16,7 +20,8 @@
 //! A case's `expect` may name `records`, how many of each type the store holds; `fields`, field values
 //! of named records; `revision`, the revisions their envelopes hold; `view`, the keys each view
 //! holds for each type; `last_announced`, how many events the last log entry announced; and
-//! `last_event_fields`, every field those events carry.
+//! `last_event_fields`, every field those events carry. A case that names `deterministic: true` runs
+//! twice from empty, and the identities of every event it announced must match.
 
 mod json;
 
@@ -92,8 +97,26 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     if step.get("unchanged") == Some(&Value::Bool(true)) && format!("{before:?}") != format!("{after:?}") {
         wrong.push(format!("step {n} changes the store's records, and expects none changed"));
     }
-    let given: Vec<Value> = ran.path.iter().rev().find_map(|p| p.outputs.get("records").map(|r| r.list().to_vec())
-        .or_else(|| p.outputs.get("record").map(|r| vec![Value::Map(Map(vec![("record".into(), r.clone())]))]))).unwrap_or_default();
+    // only the public response counts: what a caller sees (H5)
+    let given: Vec<Value> = ran.response.get("records").map(|r| r.list().to_vec())
+        .or_else(|| ran.response.get("record").map(|r| vec![Value::Map(Map(vec![("record".into(), r.clone())]))])).unwrap_or_default();
+    if let Some(want) = step.get("response") {
+        if &Value::Map(ran.response.clone()) != want {
+            wrong.push(format!("step {n} responds {:?}, and expects {want:?}", ran.response));
+        }
+    }
+    if step.get("ids_in_order") == Some(&Value::Bool(true)) {
+        let ids: Vec<String> = given.iter().map(|r| r.str_at(&["id"]).unwrap_or("").to_string()).collect();
+        if ids.iter().enumerate().any(|(i, id)| *id != (i + 1).to_string()) {
+            wrong.push(format!("step {n} gives identifiers out of creation order"));
+        }
+    }
+    if let Some(want) = step.get("revision") {
+        let got = ran.path.iter().rev().find_map(|p| p.outputs.get("revision").cloned());
+        if got.as_ref() != Some(want) {
+            wrong.push(format!("step {n} gives revision {got:?}, and expects {want:?}"));
+        }
+    }
     if let Some(allowed) = step.get("shows_only").map(Value::list) {
         for row in &given {
             for (k, _) in row.get("record").and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
@@ -118,7 +141,7 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     }
 }
 
-fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<Vec<String>, String> {
+fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<String>, Vec<String>), String> {
     let _ = std::fs::remove_dir_all(&cx.data);
     std::fs::create_dir_all(&cx.data).map_err(|e| e.to_string())?;
     let store_at = cx.data.join(ns).join("records.json");
@@ -133,6 +156,18 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<Vec<Str
                     wrong.push(format!("step {n}: readiness gives {outcome} for {space} {kind}, and expects {want}"));
                 }
             }
+            continue;
+        }
+        if let Some(name) = step.str_at(&["block"]) {
+            let at = cx.data.join(ns).join(name);
+            if at.is_file() {
+                std::fs::remove_file(&at).map_err(|e| e.to_string())?;
+            }
+            std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(name) = step.str_at(&["unblock"]) {
+            std::fs::remove_dir_all(cx.data.join(ns).join(name)).map_err(|e| e.to_string())?;
             continue;
         }
         if let (Some(Value::Int(times)), Some(each)) = (step.get("repeat"), step.get("step")) {
@@ -220,8 +255,10 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<Vec<Str
             wrong.push(format!("the last run's events carry {fields:?}, and expect {want:?}"));
         }
     }
+    let events: Vec<String> = store.log().iter().flat_map(|e| e.get("announced").map(Value::list).unwrap_or(&[]).to_vec())
+        .filter_map(|a| a.str_at(&["event_id"]).map(String::from)).collect();
     let _ = std::fs::remove_dir_all(&cx.data);
-    Ok(wrong)
+    Ok((wrong, events))
 }
 
 fn go() -> Result<bool, String> {
@@ -260,7 +297,13 @@ fn go() -> Result<bool, String> {
             continue;
         }
         ran += 1;
-        let wrong = run_case(&snap, &cx, ns, case)?;
+        let (mut wrong, events) = run_case(&snap, &cx, ns, case)?;
+        if case.get("deterministic") == Some(&Value::Bool(true)) {
+            let (_, again) = run_case(&snap, &cx, ns, case)?;
+            if again != events || events.is_empty() {
+                wrong.push(format!("a second run from empty announced {} events with other identities than the first's {}", again.len(), events.len()));
+            }
+        }
         if wrong.is_empty() {
             println!("ok       {name}: {}", case.str_at(&["about"]).unwrap_or(""));
         } else {

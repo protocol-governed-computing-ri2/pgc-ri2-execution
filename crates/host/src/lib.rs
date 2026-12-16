@@ -22,11 +22,8 @@
 //! file, which takes appends only, or an outside system such as a mail server (`Outside`). A
 //! transform gets no function at all. A component that imports anything else fails to start.
 //!
-//! **A record store is reached only through the platform's store component.** The host links one
-//! primitive into that component alone, `pgc.record(ptr, len) -> answer`. It hands the component's command,
-//! canonical JSON, to the store the runtime gives, and writes the store's reply into the component's
-//! memory through its `alloc`. `answer` packs the reply as `run` does. The store stages every write,
-//! and the runtime decides whether the run commits.
+//! **No component reaches a record.** The platform's state workflows alone read and change records
+//! (D104, D110), so the host links no record primitive into any component.
 //!
 //! **A domain's secret is reached only through the platform's keyed-hash component (C14).** The host
 //! links one primitive into that component alone, `pgc.secret_hash(ptr, len) -> answer`: it gives
@@ -34,10 +31,6 @@
 //! as `run` packs a reply. A domain side effect reaches the component through one function,
 //! `pgc.keyed_hash(ptr, len) -> answer`, and gets the component's reply. The host keeps the secret, so
 //! no component ever holds it. Checks and run cases use [`STAND_IN_SECRET`] in place of a domain's own.
-//!
-//! **A domain side effect reaches its records only through that store component.** The host links one
-//! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store component on
-//! the command, under the run's fuel, and writes the component's reply into the side effect's memory.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -102,21 +95,6 @@ pub struct Effects {
     pub target_refuses: bool,
 }
 
-/// The door to a domain's records: the platform's store component, and the store the run reaches.
-#[derive(Clone)]
-pub struct Door {
-    pub platform: Component,
-    pub records: Rc<RefCell<dyn Records>>,
-    /// The fuel the host adds to the side effect for each record a store read returns (B1).
-    pub per_record: u64,
-    /// The fuel the host adds for each byte of each store reply (B1).
-    pub per_byte: u64,
-    /// The most fuel the run may hold in all: the node's ceiling.
-    pub ceiling: u64,
-    /// The bytes of every store reply the side effect was handed, so far.
-    pub handed: Rc<std::cell::Cell<u64>>,
-}
-
 /// The door to a domain's secret: the platform's keyed-hash component, and the secret it hashes with.
 #[derive(Clone)]
 pub struct Keyed {
@@ -178,8 +156,6 @@ pub trait Records {
 #[derive(Default)]
 struct Ctx {
     effects: Option<Effects>,
-    records: Option<Rc<RefCell<dyn Records>>>,
-    door: Option<Door>,
     /// The door to the domain's secret, for a domain side effect that imports `pgc.keyed_hash`.
     keyed: Option<Keyed>,
     /// The secret, for the platform's keyed-hash component alone.
@@ -187,10 +163,6 @@ struct Ctx {
     /// Fuel the platform's effect component used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
-    /// The fuel the run started with.
-    start: u64,
-    /// Fuel the host added during the run, for the records the store handed back (B1).
-    credited: u64,
 }
 
 impl Default for Host {
@@ -245,12 +217,6 @@ impl Host {
         run_on(&linker, Ctx { effects: Some(effects.clone()), ..Ctx::default() }, component, request, fuel)
     }
 
-    /// Run the platform's store component once on `request`, with `fuel` units of fuel. The component
-    /// reaches `records` through `pgc.record`, and nothing else.
-    pub fn run_store(&self, component: &Component, request: &[u8], fuel: u64, records: Rc<RefCell<dyn Records>>) -> Run {
-        run_on(&store_linker(&self.engine), Ctx { records: Some(records), ..Ctx::default() }, component, request, fuel)
-    }
-
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
     /// platform's keyed-hash component. The side effect reaches the domain's secret only through `keyed`,
     /// and only as hashes.
@@ -276,44 +242,6 @@ impl Host {
         }
         run_on(&linker, Ctx { keyed: Some(keyed.clone()), ..Ctx::default() }, component, request, fuel)
     }
-
-    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
-    /// platform's store component. The side effect reaches the records only through `door`.
-    pub fn run_with_store(&self, component: &Component, request: &[u8], fuel: u64, door: &Door) -> Run {
-        let mut linker = Linker::new(&self.engine);
-        let engine = self.engine.clone();
-        let wired = linker.func_wrap("pgc", "store_records", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-            let command = read(&caller, at, len)?;
-            let door = caller.data().door.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
-            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
-            let before = door.records.borrow().returned();
-            let ctx = Ctx { records: Some(door.records.clone()), ..Ctx::default() };
-            match run_on(&store_linker(&engine), ctx, &door.platform, &command, left) {
-                Run::Reply { bytes, fuel } => {
-                    caller.data_mut().nested += fuel;
-                    // each record and each byte the store handed back earns the side effect its fuel,
-                    // up to the node's ceiling (B1)
-                    door.handed.set(door.handed.get() + bytes.len() as u64);
-                    let held = caller.data().start.saturating_add(caller.data().credited);
-                    let earned = door.per_record.saturating_mul(door.records.borrow().returned().saturating_sub(before))
-                        .saturating_add(door.per_byte.saturating_mul(bytes.len() as u64))
-                        .min(door.ceiling.saturating_sub(held));
-                    if earned > 0 {
-                        let now = caller.get_fuel()?;
-                        caller.set_fuel(now + earned)?;
-                        caller.data_mut().credited += earned;
-                    }
-                    give(&mut caller, &bytes)
-                }
-                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
-                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's store component stopped: {e}"))),
-            }
-        });
-        if let Err(e) = wired {
-            return Run::Trap(e.to_string());
-        }
-        run_on(&linker, Ctx { door: Some(door.clone()), ..Ctx::default() }, component, request, fuel)
-    }
 }
 
 /// Run the platform component bound to the calling side effect on the bytes at `at`, under the run's
@@ -331,20 +259,6 @@ fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: 
         Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
         Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's {} component stopped: {e}", effects.serves))),
     }
-}
-
-/// The linker for the platform's store component: `pgc.record`, and nothing else.
-fn store_linker(engine: &Engine) -> Linker<Ctx> {
-    let mut linker = Linker::new(engine);
-    linker
-        .func_wrap("pgc", "record", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-            let command = read(&caller, at, len)?;
-            let records = caller.data().records.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
-            let reply = records.borrow_mut().call(&command).map_err(|e| wasmi::Error::new(format!("the record store refused: {e}")))?;
-            give(&mut caller, &reply)
-        })
-        .expect("one primitive");
-    linker
 }
 
 /// The linker for the platform's keyed-hash component: `pgc.secret_hash`, and nothing else.
@@ -428,7 +342,7 @@ fn read(caller: &Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::E
 }
 
 fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8], fuel: u64) -> Run {
-    let mut store = Store::new(linker.engine(), Ctx { start: fuel, ..ctx });
+    let mut store = Store::new(linker.engine(), ctx);
     if let Err(e) = store.set_fuel(fuel) {
         return Run::Trap(e.to_string());
     }
@@ -446,7 +360,7 @@ fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8],
         Ok::<_, wasmi::Error>(bytes)
     })();
     let left = store.get_fuel().unwrap_or(0);
-    let given = fuel.saturating_add(store.data().credited);
+    let given = fuel;
     let used = (given - left).saturating_add(store.data().nested);
     match outcome {
         Ok(_) if used > given => Run::OutOfFuel,

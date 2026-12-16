@@ -73,10 +73,9 @@ fn print_run(ran: &Ran, record: &str) {
     for step in &ran.path {
         println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", component {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
     }
-    if let Some(last) = ran.path.iter().rev().find(|s| !s.outputs.0.is_empty()) {
-        for (k, v) in &last.outputs.0 {
-            println!("  {k}: {}", show(v));
-        }
+    // the public response, as the egress declares it, and nothing else (H5)
+    for (k, v) in &ran.response.0 {
+        println!("  {k}: {}", show(v));
     }
     println!("record {record}");
 }
