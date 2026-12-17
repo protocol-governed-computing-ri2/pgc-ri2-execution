@@ -205,6 +205,18 @@ catch it.
   the publisher's trail holds into the subscriber's trail, in an entry of its own, and skips one
   the trail holds already. The subscriber's listener reaches it through a member event path, and
   the subscriber's own constitution authorizes the run;
+- **the service request:** a workflow names the requests it makes, each under another member's
+  service contract (`DBSC`). When its run ends in the outcome a request names, the run's commit
+  writes the request into the caller's trail: the request identity, the record it is about, and
+  the fields it takes. A field taken as `reference` holds a keyed hash of the record's identity and
+  the provider's name, under the caller's secret. For each request the manifest permits, the relay
+  copies the request into the provider's trail without the record, names the caller as its sender,
+  and refuses a request that comes again under its identity with other content. The provider's
+  listener takes it through a `service` path, once, and the provider's commit writes the reply:
+  the outcome and only the fields the contract's reply gives. The relay carries the reply back, and
+  the caller's listener takes it through a `reply` path, with the record the request was about as
+  its input. A reply path's join holds that record to the waiting state, so a late reply changes
+  nothing;
 - **the web interface:** one server for every domain release it is given, on this host only (D122).
   It changes no store: it refuses to start on a store that activation has not brought in line with
   its release (decision 7). It routes each request to the domain whose operation it names.

@@ -50,7 +50,7 @@ pub mod listener;
 pub mod outside;
 pub mod records;
 
-pub use listener::{deliver, deliver_again, raise_due, relay, release, Cause, Delivery};
+pub use listener::{deliver, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
@@ -1253,6 +1253,63 @@ fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &
 }
 
 /// A value as indented JSON, for a view people read.
+/// A member's own reference for one of the domain's records (decision 5): a keyed hash of the
+/// record's identity and the member's name, under the domain's secret. Each member gets its own
+/// reference for one record, and only the domain that holds the secret can tell which record it is.
+pub fn reference(data: &Path, ns: &str, member: &str, record: &str) -> Result<String, String> {
+    let path = secret_path(data, ns);
+    let mut bytes = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| secret_from_hex(&t))
+        .map_err(|e| format!("the domain's secret at {}: {e}, so it gives no reference", path.display()))?;
+    bytes.push(0);
+    bytes.extend(member.as_bytes());
+    bytes.push(0);
+    bytes.extend(record.as_bytes());
+    Ok(digest(&bytes))
+}
+
+/// The service requests a run makes (design 2a §7.4): one entry for each request its workflow names
+/// on the run's outcome. The entry names the contract, its provider, the request identity, the
+/// record the request is about and the fields it takes. A field taken as `reference` holds the
+/// provider's own reference for that record. The record stays in the caller's trail: the relay
+/// carries everything else.
+fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: &str, data: &Path) -> Result<Vec<Value>, String> {
+    let mut out = Vec::new();
+    let declared = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "requests"])).map(Value::list).unwrap_or(&[]);
+    for r in declared.iter().filter(|r| r.str_at(&["on"]) == Some(ran.outcome.as_str())) {
+        let contract = r.str_at(&["contract"]).ok_or_else(|| format!("{} makes a request that names no contract", ran.workflow))?;
+        let provider = contract.split("::").next().unwrap_or("");
+        let about = r.str_at(&["about"]).unwrap_or("");
+        let record = changed.iter().find(|c| c.str_at(&["type"]) == Some(about)).and_then(|c| c.str_at(&["id"]))
+            .ok_or_else(|| format!("{} requests {contract} about a {about}, and the run changed none", ran.workflow))?;
+        let mut takes = Map::default();
+        for (field, source) in r.at(&["takes"]).and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
+            let value = match source.as_str() {
+                Some("reference") => s(&reference(data, ns, provider, record)?),
+                Some(input) => ran.request.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?,
+                None => return Err(format!("{} gives {contract} its {field} from nothing it names", ran.workflow)),
+            };
+            takes.insert(field, value);
+        }
+        let request_id = digest(&canonical_value(&map(vec![("about", s(record)), ("contract", s(contract)), ("run", s(run_id))])).map_err(|r| r.0)?);
+        out.push(map(vec![("about", map(vec![("record", s(record)), ("state", s(about))])), ("contract", s(contract)),
+            ("provider", s(provider)), ("request_id", s(&request_id)), ("takes", Value::Map(takes))]));
+    }
+    Ok(out)
+}
+
+/// The reply a provider's run gives a relayed request: the request identity, the run's outcome, and
+/// only the fields the contract's reply for that outcome gives, from the run's public response.
+fn reply_of(snap: &Snapshot, ran: &Ran, c: &Cause) -> Result<Value, String> {
+    let (request_id, contract) = (c.event.str_at(&["event_id"]).unwrap_or(""), c.event.str_at(&["request"]).unwrap_or(""));
+    let replies = snap.artifacts.get(contract).and_then(|a| a.at(&["declaration", "replies"])).map(Value::list).unwrap_or(&[]);
+    let declared = replies.iter().find(|r| r.str_at(&["outcome"]) == Some(ran.outcome.as_str()))
+        .and_then(|r| r.get("gives")).and_then(Value::as_map).map(|m| m.0.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()).unwrap_or_default();
+    let gives = Map(ran.response.0.iter().filter(|(k, _)| declared.contains(k)).cloned().collect());
+    let reply_id = digest(&canonical_value(&map(vec![("outcome", s(&ran.outcome)), ("reply_to", s(request_id))])).map_err(|r| r.0)?);
+    Ok(map(vec![("contract", s(contract)), ("gives", Value::Map(gives)), ("outcome", s(&ran.outcome)), ("reply_id", s(&reply_id)),
+        ("reply_to", s(request_id)), ("to", s(c.event.str_at(&["from"]).unwrap_or("")))]))
+}
+
 /// A value as canonical JSON text, for a line a person reads.
 pub fn render(v: &Value) -> String {
     canonical_value(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
@@ -1490,6 +1547,26 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             .and_then(|a| a.str_at(&["to"])).map(String::from);
         sc.store.stamp(&ran.workflow, &run_id, &snap.identity, state_of);
     }
+    // the service requests the run makes join its commit: the trail is their outbox (decision 2). A
+    // run a relayed request starts replies in its own commit, with only what its contract gives. Both
+    // commit whether or not the domain keeps a request log
+    let mut outbox = Vec::new();
+    if reached && ran.failure.is_none() && ran.refused_by.is_none() {
+        let requested = requests_of(snap, &ran, &sc.store.changes(), &run_id, &ns, &places_at.data)?;
+        if !requested.is_empty() {
+            outbox.push(("requested", Value::List(requested)));
+        }
+    }
+    if let Some(c) = cause.filter(|c| c.event.get("request").is_some()) {
+        if ran.failure.is_none() {
+            outbox.push(("replied", reply_of(snap, &ran, c)?));
+        }
+    }
+    if !(reached && log) && !outbox.is_empty() {
+        let mut entry = vec![("at", s(&now_ms())), ("outcome", s(&ran.outcome))];
+        entry.extend(outbox.drain(..));
+        sc.store.append_log(map(entry));
+    }
     if reached && log {
         let at = now_ms();
         let actor = match &sc.account_id {
@@ -1510,6 +1587,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         if !enveloped.is_empty() {
             entry.insert(0, ("announced", Value::List(enveloped)));
         }
+        entry.extend(outbox.drain(..));
         match (&sc.account_id, cause) {
             (Some(account), _) => entry.push(("account", s(account))),
             // a run an event starts names the event
@@ -2506,6 +2584,142 @@ mod tests {
         assert!(read_record_type(&new, &state, "d", "invoice", None).unwrap_err().contains("seals no such record type"));
     }
 
+    /// A snapshot built by hand: identities from 1, the words after them, and the plan.
+    fn hand_built(ids: &[(i64, &str)], words: &[&str], artifacts: Vec<(&str, Value)>, plan: impl Fn(&dyn Fn(&str) -> Value) -> Value) -> Snapshot {
+        let w = |x: &str| Value::Int(WORDS + words.iter().position(|y| *y == x).unwrap_or_else(|| panic!("no word {x}")) as i64);
+        let mut names: HashMap<i64, String> = ids.iter().map(|(a, n)| (*a, n.to_string())).collect();
+        names.extend(words.iter().enumerate().map(|(k, n)| (WORDS + k as i64, n.to_string())));
+        let word_of = words.iter().enumerate().map(|(k, n)| (n.to_string(), WORDS + k as i64)).collect();
+        let mut all: HashMap<String, Value> = ids.iter().map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
+        all.extend(artifacts.into_iter().map(|(k, v)| (k.to_string(), v)));
+        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: all, plan: plan(&w), names, words: word_of }
+    }
+
+    fn artifact(kind: &str, decl: Vec<(&str, Value)>) -> Value {
+        map(vec![("envelope", map(vec![("kind", s(kind))])), ("declaration", map(decl))])
+    }
+
+    fn state_handler(w: &dyn Fn(&str) -> Value, verb: &str, rt: i64) -> Value {
+        map(vec![("state", w(verb)), ("record_type", Value::Int(rt)), ("guard", Value::List(vec![])), ("erases", Value::List(vec![])),
+            ("visible", Value::List(vec![])), ("at_most", Value::Int(0)), ("answers", Value::Int(0)), ("states", Value::List(vec![])), ("when_none", Value::Int(0))])
+    }
+
+    /// A service request (stage 1 of slice 2's sweep 2): a caller's run asks a provider in its own
+    /// commit; the relay carries the request without the record it is about, and names the caller;
+    /// the provider's listener acts on it once, and its commit replies; the relay carries the reply
+    /// back, and the caller's reply path settles the record the request was about. A request that
+    /// comes again under its identity with other content never reaches the provider.
+    #[test]
+    fn a_service_request_crosses_once_and_its_reply_settles_the_record() {
+        let data = std::env::temp_dir().join(format!("pgc-ri2-request-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let listener = || artifact("listener", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]);
+        let field = |n: &str| map(vec![("name", s(n)), ("required", Value::Bool(true)), ("type", s("text"))]);
+        let txt = || map(vec![("holds", s("text"))]);
+        let routes = |w: &dyn Fn(&str) -> Value, ok: &[&str], end: &str| Value::List(["created", "updated", "duplicate", "not_found", "out_of_state", "conflict", "refused"].iter()
+            .map(|o| map(vec![("outcome", w(o)), ("end", w(if ok.contains(o) { end } else { "refused" }))])).collect());
+        let op = |w: &dyn Fn(&str) -> Value, name: &str, wf: i64, ing: i64| map(vec![("operation", w(name)), ("ingress", Value::Int(ing)), ("egress", Value::Int(0)),
+            ("workflow", Value::Int(wf)), ("authorization", Value::Int(0)), ("actors", Value::List(vec![]))]);
+        let words = ["accepted", "ask", "asked", "conflict", "create", "create_item", "create_pong", "created", "duplicate", "item", "not_found", "out_of_state",
+            "ping", "pinged", "reference", "refused", "settle", "settled", "text", "update", "update_item", "updated"];
+
+        // the caller: `ask` creates an item waiting and asks p::DBSC_PING about it; `settle` takes the reply
+        let caller = hand_built(&[(1, "c::DBWF_ASK"), (2, "c::DBWF_SETTLE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_UPDATE_RECORD"),
+            (5, "c::DBTI_ASK"), (6, "c::DBTI_SETTLE"), (7, "c::DPOT_ITEM"), (8, "c::DPCN_C"), (9, "platform::PPLS_LISTENER")], &words, vec![
+            ("c::DPOT_ITEM", artifact("object_type", vec![("object", s("item")), ("fields", Value::List(vec![field("text")]))])),
+            ("c::DBWF_ASK", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("to", s("waiting"))])]))])),
+                ("requests", Value::List(vec![map(vec![("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
+                    ("takes", map(vec![("reference", s("reference")), ("text", s("text"))]))])]))])),
+            ("c::DBWF_SETTLE", artifact("workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", txt())])), ("key", s("item")),
+                ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
+            ("c::DBTI_SETTLE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("reply", map(vec![
+                ("contract", s("p::DBSC_PING")), ("outcome", s("pinged")), ("authorized_by", map(vec![("constitution", s("c::DPCN_C")), ("requirement", s("R1"))])),
+                ("inputs", Value::List(vec![map(vec![("input", s("item")), ("from", s("about"))])])), ("when", map(vec![("in", Value::List(vec![s("waiting")]))]))]))])]))])),
+            ("c::DPCN_C", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1")),
+                ("authorizes", map(vec![("operation", s("settle")), ("on_reply", s("p::DBSC_PING")), ("outcome", s("pinged"))]))])]))])),
+            ("platform::PPLS_LISTENER", listener()),
+        ], |w| map(vec![("debug_log", Value::Int(0)),
+            ("operations", Value::List(vec![op(w, "ask", 1, 5), op(w, "settle", 2, 6)])),
+            ("workflows", Value::List(vec![
+                map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("text")])), ("first", w("create_item")), ("steps", Value::List(vec![
+                    map(vec![("step", w("create_item")), ("contract", Value::Int(3)), ("inputs", Value::List(vec![map(vec![("input", w("text")), ("from", Value::Int(0)), ("field", w("text"))])])),
+                        ("on", routes(w, &["created"], "asked")), ("handler", state_handler(w, "create", 7))])])),
+                    ("classes", Value::List(vec![map(vec![("outcome", w("asked")), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]),
+                map(vec![("workflow", Value::Int(2)), ("inputs", Value::List(vec![w("item")])), ("first", w("update_item")), ("steps", Value::List(vec![
+                    map(vec![("step", w("update_item")), ("contract", Value::Int(4)), ("inputs", Value::List(vec![])),
+                        ("on", routes(w, &["updated"], "settled")), ("handler", state_handler(w, "update", 7))])])),
+                    ("classes", Value::List(vec![map(vec![("outcome", w("settled")), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]),
+            ]))]));
+
+        // the provider: its service path takes p::DBSC_PING, and `ping` keeps a pong
+        let provider = hand_built(&[(1, "p::DBWF_PING"), (3, "platform::PBSW_CREATE_RECORD"), (5, "p::DBTI_PING"), (7, "p::DPOT_PONG"), (8, "p::DPCN_P"),
+            (9, "p::DBSC_PING"), (10, "platform::PPLS_LISTENER")], &words, vec![
+            ("p::DPOT_PONG", artifact("object_type", vec![("object", s("pong")), ("fields", Value::List(vec![field("reference"), field("text")]))])),
+            ("p::DBWF_PING", artifact("workflow", vec![("ingress", s("p::DBTI_PING")), ("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("p::DPOT_PONG")), ("to", s("kept"))])]))]))])),
+            ("p::DBTI_PING", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
+                ("contract", s("p::DBSC_PING")), ("authorized_by", map(vec![("constitution", s("p::DPCN_P")), ("requirement", s("R1"))])),
+                ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]))])]))])),
+            ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1")),
+                ("authorizes", map(vec![("operation", s("ping")), ("on_request", s("p::DBSC_PING")), ("from", s("c"))]))])]))])),
+            ("p::DBSC_PING", artifact("service_contract", vec![("delivery", s("queued")), ("replies", Value::List(vec![map(vec![("outcome", s("pinged")), ("gives", map(vec![]))])]))])),
+            ("platform::PPLS_LISTENER", listener()),
+        ], |w| map(vec![("debug_log", Value::Int(0)),
+            ("operations", Value::List(vec![op(w, "ping", 1, 5)])),
+            ("workflows", Value::List(vec![
+                map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("reference"), w("text")])), ("first", w("create_pong")), ("steps", Value::List(vec![
+                    map(vec![("step", w("create_pong")), ("contract", Value::Int(3)), ("inputs", Value::List(vec![map(vec![("input", w("reference")), ("from", Value::Int(0)), ("field", w("reference"))]),
+                        map(vec![("input", w("text")), ("from", Value::Int(0)), ("field", w("text"))])])),
+                        ("on", routes(w, &["created"], "pinged")), ("handler", state_handler(w, "create", 7))])])),
+                    ("classes", Value::List(vec![map(vec![("outcome", w("pinged")), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]),
+            ]))]));
+
+        let places = Places { data: data.clone() };
+        let evidence = data.join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        activate(&caller, &data, &HashMap::new()).unwrap();
+        activate(&provider, &data, &HashMap::new()).unwrap();
+        std::fs::create_dir_all(secret_path(&data, "c").parent().unwrap()).unwrap();
+        std::fs::write(secret_path(&data, "c"), "11".repeat(32)).unwrap();
+        let host = Host::default();
+        let asked = run(&caller, &host, &places, "ask", "carol", &Map(vec![("text".into(), s("hello"))]), 1_000_000, &HashMap::new()).unwrap();
+        assert_eq!((asked.outcome.as_str(), asked.failure.as_deref()), ("asked", None));
+        let trail = |m: &str| records::RecordStore::open(data.join(m).join("records.json")).unwrap();
+        let requested: Vec<Value> = trail("c").log().iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).to_vec()).collect();
+        assert_eq!(requested.len(), 1);
+        let reference_of_1 = reference(&data, "c", "p", "1").unwrap();
+        assert_eq!(requested[0].str_at(&["takes", "reference"]), Some(reference_of_1.as_str()));
+
+        let manifest = map(vec![("members", Value::List(vec![map(vec![("domain", s("c"))]), map(vec![("domain", s("p"))])])),
+            ("requests", Value::List(vec![map(vec![("caller", s("c")), ("contract", s("p::DBSC_PING"))])]))]);
+        assert_eq!(relay_with(&manifest, &places, 0).unwrap().len(), 1);
+        assert!(relay_with(&manifest, &places, 0).unwrap().is_empty(), "the relay carries each request once");
+        let relayed: Vec<Value> = trail("p").log().iter().filter_map(|e| e.get("relayed_request").cloned()).collect();
+        assert_eq!(relayed[0].str_at(&["from"]), Some("c"));
+        assert!(relayed[0].get("about").is_none(), "the record the request is about stays with the caller");
+
+        let pinged = deliver(&provider, &host, &places, &evidence, 1_000_000, &HashMap::new(), "p").unwrap();
+        assert_eq!(pinged.iter().map(|(r, _)| r.outcome.as_str()).collect::<Vec<_>>(), ["pinged"]);
+        assert!(deliver(&provider, &host, &places, &evidence, 1_000_000, &HashMap::new(), "p").unwrap().is_empty(), "the provider acts once");
+        assert_eq!(trail("p").records_of("pong").get("1").and_then(|r| r.str_at(&["reference"])), Some(reference_of_1.as_str()));
+
+        assert_eq!(relay_with(&manifest, &places, 0).unwrap().len(), 1, "the reply goes back");
+        let settled = deliver(&caller, &host, &places, &evidence, 1_000_000, &HashMap::new(), "c").unwrap();
+        assert_eq!(settled.iter().map(|(r, _)| r.outcome.as_str()).collect::<Vec<_>>(), ["settled"]);
+        assert_eq!(trail("c").state_of("item", "1").as_deref(), Some("done"));
+
+        // the same request identity with other content: the relay refuses it, and the provider never sees it
+        let mut store = trail("c");
+        let mut forged = requested[0].as_map().cloned().unwrap();
+        forged.insert("takes".into(), map(vec![("reference", s(&reference_of_1)), ("text", s("changed"))]));
+        store.append_log(map(vec![("requested", Value::List(vec![Value::Map(forged)]))]));
+        store.commit().unwrap();
+        let id = requested[0].str_at(&["request_id"]).unwrap();
+        assert_eq!(relay_with(&manifest, &places, 0).unwrap(), [("p".to_string(), format!("refused {id}"))]);
+        assert!(deliver(&provider, &host, &places, &evidence, 1_000_000, &HashMap::new(), "p").unwrap().is_empty());
+    }
+
     /// A workflow calls one state workflow several times, each call a step of its own (F8). One run
     /// creates two notes and a tag: each create gives its own identifier. When the last create finds
     /// its value in use, the run declines, and none of its creates stays: no record, no reservation
@@ -2691,7 +2905,7 @@ mod tests {
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
-        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false }];
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" }];
         let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
             .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
         let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("records.json");
@@ -2774,7 +2988,7 @@ mod tests {
     #[test]
     fn a_join_takes_its_event_only_in_a_listed_state() {
         let snap = snap_with_thing();
-        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: false,
+        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: false, kind: "event",
             path: map(vec![("event", s("d::DBEV_CHANGED")), ("when", map(vec![("carried", s("thing")),
                 ("in", Value::List(states.iter().map(|x| s(x)).collect()))]))]) };
         let (path, mut store) = store_with("join", "paid", "2026-12-11T09:00:00.000Z");
@@ -2795,7 +3009,7 @@ mod tests {
     #[test]
     fn a_deadline_takes_its_time_event_only_while_the_record_waits() {
         let snap = snap_with_thing();
-        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: true,
+        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: true, kind: "deadline",
             path: map(vec![("record", s("d::DPOT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
         let at = "2026-12-11T09:00:00.000Z";
         let ev = time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap();

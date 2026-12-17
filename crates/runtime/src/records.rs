@@ -81,6 +81,9 @@ pub struct RecordStore {
     /// The domain's secret, for a record type identified by a keyed address (D49). The runtime sets
     /// it from the platform's secrets folder; checks and run cases use the stand-in secret.
     pub secret: Option<Vec<u8>>,
+    /// Each record an update reached since the store opened, as `(type, id)`: an update that moves
+    /// only the record's state changes no field, and still changes the record.
+    touched: Vec<(String, String)>,
 }
 
 /// What a commit that lost the revision check says.
@@ -152,7 +155,7 @@ impl RecordStore {
         if !known {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
         }
-        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None })
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new() })
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
@@ -221,6 +224,7 @@ impl RecordStore {
         replace(&self.path, &bytes)?;
         self.on_disk = after;
         self.opened = self.data.clone();
+        self.touched.clear();
         self.staged = false;
         Ok((true, published(self).err()))
     }
@@ -330,6 +334,7 @@ impl RecordStore {
     pub fn discard(&mut self) {
         self.data = self.opened.clone();
         self.staged = false;
+        self.touched.clear();
     }
 
     /// Append one entry to the store's request log. It commits with the store's other writes.
@@ -382,7 +387,7 @@ impl RecordStore {
                 let change = match (b.get(&id), a.get(&id)) {
                     (None, Some(_)) => "created",
                     (Some(_), None) => "removed",
-                    (Some(x), Some(y)) if x != y => "updated",
+                    (Some(x), Some(y)) if x != y || self.touched.contains(&(kind.clone(), id.clone())) => "updated",
                     _ => continue,
                 };
                 out.push(Value::Map(Map(vec![("change".into(), Value::Str(change.into())), ("id".into(), Value::Str(id)), ("type".into(), Value::Str(kind.clone()))])));
@@ -490,8 +495,12 @@ impl RecordStore {
                 for (k, v) in change.0 {
                     record.insert(k, v);
                 }
+                if !self.touched.contains(&(kind.clone(), id.clone())) {
+                    self.touched.push((kind.clone(), id.clone()));
+                }
                 table.insert(id, Value::Map(record.clone()));
                 self.set_table(&kind, table);
+                self.staged = true;
                 Ok(reply("updated", vec![("record", Value::Map(record))]))
             }
             "erase" => {

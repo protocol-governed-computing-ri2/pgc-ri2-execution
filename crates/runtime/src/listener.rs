@@ -104,6 +104,14 @@ pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, intent:
         let record = c.path.str_at(&["record"]).unwrap_or("");
         (format!("the deadline of {record}"), row.str_at(&["authorizes", "on_deadline", "record"]) == object_of(snap, record)
             && row.str_at(&["authorizes", "on_deadline", "state"]) == c.path.str_at(&["state"]))
+    } else if let Some(contract) = c.event.str_at(&["request"]) {
+        // a relayed service request: the row names the contract and the member that asks
+        let from = c.event.str_at(&["from"]).unwrap_or("");
+        (format!("{from}'s request under {contract}"), row.str_at(&["authorizes", "on_request"]) == Some(contract) && row.str_at(&["authorizes", "from"]) == Some(from))
+    } else if let Some(contract) = c.event.str_at(&["reply_to"]).and(c.event.str_at(&["contract"])) {
+        // a relayed reply: the row names the contract and the reply's outcome
+        let outcome = c.event.str_at(&["outcome"]).unwrap_or("");
+        (format!("the reply {outcome} under {contract}"), row.str_at(&["authorizes", "on_reply"]) == Some(contract) && row.str_at(&["authorizes", "outcome"]) == Some(outcome))
     } else if let Some(from) = c.path.str_at(&["from"]) {
         // another member's event: the row names its domain and its event word (law T3)
         let word = c.path.str_at(&["on_event"]).unwrap_or("");
@@ -208,6 +216,9 @@ pub(crate) struct Listener {
     pub(crate) path: Value,
     /// True for a deadline path, which time events reach; false for an event path.
     pub(crate) deadline: bool,
+    /// The path's kind: `event`, `deadline`, `service` for a relayed request, or `reply` for a
+    /// relayed reply.
+    pub(crate) kind: &'static str,
 }
 
 /// Every listener of a domain, by workflow and then path, from the sealed ingresses.
@@ -218,9 +229,11 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
     for wf in workflows {
         let Some(ingress) = snap.artifacts[wf].str_at(&["declaration", "ingress"]) else { continue };
         let ing = snap.artifacts.get(ingress).ok_or_else(|| format!("the snapshot holds no {ingress}"))?;
-        let paths: Vec<(Value, bool)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
-            .filter_map(|p| p.get("event").map(|e| (e.clone(), false)).or_else(|| p.get("member_event").map(|m| (member_path(m), false)))
-                .or_else(|| p.get("deadline").map(|e| (e.clone(), true)))).collect();
+        let paths: Vec<(Value, &'static str)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
+            .filter_map(|p| p.get("event").map(|e| (e.clone(), "event")).or_else(|| p.get("member_event").map(|m| (member_path(m), "event")))
+                .or_else(|| p.get("deadline").map(|e| (e.clone(), "deadline")))
+                .or_else(|| p.get("service").map(|e| (e.clone(), "service")))
+                .or_else(|| p.get("reply").map(|e| (e.clone(), "reply")))).collect();
         if paths.is_empty() {
             continue;
         }
@@ -228,7 +241,7 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
         let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("ingress")) == at)
             .ok_or_else(|| format!("the plan serves no operation through {ingress}"))?;
         let public = snap.name(int(entry.get("operation")))?.to_string();
-        out.extend(paths.into_iter().map(|(p, deadline)| Listener { workflow: wf.clone(), public: public.clone(), path: p, deadline }));
+        out.extend(paths.into_iter().map(|(p, kind)| Listener { workflow: wf.clone(), public: public.clone(), path: p, deadline: kind == "deadline", kind }));
     }
     Ok(out)
 }
@@ -283,6 +296,17 @@ pub(crate) fn inputs_of(path: &Value, ev: &Value) -> Result<Map, String> {
             request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), s(ev.str_at(&["record"]).unwrap_or("")));
             continue;
         }
+        // a reply path fills an input with the record the request was about, from the caller's own
+        // request entry; a service or reply path fills one with a field the request takes or the reply gives
+        if i.str_at(&["from"]) == Some("about") {
+            request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), s(ev.str_at(&["about", "record"]).unwrap_or("")));
+            continue;
+        }
+        if let (Some(f), Some(given)) = (i.str_at(&["field"]), ev.get("takes").or_else(|| ev.get("gives"))) {
+            let value = given.get(f).cloned().ok_or_else(|| format!("the relayed entry gives no field {f}"))?;
+            request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), value);
+            continue;
+        }
         // a member event path may fill an input with a fixed text
         if let Some(v) = i.get("value") {
             request.insert(i.str_at(&["input"]).unwrap_or("").to_string(), v.clone());
@@ -306,17 +330,20 @@ pub(crate) fn events_in(entry: &Value) -> Vec<Value> {
     let mut out = entry.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec();
     out.extend(entry.get("time_event").cloned());
     out.extend(entry.get("relayed_event").cloned());
+    out.extend(entry.get("relayed_request").cloned());
+    out.extend(entry.get("relayed_reply").cloned());
     out
 }
 
 /// True when an event reaches a listener's path: an event path takes its event, and a deadline path
 /// the time events of its record type, state and seconds.
 pub(crate) fn reaches(l: &Listener, ev: &Value) -> bool {
-    if l.deadline {
-        ev.get("entered_at").is_some() && ev.str_at(&["record_type"]) == l.path.str_at(&["record"])
-            && ev.str_at(&["state"]) == l.path.str_at(&["state"]) && ev.get("after") == l.path.get("after")
-    } else {
-        ev.get("entered_at").is_none() && ev.str_at(&["event"]) == l.path.str_at(&["event"])
+    match l.kind {
+        "deadline" => ev.get("entered_at").is_some() && ev.str_at(&["record_type"]) == l.path.str_at(&["record"])
+            && ev.str_at(&["state"]) == l.path.str_at(&["state"]) && ev.get("after") == l.path.get("after"),
+        "service" => ev.get("request").is_some() && ev.str_at(&["request"]) == l.path.str_at(&["contract"]),
+        "reply" => ev.get("reply_to").is_some() && ev.str_at(&["contract"]) == l.path.str_at(&["contract"]) && ev.str_at(&["outcome"]) == l.path.str_at(&["outcome"]),
+        _ => ev.get("entered_at").is_none() && ev.get("event").is_some() && ev.str_at(&["event"]) == l.path.str_at(&["event"]),
     }
 }
 
@@ -343,6 +370,12 @@ pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value]
         return Ok(store.state_of(kind, id).as_deref() == ev.str_at(&["state"]) && entered_at(log, kind, id).as_deref() == ev.str_at(&["entered_at"]));
     }
     let Some(when) = l.path.get("when") else { return Ok(true) };
+    let states: Vec<&str> = when.at(&["in"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
+    if l.kind == "reply" {
+        // a reply's join waits on the record its request was about, in the caller's own store
+        let (kind, id) = (ev.str_at(&["about", "state"]).unwrap_or(""), ev.str_at(&["about", "record"]).unwrap_or(""));
+        return Ok(store.state_of(kind, id).is_some_and(|st| states.contains(&st.as_str())));
+    }
     let carried = when.str_at(&["carried"]).unwrap_or("");
     let event = ev.str_at(&["event"]).unwrap_or("");
     let of = snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "carries", carried, "of"]))
@@ -350,7 +383,6 @@ pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value]
     let kind = object_of(snap, of).ok_or_else(|| format!("the snapshot holds no {of}"))?;
     let id = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
         .and_then(|c| c.str_at(&["record"])).ok_or_else(|| format!("{event} carries no {carried}"))?;
-    let states: Vec<&str> = when.at(&["in"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
     Ok(store.state_of(kind, id).is_some_and(|st| states.contains(&st.as_str())))
 }
 
@@ -456,6 +488,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let (log, part) = (store.log(), store.listener());
         let before = list_of(&part, "deliveries").len();
         let Some((l, ev, d)) = next_delivery(snap, &ls, &log, &part, partitions, attempts)? else { break };
+        let ev = if l.kind == "reply" { with_about(&log, ev)? } else { ev };
         if !takes(snap, &store, &log, l, &ev)? {
             let mut store = store;
             settle(&mut store, &d, "not_taken", "");
@@ -464,7 +497,8 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         }
         drop(store);
         let request = inputs_of(&l.path, &ev)?;
-        let caller = ev.str_at(&["initiating_actor_id"]).unwrap_or("").to_string();
+        // a relayed request acts for the member that asked
+        let caller = ev.str_at(&["initiating_actor_id"]).or_else(|| ev.str_at(&["from"])).unwrap_or("").to_string();
         let cause = Cause { event: ev, path: l.path.clone() };
         out.push(serve_with(snap, host, places_at, evidence, &l.public, &caller, &request, fuel, overrides, Some(&cause), Some(&d), None)?);
         // each delivery commits its record, so the listener never owes the same attempt twice
@@ -533,12 +567,36 @@ pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &s
 /// of its own, committed alone. It reads the manifest only from its sealed, accepted snapshot. An
 /// event the subscriber's trail holds already, by its `event_id`, it copies no more. Gives each
 /// event it copied, as the subscriber and the `event_id`.
+/// A relayed reply with the record its request was about, which the caller's own trail keeps in the
+/// request's entry. The record never left the caller's store.
+pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {
+    let id = reply.str_at(&["reply_to"]).unwrap_or("").to_string();
+    let about = log.iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).to_vec())
+        .find(|r| r.str_at(&["request_id"]) == Some(id.as_str())).and_then(|r| r.get("about").cloned())
+        .ok_or_else(|| format!("a reply names request {id}, which this trail never made"))?;
+    let mut out = reply.as_map().cloned().unwrap_or_default();
+    out.insert("about".into(), about);
+    Ok(Value::Map(out))
+}
+
+/// The platform's relay (design 2a §7): it reads the federation manifest only from its sealed,
+/// accepted snapshot, and carries what [`relay_with`] says.
 pub fn relay(manifest: &Path, places_at: &Places, now: i64) -> Result<Vec<(String, String)>, String> {
     use pgc_ri2_snapshot_format::accept;
     accept::check(manifest)?;
     let decl = accept::artifacts(manifest)?.into_iter().map(|(_, a)| a)
         .find(|a| a.str_at(&["envelope", "kind"]) == Some("federation_manifest"))
         .and_then(|a| a.get("declaration").cloned()).ok_or("the snapshot holds no federation manifest")?;
+    relay_with(&decl, places_at, now)
+}
+
+/// What the relay carries under a manifest's declaration: each event a subscription lists, into the
+/// subscriber's trail; each service request the manifest permits, from the caller's trail into the
+/// provider's, without the record it is about and naming the caller as its sender; and each reply,
+/// back into the caller's trail. Each enters in an entry of its own, once. A request that comes again
+/// under its identity with other content is refused, and the provider never sees it (decision 3).
+/// Gives each copy as `(member, identity)`, and each refusal as `(member, "refused <identity>")`.
+pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(String, String)>, String> {
     let members: BTreeSet<&str> = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|m| m.str_at(&["domain"])).collect();
     let mut out = Vec::new();
     for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
@@ -563,6 +621,53 @@ pub fn relay(manifest: &Path, places_at: &Places, now: i64) -> Result<Vec<(Strin
             store.append_log(map(vec![("at", s(&iso_of(now))), ("relayed_event", ev)]));
             store.commit()?;
             out.push((subscriber.to_string(), id));
+        }
+    }
+    for permit in decl.at(&["requests"]).map(Value::list).unwrap_or(&[]) {
+        let (caller, contract) = (permit.str_at(&["caller"]).unwrap_or(""), permit.str_at(&["contract"]).unwrap_or(""));
+        let provider = contract.split("::").next().unwrap_or("");
+        if !members.contains(caller) || !members.contains(provider) {
+            return Err(format!("the manifest lets {caller} ask {contract}, and {caller} or {provider} is no member"));
+        }
+        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("records.json"));
+        let entries = |m: &str, key: &str| -> Result<Vec<Value>, String> {
+            Ok(trail(m)?.log().iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
+                .filter(|x| x.str_at(&["contract"]) == Some(contract)).collect())
+        };
+        // the requests, without the record each is about, into the provider's trail
+        let asked: Vec<Value> = entries(caller, "requested")?.into_iter().filter(|r| r.str_at(&["provider"]) == Some(provider)).collect();
+        if !asked.is_empty() {
+            let mut store = trail(provider)?;
+            let held: Vec<Value> = store.log().iter().filter_map(|e| e.get("relayed_request").cloned()).collect();
+            for r in asked {
+                let id = r.str_at(&["request_id"]).unwrap_or("").to_string();
+                let copy = map(vec![("event_id", s(&id)), ("from", s(caller)), ("request", s(contract)), ("takes", r.get("takes").cloned().unwrap_or(Value::Map(Map::default())))]);
+                match held.iter().find(|h| h.str_at(&["event_id"]) == Some(id.as_str()) && h.str_at(&["from"]) == Some(caller)) {
+                    Some(h) if *h == copy => continue,
+                    Some(_) => { out.push((provider.to_string(), format!("refused {id}"))); continue; }
+                    None => {}
+                }
+                store.append_log(map(vec![("at", s(&iso_of(now))), ("relayed_request", copy)]));
+                store.commit()?;
+                out.push((provider.to_string(), id));
+            }
+        }
+        // the replies, back into the caller's trail
+        let replies: Vec<Value> = entries(provider, "replied")?.into_iter().filter(|r| r.str_at(&["to"]) == Some(caller)).collect();
+        if !replies.is_empty() {
+            let mut store = trail(caller)?;
+            let held: BTreeSet<String> = store.log().iter().filter_map(|e| e.at(&["relayed_reply", "event_id"]).and_then(Value::as_str).map(String::from)).collect();
+            for r in replies {
+                let id = r.str_at(&["reply_id"]).unwrap_or("").to_string();
+                if held.contains(&id) {
+                    continue;
+                }
+                let copy = map(vec![("contract", s(contract)), ("event_id", s(&id)), ("from", s(provider)), ("gives", r.get("gives").cloned().unwrap_or(Value::Map(Map::default()))),
+                    ("outcome", s(r.str_at(&["outcome"]).unwrap_or(""))), ("reply_to", s(r.str_at(&["reply_to"]).unwrap_or("")))]);
+                store.append_log(map(vec![("at", s(&iso_of(now))), ("relayed_reply", copy)]));
+                store.commit()?;
+                out.push((caller.to_string(), id));
+            }
         }
     }
     Ok(out)
