@@ -23,7 +23,7 @@ sealed snapshot + request → run · serve → outcome + execution record
 | `crates/mail` | Reads a mailbox over IMAP and sends over SMTP, both under TLS, and serves a stand-in mail server for run cases |
 | `crates/checks` | `check-component`, the six checks of one component, and `run-cases`, which runs every run case of a domain end to end |
 | `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address |
-| `crates/http` | `serve`: a web page on 127.0.0.1 that runs each operation through the runtime |
+| `crates/http` | `serve`: the system's web interface on 127.0.0.1, for every domain release it is given |
 
 ## Build
 
@@ -39,7 +39,7 @@ X=target/release
 $X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
 $X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --data <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
 Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a

@@ -1,44 +1,29 @@
-//! `serve <snapshot> --data <dir> --evidence <dir> --fuel <units> [--port <n>]`:
-//! the interaction boundary for people, over HTTP (C7-1).
+//! `serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>]`: the system's web
+//! interface for people, over HTTP (C7-1).
 //!
-//! The server listens on 127.0.0.1 only, as the platform's interaction binding requires
-//! (`reach: this_host_only`). The front page offers one form per operation the snapshot's execution
-//! plan serves. A person gives their name, which the platform takes on trust (C7-2), and each entry
-//! the intent declares. The server runs the request through the runtime, which writes the execution
-//! record, and shows the outcome, the refusal or the outputs, and the path the run took. A list of
-//! numbers is drawn as a chart, marking its largest value. The page loads nothing from the network
-//! and runs no script.
+//! **One server, one front door, separate domains.** The server takes the sealed release of each
+//! domain it serves. Each domain keeps its own snapshot, store and authority; the server only routes
+//! each request to the domain whose operation it names. At start it runs readiness for each release,
+//! so a new data folder needs no other step.
 //!
-//! **A domain that keeps each caller's records gets a page per person,** `/home?caller=<name>`. The
-//! server builds it from the snapshot alone, and holds no code for any one domain:
+//! **Every page comes from the declarations.** The server holds no code for any one domain:
 //!
-//! - each operation that finds the caller's account, takes no input and only reads is a view. The
-//!   page runs every view for the caller and shows what it gives as a table, or its refusal;
-//! - every other operation is a form that carries the caller's name, and its answer links back to
-//!   the page.
+//! - **Sign in.** A person gives their name, which the platform takes on trust until a domain adds
+//!   login (C7-2). A browser cookie keeps it. A person signs in with their email address; a member of
+//!   staff with the name their role declares, such as `contacts administrator`.
+//! - **Your page** lists, per domain, each operation whose own authorization admits that name.
+//! - **An operation's form** draws a control per entry the intent declares: a yes or no entry is a
+//!   Yes/No choice set to its declared default, a required entry is marked, and each carries the
+//!   ingress's description.
+//! - **The result** shows the outcome, the egress's message and the public response, and names the
+//!   execution record. A refusal shows the rule's message.
+//! - **A domain's views,** the files the platform writes beside its store, open read-only to a name
+//!   that may list the domain's records.
 //!
-//! Every view and every form runs a declared operation through the runtime, so the page reaches the
-//! records only as the operation's own rules allow.
-//!
-//! **A domain that reaches a mailbox gets a mail page** (platform ledger C6-3, C6-4). The server
-//! finds the mailbox's secrets file in the snapshot's plan, and each operation's role by what its
-//! side effect `asks`: `list`, `open`, `mark` or `send`.
-//!
-//! - At first start the secrets file is missing, so the front page asks for the person's name, Gmail
-//!   address and app password, and writes the file, readable by its owner alone. The values never
-//!   enter a request, a record or the snapshot.
-//! - Gmail takes only an app password, 16 letters, so the page refuses any other password and
-//!   says where to make one.
-//! - When the inbox cannot be listed, the page offers to set the mailbox up again, which deletes
-//!   the secrets file.
-//! - After that, the front page is the inbox: one page of messages, newest first, each linking to
-//!   the message. A message shows its text and a form for each mark. A form sends a message.
-//! - Every view and every form runs a declared operation through the runtime, with the name the
-//!   person gave as the caller.
-//!
-//! The server answers only a request whose `Host` names this server, and takes a post only when its
-//! `Origin`, if any, is this server. So a page on another site can't make a browser run an
-//! operation here.
+//! The runtime judges every request: the page only offers what the declarations allow. The server
+//! listens on 127.0.0.1 only (`reach: this_host_only`), answers only a request whose `Host` names
+//! it, and takes a post only when its `Origin`, if any, is this server. The page loads nothing from
+//! the network and runs no script.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -46,19 +31,40 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_mail::Account;
-use pgc_ri2_runtime::{reconcile, serve, Places, Ran, Snapshot};
-use pgc_ri2_snapshot_format::{Map, Value};
+use pgc_ri2_runtime::{ready, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_snapshot_format::Value;
 
-const USAGE: &str = "usage: serve <snapshot> --data <dir> --evidence <dir> --fuel <units> [--port <n>]";
+#[path = "../../checks/src/json.rs"]
+mod json;
+
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>]";
 
 struct Edge {
     port: u16,
-    snap: Snapshot,
+    domains: Vec<Snapshot>,
     host: Host,
     places: Places,
     evidence: PathBuf,
     fuel: u64,
+}
+
+/// What a route answers: its status, any extra header, and the page.
+struct Answer {
+    status: &'static str,
+    headers: Vec<String>,
+    page: String,
+}
+
+fn page(status: &'static str, title: &str, body: &str) -> Answer {
+    Answer { status, headers: Vec::new(), page: layout(title, body) }
+}
+
+fn redirect(to: &str, cookie: Option<String>) -> Answer {
+    let mut headers = vec![format!("Location: {to}")];
+    if let Some(c) = cookie {
+        headers.push(format!("Set-Cookie: {c}"));
+    }
+    Answer { status: "303 See Other", headers, page: String::new() }
 }
 
 fn main() {
@@ -84,25 +90,31 @@ fn go() -> Result<(), String> {
             i += 1;
         }
     }
-    let [snapshot] = <[String; 1]>::try_from(plain).map_err(|_| USAGE)?;
+    if plain.is_empty() {
+        return Err(USAGE.into());
+    }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
-    let edge = Edge {
-        port,
-        snap: Snapshot::open_complete(&PathBuf::from(&snapshot))?,
-        host: Host::default(),
-        places: Places { data: flag("data")?.into() },
-        evidence: flag("evidence")?.into(),
-        fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?,
-    };
-    for id in reconcile(&edge.snap, &edge.places.data)? {
-        println!("reconciled intent {id}");
+    let places = Places { data: flag("data")?.into() };
+    let mut domains = Vec::new();
+    for dir in &plain {
+        let snap = Snapshot::open_complete(&PathBuf::from(dir))?;
+        // the release readies its store before the first request (decision 3)
+        for (ns, kind, outcome) in ready(&snap, &places.data)? {
+            println!("readiness: {ns} {kind} {outcome}");
+        }
+        for id in reconcile(&snap, &places.data)? {
+            println!("reconciled intent {id}");
+        }
+        println!("serving snapshot {}", snap.identity);
+        domains.push(snap);
     }
+    let edge = Edge { port, domains, host: Host::default(), places, evidence: flag("evidence")?.into(), fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))? };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
-    println!("serving snapshot {} at http://127.0.0.1:{port}/", edge.snap.identity);
+    println!("at http://127.0.0.1:{port}/");
     for stream in listener.incoming().flatten() {
         let _ = handle(&edge, stream);
     }
@@ -137,37 +149,252 @@ fn read_request(stream: &mut TcpStream) -> std::io::Result<(String, String, Stri
     }
 }
 
+fn header(head: &str, name: &str) -> Option<String> {
+    head.lines().skip(1).find_map(|l| {
+        let (k, v) = l.split_once(':')?;
+        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
+    })
+}
+
 /// Whether a request comes from this server's own pages: its `Host` names this server, and a post's
 /// `Origin`, when it has one, is this server.
 fn own(edge: &Edge, method: &str, head: &str) -> bool {
     let ours = [format!("127.0.0.1:{}", edge.port), format!("localhost:{}", edge.port)];
-    let header = |name: &str| head.lines().skip(1).find_map(|l| {
-        let (k, v) = l.split_once(':')?;
-        k.trim().eq_ignore_ascii_case(name).then(|| v.trim().to_string())
-    });
-    let host_ok = header("host").is_some_and(|h| ours.contains(&h));
-    let origin_ok = method != "POST" || header("origin").is_none_or(|o| ours.iter().any(|h| o == format!("http://{h}")));
+    let host_ok = header(head, "host").is_some_and(|h| ours.contains(&h));
+    let origin_ok = method != "POST" || header(head, "origin").is_none_or(|o| ours.iter().any(|h| o == format!("http://{h}")));
     host_ok && origin_ok
+}
+
+/// The signed-in name, from the browser's cookie.
+fn who(head: &str) -> String {
+    header(head, "cookie").and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("who=").map(decode))).unwrap_or_default()
 }
 
 fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let (method, target, head, body) = read_request(&mut stream)?;
-    let (status, page) = if !own(edge, &method, &head) {
-        ("403 Forbidden", layout("Not allowed", "<p>This server answers only its own pages.</p>"))
-    } else { match (method.as_str(), target.split_once('?').map_or(target.as_str(), |(p, _)| p)) {
-        ("GET", "/") if mail_ops(edge).is_some() => ("200 OK", inbox(edge, &param(&target, "page"))),
-        ("POST", "/setup") if mail_ops(edge).is_some() => ("200 OK", setup(edge, &form(&body))),
-        ("POST", "/reset") if mail_ops(edge).is_some() => ("200 OK", reset(edge)),
-        ("GET", "/message") if mail_ops(edge).is_some_and(|m| m.open.is_some()) => ("200 OK", message(edge, &param(&target, "message"))),
-        ("GET", "/") => ("200 OK", front(edge)),
-        ("GET", "/home") => ("200 OK", home(edge, &decode(target.split_once("caller=").map_or("", |(_, c)| c.split('&').next().unwrap_or(""))))),
-        ("POST", "/run") => ("200 OK", run(edge, &form(&body))),
-        ("GET", _) | ("POST", _) => ("404 Not Found", layout("Not found", "<p>No such page. <a href=\"/\">Back</a></p>")),
-        _ => ("405 Method Not Allowed", layout("Not allowed", "<p>The boundary answers GET and POST.</p>")),
-    } };
-    let head = format!("HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", page.len());
+    let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
+    let name = who(&head);
+    let answer = if !own(edge, &method, &head) {
+        page("403 Forbidden", "Not allowed", "<p>This server answers only its own pages.</p>")
+    } else {
+        match (method.as_str(), path) {
+            ("POST", "/signin") => {
+                let given = form(&body).into_iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim().to_string()).unwrap_or_default();
+                if given.is_empty() { redirect("/", None) } else { redirect("/", Some(format!("who={}; Path=/; SameSite=Strict; HttpOnly", encode(&given)))) }
+            }
+            ("POST", "/signout") => redirect("/", Some("who=; Path=/; SameSite=Strict; HttpOnly; Max-Age=0".into())),
+            (_, _) if name.is_empty() => page("200 OK", "Welcome", &sign_in()),
+            ("GET", "/") => page("200 OK", "Your page", &home(edge, &name)),
+            ("GET", "/op") => operation_form(edge, &name, &param(&target, "name")),
+            ("POST", "/op") => run(edge, &name, &form(&body)),
+            ("GET", "/view") => view(edge, &name, &param(&target, "domain"), &param(&target, "file")),
+            ("GET", _) | ("POST", _) => page("404 Not Found", "Not found", "<p>No such page. <a href=\"/\">Back to your page</a></p>"),
+            _ => page("405 Method Not Allowed", "Not allowed", "<p>This server answers GET and POST.</p>"),
+        }
+    };
+    let mut head = format!("HTTP/1.1 {}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n", answer.status, answer.page.len());
+    for h in &answer.headers {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
     stream.write_all(head.as_bytes())?;
-    stream.write_all(page.as_bytes())
+    stream.write_all(answer.page.as_bytes())
+}
+
+fn sign_in() -> String {
+    "<p class=\"lead\">Sign in with your email address. Staff sign in with their role's name, such as <em>contacts administrator</em>. \
+     Until login arrives, the service takes the name on trust.</p>\
+     <form method=\"post\" action=\"/signin\"><label>Your email address or role<input name=\"name\" required autocomplete=\"email\"></label><button>Sign in</button></form>".into()
+}
+
+/// A domain's namespace as a heading: `web_contacts` becomes "Web contacts".
+fn domain_title(ns: &str) -> String {
+    words(ns)
+}
+
+/// An operation's public name as a title: `contacts.change_email` becomes "Change email".
+fn titled(public: &str) -> String {
+    words(public.rsplit('.').next().unwrap_or(public))
+}
+
+/// The view files the platform writes beside a domain's store.
+fn views_of(edge: &Edge, ns: &str) -> Vec<String> {
+    let mut out: Vec<String> = std::fs::read_dir(edge.places.data.join(ns)).map(|d| d.flatten()
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|f| f.ends_with(".json") && f != "records.json")
+        .map(|f| f.trim_end_matches(".json").to_string()).collect()).unwrap_or_default();
+    out.sort();
+    out
+}
+
+fn home(edge: &Edge, name: &str) -> String {
+    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>.</p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(name));
+    for snap in &edge.domains {
+        let ops: Vec<_> = snap.operations().into_iter().filter(|o| snap.admits(&o.operation, name)).collect();
+        let Some(ns) = snap.operations().first().map(|o| o.namespace.clone()) else { continue };
+        body.push_str(&format!("<section><h2>{}</h2>", esc(&domain_title(&ns))));
+        if ops.is_empty() {
+            body.push_str("<p class=\"lead\">Your name may call no operation here.</p>");
+        }
+        for o in &ops {
+            body.push_str(&format!("<p><a href=\"/op?name={}\">{}</a></p>", encode(&o.operation), esc(&titled(&o.operation))));
+        }
+        if ops.iter().any(|o| o.lists) {
+            for f in views_of(edge, &ns) {
+                body.push_str(&format!("<p><a href=\"/view?domain={}&file={}\">The {} database</a> <small>read-only</small></p>", encode(&ns), encode(&f), esc(&f)));
+            }
+        }
+        body.push_str("</section>");
+    }
+    body
+}
+
+/// The domain that serves an operation, by its public name.
+fn domain_of<'a>(edge: &'a Edge, public: &str) -> Option<&'a Snapshot> {
+    edge.domains.iter().find(|s| s.operations().iter().any(|o| o.operation == public))
+}
+
+fn operation_form(edge: &Edge, name: &str, public: &str) -> Answer {
+    let Some(snap) = domain_of(edge, public) else { return page("404 Not Found", "Not found", "<p>No domain here serves that operation. <a href=\"/\">Back</a></p>") };
+    let op = snap.operations().into_iter().find(|o| o.operation == public).expect("the domain serves it");
+    if !snap.admits(public, name) {
+        return page("200 OK", &titled(public), "<p class=\"bad\">Your name may not call this operation.</p><p><a href=\"/\">Back to your page</a></p>");
+    }
+    page("200 OK", &titled(public), &form_of(&op, &[]))
+}
+
+/// An operation's form: one typed control per declared entry.
+fn form_of(op: &pgc_ri2_runtime::Operation, given: &[(String, String)]) -> String {
+    let mut fields = String::new();
+    for f in &op.fields {
+        let prior = given.iter().find(|(k, _)| k == &format!("in.{}", f.name)).map(|(_, v)| v.clone());
+        let label = format!("{}{}", esc(&words(&f.name)), if f.required { " <small>required</small>" } else { "" });
+        let hint = if f.hint.is_empty() { String::new() } else { format!("<small>{}</small>", esc(&f.hint)) };
+        if f.holds == "yes_no" {
+            let yes = prior.as_deref().map_or(f.when_empty == Some(Value::Bool(true)), |v| v == "true");
+            fields.push_str(&format!("<label>{label}<select name=\"in.{n}\"><option value=\"false\"{no}>No</option><option value=\"true\"{yes}>Yes</option></select>{hint}</label>",
+                n = esc(&f.name), no = if yes { "" } else { " selected" }, yes = if yes { " selected" } else { "" }));
+        } else {
+            fields.push_str(&format!("<label>{label}<input name=\"in.{n}\" value=\"{v}\"{r}>{hint}</label>",
+                n = esc(&f.name), v = esc(prior.as_deref().unwrap_or("")), r = if f.required { " required" } else { "" }));
+        }
+    }
+    format!("<form method=\"post\" action=\"/op\"><input type=\"hidden\" name=\"operation\" value=\"{}\">{fields}<button>{}</button></form><p><a href=\"/\">Back to your page</a></p>",
+        esc(&op.operation), esc(&titled(&op.operation)))
+}
+
+fn run(edge: &Edge, name: &str, fields: &[(String, String)]) -> Answer {
+    let public = fields.iter().find(|(k, _)| k == "operation").map(|(_, v)| v.clone()).unwrap_or_default();
+    let Some(snap) = domain_of(edge, &public) else { return page("404 Not Found", "Not found", "<p>No domain here serves that operation. <a href=\"/\">Back</a></p>") };
+    let mut request = pgc_ri2_snapshot_format::Map::default();
+    for (k, v) in fields {
+        if let Some(input) = k.strip_prefix("in.") {
+            request.insert(input.to_string(), Value::Str(v.clone()));
+        }
+    }
+    let body = match serve(snap, &edge.host, &edge.places, &edge.evidence, &public, name, &request, edge.fuel, &HashMap::new()) {
+        Ok((ran, record)) => {
+            let again = snap.operations().into_iter().find(|o| o.operation == public).map(|o| form_of(&o, fields)).unwrap_or_default();
+            format!("{}<h3>Run it again</h3>{again}", shown(&ran, &record))
+        }
+        Err(e) => format!("<p class=\"bad\">The request could not run: {}</p><p><a href=\"/\">Back to your page</a></p>", esc(&e)),
+    };
+    page("200 OK", &titled(&public), &body)
+}
+
+/// What a run gave: its outcome, the egress's message, and the public response.
+fn shown(ran: &Ran, record: &str) -> String {
+    let mut out = format!("<p class=\"outcome {}\"><strong>{}</strong></p>", esc(&ran.result_class), esc(&words(&ran.outcome)));
+    if let Some(says) = &ran.says {
+        out.push_str(&format!("<p class=\"says\">{}</p>", esc(says)));
+    }
+    if let Some(why) = &ran.failure {
+        out.push_str(&format!("<p class=\"bad\">The service could not finish: {}</p>", esc(why)));
+    }
+    if ran.replay_of.is_some() {
+        out.push_str("<p class=\"lead\">This repeats an earlier request: nothing changed.</p>");
+    }
+    for (k, v) in &ran.response.0 {
+        out.push_str(&match v {
+            Value::List(items) => format!("<h3>{} <small>{}</small></h3>{}", esc(&words(k)), items.len(), table(items)),
+            Value::Map(_) => format!("<h3>{}</h3>{}", esc(&words(k)), table(std::slice::from_ref(v))),
+            other => format!("<p><span class=\"k\">{}</span> {}</p>", esc(&words(k)), esc(&plain(other))),
+        });
+    }
+    out.push_str(&format!("<p class=\"record\"><small>Execution record {}</small></p>", esc(record)));
+    out
+}
+
+fn plain(v: &Value) -> String {
+    match v {
+        Value::Str(t) => t.clone(),
+        Value::Int(n) => n.to_string(),
+        Value::Bool(b) => if *b { "Yes".into() } else { "No".into() },
+        _ => String::new(),
+    }
+}
+
+/// Records as a table: one row each, a column per field, the identifier first when it has one.
+fn table(items: &[Value]) -> String {
+    let rows: Vec<(Option<String>, pgc_ri2_snapshot_format::Map)> = items.iter()
+        .map(|i| (i.str_at(&["id"]).map(String::from), i.get("record").unwrap_or(i).as_map().cloned().unwrap_or_default())).collect();
+    let mut cols: Vec<String> = Vec::new();
+    for (_, r) in &rows {
+        for (k, _) in &r.0 {
+            if !cols.contains(k) {
+                cols.push(k.clone());
+            }
+        }
+    }
+    let with_id = rows.iter().any(|(id, _)| id.is_some());
+    let mut out = String::from("<div class=\"scroll\"><table><tr>");
+    if with_id {
+        out.push_str("<th>Id</th>");
+    }
+    for c in &cols {
+        out.push_str(&format!("<th>{}</th>", esc(&words(c))));
+    }
+    out.push_str("</tr>");
+    for (id, r) in &rows {
+        out.push_str("<tr>");
+        if with_id {
+            out.push_str(&format!("<td>{}</td>", esc(id.as_deref().unwrap_or(""))));
+        }
+        for c in &cols {
+            out.push_str(&format!("<td>{}</td>", esc(&r.get(c).map(plain).unwrap_or_default())));
+        }
+        out.push_str("</tr>");
+    }
+    out.push_str("</table></div>");
+    out
+}
+
+/// A domain's view, read-only, for a name that may list the domain's records.
+fn view(edge: &Edge, name: &str, ns: &str, file: &str) -> Answer {
+    let allowed = edge.domains.iter().any(|s| s.operations().iter().any(|o| o.namespace == ns && o.lists && s.admits(&o.operation, name)));
+    if !allowed || !views_of(edge, ns).iter().any(|f| f == file) {
+        return page("200 OK", "Not available", "<p class=\"bad\">Your name may not read this view.</p><p><a href=\"/\">Back to your page</a></p>");
+    }
+    let path = edge.places.data.join(ns).join(format!("{file}.json"));
+    let text = std::fs::read(&path).unwrap_or_default();
+    let parsed = json_of(&text);
+    let mut body = format!("<p class=\"lead\">The platform rewrites this view after each commit. The record store stays the truth.</p>");
+    for (kind, records) in parsed.as_map().map(|m| m.0.clone()).unwrap_or_default() {
+        let rows: Vec<Value> = records.as_map().map(|m| m.0.iter().map(|(k, r)| {
+            let mut rec = r.as_map().cloned().unwrap_or_default();
+            rec.0.insert(0, ("key".into(), Value::Str(k.clone())));
+            Value::Map(rec)
+        }).collect()).unwrap_or_default();
+        body.push_str(&format!("<h3>{} <small>{}</small></h3>{}", esc(&words(&kind)), rows.len(), table(&rows)));
+    }
+    body.push_str("<p><a href=\"/\">Back to your page</a></p>");
+    page("200 OK", &format!("The {file} database"), &body)
+}
+
+/// A view file's JSON. A view is indented for people, so the checks' JSON reader reads it.
+fn json_of(bytes: &[u8]) -> Value {
+    json::read(&String::from_utf8_lossy(bytes)).unwrap_or(Value::Map(pgc_ri2_snapshot_format::Map::default()))
 }
 
 /// One parameter of a target's query string, decoded.
@@ -175,191 +402,9 @@ fn param(target: &str, name: &str) -> String {
     target.split_once('?').map_or("", |(_, q)| q).split('&').find_map(|kv| kv.split_once('=').filter(|(k, _)| *k == name).map(|(_, v)| decode(v))).unwrap_or_default()
 }
 
-/// The operations a mail page runs, by what each asks the mailbox, when the snapshot reaches one.
-struct MailOps {
-    list: String,
-    open: Option<String>,
-    mark: Option<String>,
-    send: Option<String>,
-    /// The actor the list operation declares, which every mail operation runs as. A domain that
-    /// declares none runs as the name in the secrets file.
-    actor: Option<String>,
-    secrets: PathBuf,
-}
-
-fn mail_ops(edge: &Edge) -> Option<MailOps> {
-    let secrets = edge.snap.mailbox(&edge.places.data)?;
-    let ops = edge.snap.operations();
-    let find = |asks: &str| ops.iter().find(|o| o.asks.as_deref() == Some(asks));
-    let list = find("list")?;
-    let other = |asks: &str| find(asks).map(|o| o.operation.clone());
-    Some(MailOps { list: list.operation.clone(), open: other("open"), mark: other("mark"), send: other("send"), actor: list.actors.first().cloned(), secrets })
-}
-
-/// The first-start form: the person's name, Gmail address and app password.
-fn setup_form(note: &str) -> String {
-    layout("Set up your mailbox", &format!("{note}<p class=\"lead\">Give these once. The platform keeps them in a secrets file on this machine, readable by you alone, and never in a request, a record or the snapshot.</p>\
-<form method=\"post\" action=\"/setup\"><label>Your name<input name=\"name\" required autocomplete=\"name\"></label>\
-<label>Gmail address<input name=\"address\" type=\"email\" required autocomplete=\"email\"></label>\
-<label>App password<input name=\"password\" type=\"password\" required autocomplete=\"off\"><small>16 letters from https://myaccount.google.com/apppasswords, which needs 2-Step Verification on. Your regular Gmail password does not work here. IMAP must be on in Gmail's settings.</small></label>\
-<button>Save</button></form>"))
-}
-
-fn setup(edge: &Edge, fields: &[(String, String)]) -> String {
-    let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    if ops.secrets.exists() {
-        return layout("Set up your mailbox", "<p class=\"bad\">The mailbox is already set up. Delete its secrets file to set it up again.</p><p><a href=\"/\">Inbox</a></p>");
-    }
-    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.trim().to_string()).unwrap_or_default();
-    let (name, address, password) = (get("name"), get("address"), get("password"));
-    if name.is_empty() || !address.contains('@') || password.is_empty() || [&name, &address, &password].iter().any(|v| v.contains('\n')) {
-        return setup_form("<p class=\"bad\">Give a name, a Gmail address and an app password.</p>");
-    }
-    let account = Account::gmail(&name, &address, &password);
-    if account.password.len() != 16 || !account.password.chars().all(|c| c.is_ascii_alphabetic()) {
-        return setup_form("<p class=\"bad\">Gmail takes an app password: 16 letters, which Google shows in groups of four. Your regular Gmail password does not work here. Make one at https://myaccount.google.com/apppasswords.</p>");
-    }
-    match write_secrets(&ops.secrets, &account.text()) {
-        Ok(()) => layout("Mailbox set up", "<p class=\"says\">The mailbox is set up.</p><p><a href=\"/\">Open your inbox</a></p>"),
-        Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be written: {}</p>", esc(&e))),
-    }
-}
-
-/// Delete the secrets file, so the next page asks for the mailbox again.
-fn reset(edge: &Edge) -> String {
-    let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    match std::fs::remove_file(&ops.secrets) {
-        Ok(()) => setup_form("<p class=\"says\">The saved mailbox is deleted.</p>"),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => setup_form(""),
-        Err(e) => layout("Set up your mailbox", &format!("<p class=\"bad\">The secrets file could not be deleted: {}</p>", esc(&e.to_string()))),
-    }
-}
-
-/// The form that sets the mailbox up again.
-fn set_up_again() -> String {
-    "<form method=\"post\" action=\"/reset\" class=\"inline\"><button>Set up again</button></form><p class=\"lead\">This deletes the saved name, address and app password.</p>".into()
-}
-
-/// Write the secrets file, readable and writable by its owner alone.
-fn write_secrets(path: &std::path::Path, text: &str) -> Result<(), String> {
-    use std::os::unix::fs::OpenOptionsExt;
-    std::fs::create_dir_all(path.parent().expect("a secrets file sits in a folder")).map_err(|e| e.to_string())?;
-    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(path).map_err(|e| e.to_string())?;
-    f.write_all(text.as_bytes()).map_err(|e| e.to_string())
-}
-
-/// The person's name from the secrets file, or none before first start.
-fn owner(ops: &MailOps) -> Option<String> {
-    Account::read(&ops.secrets).ok().map(|a| a.name)
-}
-
-/// Who a mail operation runs as: the declared actor, or else the person's name.
-fn runs_as(ops: &MailOps, name: &str) -> String {
-    ops.actor.clone().unwrap_or_else(|| name.to_string())
-}
-
-fn says(ran: &Ran) -> String {
-    format!("<p class=\"says\">{}</p>", esc(ran.says.as_deref().or(ran.failure.as_deref()).unwrap_or(&words(&ran.outcome))))
-}
-
-fn flag(v: Option<&Value>) -> bool {
-    matches!(v, Some(Value::Bool(true)))
-}
-
-/// One form that runs a mail operation as the owner.
-fn mail_form(operation: &str, caller: &str, hidden: &[(&str, &str)], fields: &str, button: &str, class: &str) -> String {
-    let hidden: String = hidden.iter().map(|(k, v)| format!("<input type=\"hidden\" name=\"in.{}\" value=\"{}\">", esc(k), esc(v))).collect();
-    format!("<form method=\"post\" action=\"/run\" class=\"{class}\"><input type=\"hidden\" name=\"operation\" value=\"{}\"><input type=\"hidden\" name=\"caller\" value=\"{}\">{hidden}{fields}<button>{}</button></form>",
-            esc(operation), esc(caller), esc(button))
-}
-
-/// The inbox: one page of messages, newest first, and the form that sends a message.
-fn inbox(edge: &Edge, page: &str) -> String {
-    let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    let Some(name) = owner(&ops) else { return setup_form("") };
-    let caller = runs_as(&ops, &name);
-    let mut request = Map::default();
-    request.insert("page".into(), Value::Str(page.to_string()));
-    let mut body = format!("<p class=\"lead\">{}</p>", esc(&name));
-    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &ops.list, &caller, &request, edge.fuel, &HashMap::new()) {
-        Ok((ran, _)) if ran.result_class == "accepted" => {
-            let out = ran.path.iter().rev().find(|s| s.outputs.get("messages").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
-            let messages = out.get("messages").and_then(Value::as_list).unwrap_or(&[]);
-            if messages.is_empty() {
-                body.push_str("<p class=\"lead\">The inbox is empty.</p>");
-            } else {
-                let rows: String = messages.iter().map(|m| {
-                    let s = |k: &str| m.str_at(&[k]).unwrap_or("").to_string();
-                    let marks = [(!flag(m.get("seen")), "unread"), (flag(m.get("flagged")), "flagged"), (flag(m.get("attachment")), "attachment")]
-                        .iter().filter(|(on, _)| *on).map(|(_, w)| *w).collect::<Vec<_>>().join(" · ");
-                    let weight = if flag(m.get("seen")) { "" } else { " class=\"unread\"" };
-                    let subject = esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into()));
-                    // a domain that cannot open a message yet shows its subject without a link
-                    let subject = if ops.open.is_some() { format!("<a href=\"/message?message={}\">{subject}</a>", query(&s("message"))) } else { subject };
-                    format!("<tr{weight}><td>{}</td><td>{subject}<br><small>{}</small></td><td><small>{}</small></td></tr>",
-                            esc(&s("from")), esc(&marks), esc(&s("date")))
-                }).collect();
-                body.push_str(&format!("<div class=\"scroll\"><table><tr><th>From</th><th>Subject</th><th>Date</th></tr>{rows}</table></div>"));
-            }
-            let n: usize = page.parse().unwrap_or(1).max(1);
-            let mut nav = Vec::new();
-            if n > 1 {
-                nav.push(format!("<a href=\"/?page={}\">Newer</a>", n - 1));
-            }
-            if flag(out.get("more")) {
-                nav.push(format!("<a href=\"/?page={}\">Older</a>", n + 1));
-            }
-            if !nav.is_empty() {
-                body.push_str(&format!("<p>Page {n} · {}</p>", nav.join(" · ")));
-            }
-        }
-        Ok((ran, _)) => {
-            body.push_str(&says(&ran));
-            body.push_str(&set_up_again());
-        }
-        Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
-    }
-    let fields = "<label>To<input name=\"in.to\" required><small>One or more addresses, separated by commas</small></label><label>Subject<input name=\"in.subject\"></label><label>Text<textarea name=\"in.text\" rows=\"6\"></textarea></label>";
-    if let Some(send) = &ops.send {
-        body.push_str(&format!("<h2>Send a message</h2>{}", mail_form(send, &caller, &[], fields, "Send", "")));
-    }
-    layout("Inbox", &body)
-}
-
-/// One message, and a form for each mark.
-fn message(edge: &Edge, id: &str) -> String {
-    let ops = mail_ops(edge).expect("the route checks for a mailbox");
-    let open = ops.open.clone().expect("the route checks for an open operation");
-    let Some(name) = owner(&ops) else { return setup_form("") };
-    let caller = runs_as(&ops, &name);
-    let mut request = Map::default();
-    request.insert("message".into(), Value::Str(id.to_string()));
-    let mut body = String::from("<p><a href=\"/\">Inbox</a></p>");
-    match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &open, &caller, &request, edge.fuel, &HashMap::new()) {
-        Ok((ran, _)) if ran.result_class == "accepted" => {
-            let out = ran.path.iter().rev().find(|s| s.outputs.get("subject").is_some()).map(|s| s.outputs.clone()).unwrap_or_default();
-            let s = |k: &str| out.get(k).and_then(Value::as_str).unwrap_or("").to_string();
-            body.push_str(&format!("<h2>{}</h2><p><span class=\"k\">From</span>{}</p><p><span class=\"k\">To</span>{}</p><p><span class=\"k\">Date</span>{}</p>",
-                                   esc(&Some(s("subject")).filter(|x| !x.is_empty()).unwrap_or_else(|| "(no subject)".into())), esc(&s("from")), esc(&s("to")), esc(&s("date"))));
-            if flag(out.get("has_text")) {
-                body.push_str(&format!("<pre>{}</pre>", esc(&s("text"))));
-            } else {
-                body.push_str("<p class=\"says\">This message has no plain text, so the page cannot show it yet.</p>");
-            }
-            if flag(out.get("attachment")) {
-                body.push_str("<p class=\"lead\">It carries an attachment, which this page does not show.</p>");
-            }
-            let marks = [(!flag(out.get("seen")), "read"), (flag(out.get("seen")), "unread"), (!flag(out.get("flagged")), "flagged"), (flag(out.get("flagged")), "unflagged")];
-            let forms: String = match &ops.mark {
-                Some(mark) => marks.iter().filter(|(offer, _)| *offer).map(|(_, m)| mail_form(mark, &caller, &[("message", id), ("mark", m)], "", &format!("Mark {m}"), "inline")).collect(),
-                None => String::new(),
-            };
-            body.push_str(&format!("<div class=\"marks\">{forms}</div>"));
-        }
-        Ok((ran, _)) => body.push_str(&says(&ran)),
-        Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
-    }
-    layout("Message", &body)
+/// Text as a URL or cookie value: every byte but letters, digits and `-_.` written as `%XX`.
+fn encode(s: &str) -> String {
+    s.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
 }
 
 fn decode(s: &str) -> String {
@@ -408,202 +453,6 @@ fn words(s: &str) -> String {
     c.next().map(|f| f.to_uppercase().collect::<String>() + c.as_str()).unwrap_or_default()
 }
 
-/// The query string that opens `caller`'s page.
-fn query(caller: &str) -> String {
-    caller.bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect()
-}
-
-/// One value as table text. A digest shows its first 12 characters.
-fn cell(v: &Value) -> String {
-    match v {
-        Value::Str(s) if s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()) => format!("{}…", &s[..12]),
-        Value::Str(s) => esc(s),
-        Value::Int(n) => n.to_string(),
-        Value::Bool(b) => (if *b { "holds" } else { "fails" }).to_string(),
-        Value::List(l) => l.iter().map(cell).collect::<Vec<_>>().join(", "),
-        Value::Map(m) => m.0.iter().map(|(_, x)| cell(x)).collect::<Vec<_>>().join(" "),
-    }
-}
-
-/// The records a step gives, as a table: one row per record, one column per field, `id` first.
-fn table(records: &[Value]) -> String {
-    if records.is_empty() {
-        return "<p class=\"lead\">None yet.</p>".into();
-    }
-    let mut cols: Vec<String> = Vec::new();
-    for r in records {
-        for (k, _) in r.as_map().map(|m| m.0.as_slice()).unwrap_or(&[]) {
-            if !cols.contains(k) {
-                cols.push(k.clone());
-            }
-        }
-    }
-    cols.sort_by_key(|c| c != "id");
-    let head: String = cols.iter().map(|c| format!("<th>{}</th>", esc(&words(c)))).collect();
-    let rows: String = records.iter().map(|r| format!("<tr>{}</tr>", cols.iter().map(|c| format!("<td>{}</td>", r.get(c).map(cell).unwrap_or_default())).collect::<String>())).collect();
-    format!("<div class=\"scroll\"><table><tr>{head}</tr>{rows}</table></div>")
-}
-
-/// The operation's public name as a heading: `address_book.list_contacts` reads "List contacts".
-fn titled(operation: &str) -> String {
-    words(operation.rsplit('.').next().unwrap_or(operation))
-}
-
-/// A person's page: every view, run for the caller, then a form for every other operation.
-fn home(edge: &Edge, caller: &str) -> String {
-    if caller.trim().is_empty() {
-        return layout("Your page", "<p class=\"bad\">Give your name first. <a href=\"/\">Back</a></p>");
-    }
-    let ops: Vec<_> = edge.snap.operations().into_iter().filter(|o| o.account).collect();
-    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>, a name the platform takes on trust. <a href=\"/\">Change</a></p>", esc(caller));
-    for op in ops.iter().filter(|o| o.reads_only && o.inputs.is_empty()) {
-        body.push_str(&format!("<section><h2>{}</h2>", esc(&titled(&op.operation))));
-        match serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &op.operation, caller, &Map::default(), edge.fuel, &HashMap::new()) {
-            Ok((ran, _)) if ran.result_class == "accepted" => {
-                let given = ran.path.iter().rev().find_map(|s| s.outputs.get("records").and_then(Value::as_list).map(<[Value]>::to_vec));
-                body.push_str(&table(&given.unwrap_or_default()));
-            }
-            Ok((ran, _)) => body.push_str(&format!("<p class=\"says\">{}</p>", esc(ran.says.as_deref().or(ran.failure.as_deref()).unwrap_or(&ran.outcome)))),
-            Err(e) => body.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e))),
-        }
-        body.push_str("</section>");
-    }
-    for op in ops.iter().filter(|o| !(o.reads_only && o.inputs.is_empty())) {
-        let fields: String = op.inputs.iter().map(|(input, hint)| format!(
-            "<label>{}<input name=\"in.{}\"><small>{}</small></label>", esc(&words(input)), esc(input), esc(hint))).collect();
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"/run\"><h2>{}</h2><input type=\"hidden\" name=\"operation\" value=\"{}\"><input type=\"hidden\" name=\"caller\" value=\"{}\">{fields}<button>{}</button></form>",
-            esc(&titled(&op.operation)), esc(&op.operation), esc(caller), esc(&titled(&op.operation))
-        ));
-    }
-    layout("Your page", &body)
-}
-
-fn front(edge: &Edge) -> String {
-    let mut body = String::from("<p class=\"lead\">Each form runs one operation through the sealed snapshot. Your name is taken on trust.</p>");
-    if edge.snap.operations().iter().any(|o| o.account) {
-        body.push_str("<form method=\"get\" action=\"/home\"><h2>Open your page</h2><label>Your name<input name=\"caller\" required autocomplete=\"off\"></label><button>Open</button></form>");
-    }
-    for op in edge.snap.operations() {
-        let list = format!("actors-{}", esc(&op.operation));
-        let options: String = op.actors.iter().map(|a| format!("<option value=\"{}\">", esc(a))).collect();
-        let named = if op.actors.is_empty() { String::new() } else {
-            format!("<small>Declared: {}</small>", op.actors.iter().map(|a| esc(a)).collect::<Vec<_>>().join(", "))
-        };
-        let mut fields = format!("<label>Your name<input name=\"caller\" required list=\"{list}\" autocomplete=\"off\">{named}</label><datalist id=\"{list}\">{options}</datalist>");
-        for (input, hint) in &op.inputs {
-            fields.push_str(&format!("<label>{}<input name=\"in.{}\"><small>{}</small></label>", esc(&words(input)), esc(input), esc(hint)));
-        }
-        body.push_str(&format!(
-            "<form method=\"post\" action=\"/run\"><h2>{}</h2><input type=\"hidden\" name=\"operation\" value=\"{}\">{fields}<button>Run</button></form>",
-            esc(&op.operation), esc(&op.operation)
-        ));
-    }
-    if edge.snap.operations().is_empty() {
-        body.push_str("<p>This snapshot serves no operation.</p>");
-    }
-    layout("Run an operation", &body)
-}
-
-fn run(edge: &Edge, fields: &[(String, String)]) -> String {
-    let get = |k: &str| fields.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone()).unwrap_or_default();
-    let operation = get("operation");
-    let mut request = Map::default();
-    for (k, v) in fields {
-        if let Some(name) = k.strip_prefix("in.") {
-            request.insert(name.to_string(), Value::Str(v.clone()));
-        }
-    }
-    let result = serve(&edge.snap, &edge.host, &edge.places, &edge.evidence, &operation, &get("caller"), &request, edge.fuel, &HashMap::new());
-    let body = match result {
-        Ok((ran, record)) => shown(&ran, &record),
-        Err(e) => format!("<p class=\"bad\">The run stopped: {}</p>", esc(&e)),
-    };
-    let back = if let Some(m) = mail_ops(edge) {
-        let id = fields.iter().find(|(k, _)| k == "in.message").map(|(_, v)| v.clone()).filter(|_| m.mark.as_deref() == Some(operation.as_str()));
-        match id {
-            Some(id) => format!("<p><a href=\"/message?message={}\">Back to the message</a> · <a href=\"/\">Inbox</a></p>", query(&id)),
-            None => "<p><a href=\"/\">Inbox</a></p>".to_string(),
-        }
-    } else if edge.snap.operations().iter().any(|o| o.operation == operation && o.account) {
-        format!("<p><a href=\"/home?caller={}\">Back to your page</a></p>", query(&get("caller")))
-    } else {
-        "<p><a href=\"/\">Run another</a></p>".to_string()
-    };
-    layout(&operation, &format!("{body}{back}"))
-}
-
-/// Each record of a response, one line each: its identifier, then each field it shows.
-fn record_rows(items: &[Value]) -> String {
-    let plain = |v: &Value| match v {
-        Value::Str(t) => t.clone(),
-        Value::Int(n) => n.to_string(),
-        Value::Bool(b) => if *b { "yes".into() } else { "no".into() },
-        _ => String::new(),
-    };
-    items.iter().map(|item| {
-        let fields = item.get("record").unwrap_or(item).as_map().cloned().unwrap_or_default();
-        let id = item.str_at(&["id"]).map(|i| format!("<strong>{}</strong> · ", esc(i))).unwrap_or_default();
-        let shown: Vec<String> = fields.0.iter().map(|(f, v)| format!("{}: {}", esc(&words(f)), esc(&plain(v)))).collect();
-        format!("<p class=\"list\">{id}{}</p>", shown.join(" · "))
-    }).collect()
-}
-
-fn shown(ran: &Ran, record: &str) -> String {
-    let mut out = format!(
-        "<p class=\"outcome {}\"><strong>{}</strong> · {}</p>",
-        esc(&ran.result_class), esc(&words(&ran.outcome)), esc(&ran.result_class)
-    );
-    if let Some(says) = &ran.says {
-        out.push_str(&format!("<p class=\"says\">{}</p>", esc(says)));
-    }
-    if let Some(why) = &ran.failure {
-        out.push_str(&format!("<p class=\"bad\">The run stopped: {}</p>", esc(why)));
-    }
-    // the public response, as the egress declares it, and nothing else (H5)
-    {
-        for (k, v) in &ran.response.0 {
-            match v {
-                Value::List(items) if items.iter().all(|x| matches!(x, Value::Int(_))) => {
-                    let nums: Vec<i64> = items.iter().map(|x| if let Value::Int(n) = x { *n } else { 0 }).collect();
-                    out.push_str(&format!("<h3>{} <small>{} numbers</small></h3>{}", esc(&words(k)), nums.len(), chart(&nums)));
-                    out.push_str(&format!("<p class=\"list\">{}</p>", nums.iter().map(i64::to_string).collect::<Vec<_>>().join(", ")));
-                }
-                Value::Int(n) => out.push_str(&format!("<p><span class=\"k\">{}</span> {n}</p>", esc(&words(k)))),
-                Value::Str(s) => out.push_str(&format!("<p><span class=\"k\">{}</span> {}</p>", esc(&words(k)), esc(s))),
-                Value::Bool(b) => out.push_str(&format!("<p><span class=\"k\">{}</span> {}</p>", esc(&words(k)), if *b { "yes" } else { "no" })),
-                Value::Map(_) => out.push_str(&format!("<h3>{}</h3>{}", esc(&words(k)), record_rows(std::slice::from_ref(v)))),
-                Value::List(items) => out.push_str(&format!("<h3>{} <small>{}</small></h3>{}", esc(&words(k)), items.len(), record_rows(items))),
-            }
-        }
-    }
-    let steps: String = ran.path.iter().map(|s| format!(
-        "<tr><td>{}</td><td>{}</td><td>{}</td></tr>",
-        esc(s.contract.split("::").nth(1).unwrap_or(&s.contract)), esc(&s.outcome),
-        s.module.as_ref().map(|m| format!("{}… · {} fuel", esc(&m[..m.len().min(12)]), s.fuel)).unwrap_or_default()
-    )).collect();
-    if !steps.is_empty() {
-        out.push_str(&format!("<details><summary>The path</summary><table><tr><th>Step</th><th>Outcome</th><th>Module</th></tr>{steps}</table></details>"));
-    }
-    out.push_str(&format!("<p class=\"record\">Execution record {}…</p>", &record[..16]));
-    out
-}
-
-/// A line chart of the numbers, marking the largest.
-fn chart(nums: &[i64]) -> String {
-    let (w, h, pad) = (640.0, 220.0, 24.0);
-    let max = *nums.iter().max().unwrap_or(&1) as f64;
-    let n = nums.len().max(2) as f64;
-    let x = |i: usize| pad + (w - 2.0 * pad) * i as f64 / (n - 1.0);
-    let y = |v: i64| h - pad - (h - 2.0 * pad) * (v as f64 / max.max(1.0));
-    let points: Vec<String> = nums.iter().enumerate().map(|(i, v)| format!("{:.1},{:.1}", x(i), y(*v))).collect();
-    let top = nums.iter().position(|v| *v as f64 == max).unwrap_or(0);
-    format!(
-        "<svg viewBox=\"0 0 {w} {h}\" role=\"img\" aria-label=\"chart\"><polyline points=\"{}\"/><circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"5\"/><text x=\"{:.1}\" y=\"{:.1}\">largest {}</text></svg>",
-        points.join(" "), x(top), y(nums[top]), (x(top) + 8.0).min(w - 120.0), (y(nums[top]) + 4.0).max(14.0), nums[top]
-    )
-}
-
 fn layout(title: &str, body: &str) -> String {
     format!(r#"<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>{t}</title><style>
 :root{{--bg:#fbfbf9;--fg:#1d1d1b;--muted:#6b6b66;--line:#d9d8d2;--card:#fff;--accent:#2f6f5e;--bad:#a33a2a}}
@@ -611,7 +460,7 @@ fn layout(title: &str, body: &str) -> String {
 body{{background:var(--bg);color:var(--fg);font:16px/1.5 system-ui,sans-serif;margin:0;padding:24px 16px}}main{{max-width:720px;margin:0 auto}}
 h1{{font-size:1.4rem;margin:0 0 16px}}h2{{font-size:1.1rem;margin:0 0 12px}}h3{{font-size:1rem;margin:20px 0 8px}}small{{color:var(--muted);font-weight:normal}}
 form{{background:var(--card);border:1px solid var(--line);border-radius:8px;padding:16px;margin:16px 0}}label{{display:block;margin:0 0 12px}}
-input,textarea{{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
+input,textarea,select{{display:block;width:100%;box-sizing:border-box;margin-top:4px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--fg);font:inherit}}
 button{{background:var(--accent);color:var(--bg);border:0;border-radius:6px;padding:8px 18px;font:inherit;cursor:pointer}}
 .lead,.record{{color:var(--muted)}}.outcome{{font-size:1.2rem}}.refused strong,.bad{{color:var(--bad)}}.accepted strong{{color:var(--accent)}}.says{{font-size:1.1rem}}
 .list{{color:var(--muted);font-size:.9rem;overflow-wrap:anywhere}}.k{{color:var(--muted);margin-right:8px}}

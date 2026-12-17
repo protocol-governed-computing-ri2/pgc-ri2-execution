@@ -205,11 +205,12 @@ catch it.
   the publisher's trail holds into the subscriber's trail, in an entry of its own, and skips one
   the trail holds already. The subscriber's listener reaches it through a member event path, and
   the subscriber's own constitution authorizes the run;
-- **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
-  records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
-  alone. It runs each view, an operation that finds the caller's account, takes no input and only
-  reads, and shows what it gives as a table. Every other operation is a form that carries the
-  caller's name. The page reaches the records only through declared operations.
+- **the web interface:** one server for every domain release it is given, on this host only (D122).
+  It readies each store at start, and routes each request to the domain whose operation it names.
+  A person signs in by name. Their page offers each operation whose authorization admits that name,
+  as a form with one typed control per declared entry, and shows the egress's message and public
+  response. A name that may list a domain's records reads its views. The server holds no code for
+  any one domain, and the runtime still judges every request.
 
 **It never:**
 
@@ -263,7 +264,7 @@ crates/
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end
                  binary stand-in: a stand-in mail server, for an offline run
-    http/        binary serve: the web edge on 127.0.0.1
+    http/        binary serve: the web interface on 127.0.0.1
 ```
 
 ## 9. Rules this repo enforces

@@ -140,6 +140,24 @@ pub struct Operation {
     /// What its side effect asks an outside system, when it reaches one: `list`, `open`, `mark` or
     /// `send`.
     pub asks: Option<String>,
+    /// The namespace of the domain that serves it.
+    pub namespace: String,
+    /// Each entry its intent declares, typed, so a page can draw the right control for it.
+    pub fields: Vec<Field>,
+    /// True when it reads a bounded selection of records, such as a list.
+    pub lists: bool,
+}
+
+/// One entry an operation takes, as its intent declares it.
+pub struct Field {
+    pub name: String,
+    /// How the ingress describes the entry to a person.
+    pub hint: String,
+    /// The entry's type: `text`, `yes_no` and so on.
+    pub holds: String,
+    pub required: bool,
+    /// The value the run takes when the entry is left empty.
+    pub when_empty: Option<Value>,
 }
 
 /// Where a run keeps its data. Components come only from the snapshot's component leaves.
@@ -620,11 +638,16 @@ impl Snapshot {
         for o in list(&self.plan, "operations") {
             let (Ok(operation), Some(w)) = (self.name(int(o.get("operation"))), self.workflows().iter().find(|w| int(w.get("workflow")) == int(o.get("workflow")))) else { continue };
             let ingress = self.artifact(int(o.get("ingress"))).ok();
-            let inputs = list(w, "inputs").iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
+            let inputs: Vec<(String, String)> = list(w, "inputs").iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
                 let hint = ingress.and_then(command_path).and_then(|c| c.at(&["normalization"])).map(Value::list).unwrap_or(&[]).iter()
                     .find(|n| n.str_at(&["input"]) == Some(name)).and_then(|n| n.str_at(&["from"])).unwrap_or("").to_string();
                 (name.to_string(), hint)
             }).collect();
+            // the entries in the order the ingress describes them, which is the order the CR gives
+            let order: Vec<String> = ingress.and_then(command_path).and_then(|c| c.at(&["normalization"])).map(Value::list).unwrap_or(&[])
+                .iter().filter_map(|n| n.str_at(&["input"]).map(String::from)).collect();
+            let mut inputs = inputs;
+            inputs.sort_by_key(|(name, _)| order.iter().position(|o| o == name).unwrap_or(usize::MAX));
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
             let account = self.artifact(int(o.get("authorization"))).is_ok_and(|a| command_path(a).and_then(|c| c.at(&["authorization", "account"])).is_some());
@@ -634,9 +657,37 @@ impl Snapshot {
             let outcomes = self.name(int(w.get("workflow"))).ok().and_then(|wf| self.artifacts.get(wf))
                 .and_then(|a| a.at(&["declaration", "outcomes"])).map(Value::list).unwrap_or(&[])
                 .iter().filter_map(|o| o.as_str().map(String::from)).collect();
-            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, outcomes, asks });
+            let wf_decl = self.name(int(w.get("workflow"))).ok().and_then(|wf| self.artifacts.get(wf));
+            let namespace = self.name(int(w.get("workflow"))).ok().and_then(|wf| wf.split_once("::")).map(|(n, _)| n.to_string()).unwrap_or_default();
+            let fields = inputs.iter().map(|(name, hint): &(String, String)| {
+                let d = wf_decl.and_then(|a| a.at(&["declaration", "intent", "inputs", name.as_str()]));
+                Field {
+                    name: name.clone(),
+                    hint: hint.clone(),
+                    holds: d.and_then(|d| d.str_at(&["holds"])).unwrap_or("text").to_string(),
+                    required: d.and_then(|d| d.get("required")) == Some(&Value::Bool(true)),
+                    when_empty: d.and_then(|d| d.get("when_empty")).cloned(),
+                }
+            }).collect();
+            let lists = list(w, "steps").iter().any(|s| int(s.at(&["handler", "at_most"])) > 0 && int(s.at(&["handler", "answers"])) == 0);
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, outcomes, asks, namespace, fields, lists });
         }
         out
+    }
+
+    /// True when the authorization of the operation published as `public` admits a caller of this
+    /// name. A page offers a person only the operations their name may call; the runtime still
+    /// judges every request.
+    pub fn admits(&self, public: &str, caller: &str) -> bool {
+        let Some(op) = self.words.get(public) else { return false };
+        let Some(entry) = list(&self.plan, "operations").iter().find(|o| int(o.get("operation")) == *op) else { return false };
+        let auth = int(entry.get("authorization"));
+        if auth == 0 {
+            return true;
+        }
+        let Some(when) = self.artifact(auth).ok().and_then(command_path).and_then(|c| c.str_at(&["authorization", "when"])) else { return false };
+        let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
+        holds(when, vec![("actor".into(), actor)]).unwrap_or(false)
     }
 
     /// The secrets file of the one mailbox a step of the plan reaches, under `state`, when any step
