@@ -31,7 +31,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{ready, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{readiness, reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::Value;
 
 #[path = "../../checks/src/json.rs"]
@@ -102,9 +102,12 @@ fn go() -> Result<(), String> {
     let mut domains = Vec::new();
     for dir in &plain {
         let snap = Snapshot::open_complete(&PathBuf::from(dir))?;
-        // the release readies its store before the first request (decision 3)
-        for (ns, kind, outcome) in ready(&snap, &places.data)? {
-            println!("readiness: {ns} {kind} {outcome}");
+        // the server changes no store: each release serves only a store activation brought in line (decision 7)
+        for r in readiness(&snap, &places.data)? {
+            if let Some((ns, kind, outcome)) = r.calls.iter().find(|(_, _, o)| o != "ready") {
+                return Err(format!("the store of {ns} is not ready for {}: activation gives {outcome} for {kind}. Run: activate {dir} --data {} --expect {ns}={}",
+                    snap.identity, places.data.display(), r.revision));
+            }
         }
         for id in reconcile(&snap, &places.data)? {
             println!("reconciled intent {id}");

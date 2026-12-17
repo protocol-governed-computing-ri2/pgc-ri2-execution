@@ -27,7 +27,7 @@
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{clock_ms, deliver, raise_due, ready, reconcile, serve_all, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, clock_ms, deliver, raise_due, reconcile, serve_all, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -95,9 +95,9 @@ fn go() -> Result<bool, String> {
         println!("reconciled intent {id}");
     }
 
-    // readiness establishes each record type in the empty store before the first request
-    for (ns, kind, outcome) in ready(&snap, &places.data)? {
-        println!("readiness: {ns} {kind} {outcome}");
+    // activation establishes each record type in the new store before the first request
+    for (ns, kind, outcome) in activate(&snap, &places.data, &HashMap::new())? {
+        println!("activation: {ns} {kind} {outcome}");
     }
     let operations = snap.operations();
     let mut rows: Vec<String> = Vec::new();

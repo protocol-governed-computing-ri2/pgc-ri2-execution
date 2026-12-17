@@ -206,7 +206,8 @@ catch it.
   the trail holds already. The subscriber's listener reaches it through a member event path, and
   the subscriber's own constitution authorizes the run;
 - **the web interface:** one server for every domain release it is given, on this host only (D122).
-  It readies each store at start, and routes each request to the domain whose operation it names.
+  It changes no store: it refuses to start on a store that activation has not brought in line with
+  its release (decision 7). It routes each request to the domain whose operation it names.
   A person signs in by name. Their page offers each operation whose authorization admits that name,
   as a form with one typed control per declared entry, and shows the egress's message and public
   response. A name that may list a domain's records reads its views. The server holds no code for
@@ -260,6 +261,8 @@ crates/
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
                  binary deliver: the listener on demand at a given time, a parked event's release, a repeat delivery
                  binary relay: each event a federation's manifest subscribes, into the subscriber's trail
+                 binary ready: readiness at a release, which checks and reports, and READ_RECORD_TYPE
+                 binary activate: activation at a release, at the store revision the operator approved
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end

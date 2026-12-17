@@ -140,7 +140,8 @@ fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
                 out.push(end.to_string());
             }
         } else if let (Some(c), true) = (next.as_str(), depth < steps.len()) {
-            for on in step_of(steps, c).map(|s| s.get("on").map(Value::list).unwrap_or(&[])).unwrap_or(&[]) {
+            // a route names the next step by its identity (S6)
+            for on in steps.iter().find(|s| s.str_at(&["step"]) == Some(c)).map(|s| s.get("on").map(Value::list).unwrap_or(&[])).unwrap_or(&[]) {
                 ends(steps, on.get("next").unwrap_or(&Value::List(vec![])), depth + 1, out);
             }
         }

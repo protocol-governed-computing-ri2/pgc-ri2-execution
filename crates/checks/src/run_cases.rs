@@ -51,7 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, deliver, ready, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -179,7 +179,7 @@ fn go() -> Result<bool, String> {
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         stand_in_secret(&state, &domain)?;
         // readiness establishes each record type in the empty store, as a release does
-        ready(&snap, &state)?;
+        activate(&snap, &state, &HashMap::new())?;
         let places = Places { data: state.clone() };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
@@ -446,7 +446,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     stand_in_secret(&state, domain)?;
-    ready(snap, &state)?;
+    activate(snap, &state, &HashMap::new())?;
     let places = Places { data: state.clone() };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();

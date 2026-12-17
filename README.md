@@ -1,7 +1,7 @@
 # pgc-ri2-execution
 
 **RI-2 — the machine that runs a sealed snapshot** (binaries: `check-component`, `run-cases`, `run`,
-`serve`).
+`ready`, `activate`, `serve`).
 
 Checks each component against its declaration before a binding may name it, runs each request
 through a sealed snapshot's execution plan, and writes a record of every run. Machine builders work
@@ -22,7 +22,7 @@ sealed snapshot + request → run · serve → outcome + execution record
 | `crates/host` | Loads a core WebAssembly module, checks its imports, and runs it in `wasmi` under fuel |
 | `crates/mail` | Reads a mailbox over IMAP and sends over SMTP, both under TLS, and serves a stand-in mail server for run cases |
 | `crates/checks` | `check-component`, the six checks of one component, and `run-cases`, which runs every run case of a domain end to end |
-| `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address |
+| `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address. `ready`: readiness at a release, which checks and reports and changes nothing. `activate`: activation at a release, which brings each store in line at the revision the operator approved |
 | `crates/http` | `serve`: the system's web interface on 127.0.0.1, for every domain release it is given |
 
 ## Build

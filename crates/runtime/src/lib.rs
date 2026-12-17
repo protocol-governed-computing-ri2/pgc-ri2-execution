@@ -18,8 +18,9 @@
 //!   refusal as another account's record.
 //! - **A store side effect reaches the domain's records only through the platform's store component,**
 //!   and through the run's [`records::Scope`]: the caller's records, and only the declared types and
-//!   fields. The run keeps one store at `<state>/<namespace>/records.json`. It commits the store when
-//!   the run ends in a declared outcome, and a refusal or a closure failure commits nothing.
+//!   fields. The run keeps one store at `<state>/<namespace>/records.json`. It commits its record
+//!   changes when the run ends in an accepted outcome. A refusal, a declining outcome or a closure
+//!   failure commits none of them.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
 //!   condition language.
 //! - **A component step** runs the component the plan names, loaded from the snapshot's component leaf
@@ -168,6 +169,8 @@ pub struct Places {
 /// One step of a run's path.
 #[derive(Default)]
 pub struct Step {
+    /// The step's identity in its workflow (S6).
+    pub step: String,
     pub contract: String,
     pub component: Option<String>,
     pub module: Option<String>,
@@ -484,9 +487,10 @@ impl Snapshot {
                 word(int(Some(&i)), &format!("{at} input"))?;
             }
             let steps = lst(&w, "steps", &at)?;
-            let contracts: HashSet<i64> = steps.iter().map(|s| int(s.get("contract"))).collect();
+            // each step's identity is a word, and its address: routes and inputs name it (S6)
+            let contracts: HashSet<i64> = steps.iter().map(|s| int(s.get("step"))).collect();
             if contracts.len() != steps.len() || steps.is_empty() {
-                return Err(format!("{at} has no steps, or two steps for one contract"));
+                return Err(format!("{at} has no steps, or two steps with one identity"));
             }
             let first = num(&w, "first", &at)?;
             if !contracts.contains(&first) {
@@ -494,9 +498,10 @@ impl Snapshot {
             }
             let mut next_of: HashMap<i64, Vec<i64>> = HashMap::new();
             for step in &steps {
-                let contract = num(step, "contract", &at)?;
+                let contract = num(step, "step", &at)?;
                 let sat = format!("{at} step {contract}");
-                identity(contract, &sat)?;
+                word(contract, &sat)?;
+                identity(num(step, "contract", &sat)?, &sat)?;
                 for i in lst(step, "inputs", &sat)? {
                     word(num(&i, "input", &sat)?, &sat)?;
                     word(num(&i, "field", &sat)?, &sat)?;
@@ -1000,7 +1005,7 @@ fn check_ready(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> Resul
     let types = store.part("types");
     for (name, id, declared) in sealed_types(snap, ns)? {
         match types.get(&name) {
-            None => return Err(format!("the store is not ready: no release established the record type `{name}`, so `ready` runs first")),
+            None => return Err(format!("the store is not ready: no release established the record type `{name}`, so `activate` runs first")),
             Some(t) if t.str_at(&["digest"]) != Some(declared.as_str()) =>
                 return Err(format!("the store holds `{name}` as another release declared it, so the release runs UPDATE_RECORD_TYPE first ({id})")),
             Some(_) => {}
@@ -1020,92 +1025,197 @@ fn field_shapes(snap: &Snapshot, id: &str) -> Vec<Value> {
     ])).collect()
 }
 
-/// Readiness at a release (decision 3): for each namespace of the snapshot that seals record types,
-/// bring the store's record types in line with the snapshot, one state workflow call each:
+/// What activation does to one namespace's store, worked out without writing it.
+struct Activation {
+    /// Each state workflow call, as `(namespace, record type, outcome)`.
+    calls: Vec<(String, String, String)>,
+    /// The record types the store holds once the activation commits.
+    types: Map,
+    /// Each migrated type, with the fields it adds and their empty values.
+    migrations: Vec<(String, Vec<(String, Value)>)>,
+}
+
+/// The calls that bring one namespace's store in line with the snapshot (decision 3):
 /// - `CREATE_RECORD_TYPE` for a type the store has not established: `created`;
 /// - `UPDATE_RECORD_TYPE` for a type the store holds as another release declared it, with the
-///   platform's migration: each new optional field takes its empty value in every record, and each
-///   removed field leaves every record. A field that changes its type or becomes required needs a
-///   declared migration, which this platform does not offer, so the call is refused: `updated`;
-/// - `DELETE_RECORD_TYPE` for a type the store holds and the snapshot no longer seals, once no
-///   record of it remains: `retired`.
+///   platform's migration: each new optional field takes its empty value in every record. A field
+///   that changes its type, becomes required or leaves the type needs a declared migration, which
+///   this platform does not offer, so the call is refused: `updated`;
+/// - `DELETE_RECORD_TYPE` for a type the store holds and the snapshot no longer seals, the last
+///   type too, once no record of it remains and no sealed type depends on it: `retired`. No record
+///   type declares a retention rule yet, so none holds a type back.
 ///
-/// A type the store already holds as the snapshot declares it gives `ready`. Any refusal stops
-/// readiness, and the store keeps what it held. It gives each call as `(namespace, record type, outcome)`.
-pub fn ready(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, String)>, String> {
+/// A type the store already holds as the snapshot declares it gives `ready`. Any refusal is an
+/// error, and the store keeps what it held. It writes nothing.
+fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> Result<Activation, String> {
+    let mut types = store.part("types");
+    if types.0.is_empty() && store.holds_records() {
+        return Err(format!("the store of {ns} holds records and no record type, so activation establishes nothing in it"));
+    }
+    // the store belongs to the domain: every type it holds was declared in the domain's namespace
+    if let Some((name, _)) = types.0.iter().find(|(_, t)| !t.str_at(&["declared_by"]).is_some_and(|d| d.starts_with(&format!("{ns}::")))) {
+        return Err(format!("the store of {ns} holds `{name}`, which another domain declared, so activation refuses it"));
+    }
+    let sealed = sealed_types(snap, ns)?;
+    // a release changes a record type only when it succeeds the release that established it (H11)
+    let chain = chain_of(snap);
+    let succeeds = |t: &Value| t.str_at(&["established_by"]).is_some_and(|e| chain.iter().any(|c| c == e));
+    let (mut calls, mut migrations) = (Vec::new(), Vec::new());
+    for (name, id, declared) in &sealed {
+        let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
+            ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision))]);
+        match types.get(name).cloned() {
+            Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.to_string(), name.clone(), "ready".into())),
+            Some(t) if !succeeds(&t) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it, {}",
+                snap.identity, t.str_at(&["established_by"]).unwrap_or("none"))),
+            Some(t) => {
+                let shape = |v: &Value| (v.str_at(&["name"]).unwrap_or("").to_string(), v.clone());
+                let old: Vec<(String, Value)> = t.get("fields").map(Value::list).unwrap_or(&[]).iter().map(shape).collect();
+                let new: Vec<(String, Value)> = field_shapes(snap, id).iter().map(shape).collect();
+                let mut add = Vec::new();
+                for (f, v) in &new {
+                    match old.iter().find(|(o, _)| o == f) {
+                        Some((_, before)) if before != v => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` changes its type or whether it is required, which needs a declared migration")),
+                        Some(_) => {}
+                        None if v.get("required") == Some(&Value::Bool(true)) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is required, and no migration gives existing records a value")),
+                        None => add.push((f.clone(), match v.str_at(&["type"]) {
+                            Some("yes_no") => Value::Bool(false),
+                            Some("text") => s(""),
+                            other => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is of type {}, which has no empty value", other.unwrap_or("none"))),
+                        })),
+                    }
+                }
+                // dropping a field loses what records hold, so it needs a migration the change request declares
+                if let Some((f, _)) = old.iter().find(|(o, _)| !new.iter().any(|(f, _)| f == o)) {
+                    return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` leaves the type, and no declared migration keeps or discards its values"));
+                }
+                migrations.push((name.clone(), add));
+                let revision = match t.get("revision") { Some(Value::Int(r)) => *r, _ => 1 } + 1;
+                types.insert(name.clone(), entry(revision));
+                calls.push((ns.to_string(), name.clone(), "updated".into()));
+            }
+            None => {
+                types.insert(name.clone(), entry(1));
+                calls.push((ns.to_string(), name.clone(), "created".into()));
+            }
+        }
+    }
+    let retired: Vec<String> = types.0.iter().map(|(k, _)| k.clone()).filter(|k| !sealed.iter().any(|(n, _, _)| n == k)).collect();
+    for name in retired {
+        if !types.get(&name).is_some_and(|t| succeeds(t)) {
+            return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it", snap.identity));
+        }
+        let held = store.records_of(&name).0.len();
+        if held > 0 {
+            return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: {held} of its records remain, and the store keeps them"));
+        }
+        // a sealed type that an owner or a link ties to the retiring type still needs it
+        if let Some((_, t)) = snap.record_types(ns)?.iter().find(|(_, t)| t.owner.as_deref() == Some(name.as_str())
+            || t.ends.as_ref().is_some_and(|(a, b)| a == &name || b == &name)) {
+            let _ = t;
+            return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: a record type the snapshot seals still depends on it"));
+        }
+        types.0.retain(|(k, _)| k != &name);
+        calls.push((ns.to_string(), name, "retired".into()));
+    }
+    Ok(Activation { calls, types, migrations })
+}
+
+/// The record type state workflow behind an activation outcome, or `no call` for a type already ready.
+pub fn type_call(outcome: &str) -> &'static str {
+    match outcome {
+        "created" => "platform::PBSW_CREATE_RECORD_TYPE",
+        "updated" => "platform::PBSW_UPDATE_RECORD_TYPE",
+        "retired" => "platform::PBSW_DELETE_RECORD_TYPE",
+        _ => "no call",
+    }
+}
+
+/// `READ_RECORD_TYPE` (design 3b §3.1): the definition and revision the store holds for one record
+/// type the snapshot seals. `found` gives `definition` and `revision`. A type the store has not
+/// established, or a `revision` the store does not hold, gives `not_found`. A type the snapshot does
+/// not seal is refused (`sealed_record_type`). It writes nothing.
+pub fn read_record_type(snap: &Snapshot, state: &Path, ns: &str, name: &str, revision: Option<i64>) -> Result<(String, Map), String> {
+    if !sealed_types(snap, ns)?.iter().any(|(n, _, _)| n == name) {
+        return Err(format!("READ_RECORD_TYPE refuses `{name}`: snapshot {} seals no such record type in {ns}", snap.identity));
+    }
+    let store = records::RecordStore::open(state.join(ns).join("records.json"))?;
+    let Some(held) = store.part("types").get(name).cloned() else { return Ok(("not_found".into(), Map::default())) };
+    let at = match held.get("revision") { Some(Value::Int(r)) => *r, _ => 1 };
+    if revision.is_some_and(|r| r != at) {
+        return Ok(("not_found".into(), Map::default()));
+    }
+    let mut definition = held.as_map().cloned().unwrap_or_default();
+    definition.0.retain(|(k, _)| k != "revision");
+    Ok(("found".into(), Map(vec![("definition".into(), Value::Map(definition)), ("revision".into(), Value::Int(at))])))
+}
+
+/// One namespace's readiness: the store's revision, and the call activation would make for each
+/// record type, as `(namespace, record type, outcome)`.
+pub struct Readiness {
+    pub namespace: String,
+    pub revision: i64,
+    pub calls: Vec<(String, String, String)>,
+}
+
+/// Readiness at a release (decision 7): for each namespace of the snapshot, what activation would do
+/// to its store, and the store's revision, which activation must be given. It checks and reports,
+/// and leaves every store as it is: it creates no store, no view and no lock.
+pub fn readiness(snap: &Snapshot, state: &Path) -> Result<Vec<Readiness>, String> {
+    let mut out = Vec::new();
+    for ns in namespaces_with_records(snap) {
+        let store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
+        let plan = plan_activation(snap, &ns, &store)?;
+        out.push(Readiness { namespace: ns, revision: store.sequence(), calls: plan.calls });
+    }
+    Ok(out)
+}
+
+/// Activation at a release (decision 7): the authorized operation that brings each store in line
+/// with the snapshot. For each namespace it checks that the store belongs to the domain, that the
+/// release succeeds the one that established each type it changes, and that the store is at the
+/// revision the operator approved, from `expected` by namespace. A namespace `expected` leaves out
+/// must be a new store, at revision 0. It applies every call, checks the whole store against the
+/// release's rules, and only then commits, once, under the store's lock and its revision check. An
+/// activation that stops before its commit leaves the store at its old revision, and the release
+/// that served it serves it still; run again, it starts from that revision. It gives each call as
+/// `(namespace, record type, outcome)`.
+pub fn activate(snap: &Snapshot, state: &Path, expected: &HashMap<String, i64>) -> Result<Vec<(String, String, String)>, String> {
     let mut calls = Vec::new();
     for ns in namespaces_with_records(snap) {
         let mut store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
-        let mut types = store.part("types");
-        if types.0.is_empty() && store.holds_records() {
-            return Err(format!("the store of {ns} holds records and no record type, so readiness establishes nothing in it"));
+        let want = expected.get(&ns).copied().unwrap_or(0);
+        if store.sequence() != want {
+            return Err(format!("activation refuses {ns}: its store is at revision {}, and the operator approved revision {want}; check readiness again",
+                store.sequence()));
         }
-        let sealed = sealed_types(snap, &ns)?;
-        // a release changes a record type only when it succeeds the release that established it (H11)
-        let chain = chain_of(snap);
-        let succeeds = |t: &Value| t.str_at(&["established_by"]).is_some_and(|e| chain.iter().any(|c| c == e));
-        let mut migrated = false;
-        for (name, id, declared) in &sealed {
-            let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
-                ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision))]);
-            match types.get(name).cloned() {
-                Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.clone(), name.clone(), "ready".into())),
-                Some(t) if !succeeds(&t) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it, {}",
-                    snap.identity, t.str_at(&["established_by"]).unwrap_or("none"))),
-                Some(t) => {
-                    let shape = |v: &Value| (v.str_at(&["name"]).unwrap_or("").to_string(), v.clone());
-                    let old: Vec<(String, Value)> = t.get("fields").map(Value::list).unwrap_or(&[]).iter().map(shape).collect();
-                    let new: Vec<(String, Value)> = field_shapes(snap, id).iter().map(shape).collect();
-                    let mut add = Vec::new();
-                    for (f, v) in &new {
-                        match old.iter().find(|(o, _)| o == f) {
-                            Some((_, before)) if before != v => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` changes its type or whether it is required, which needs a declared migration")),
-                            Some(_) => {}
-                            None if v.get("required") == Some(&Value::Bool(true)) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is required, and no migration gives existing records a value")),
-                            None => add.push((f.clone(), match v.str_at(&["type"]) {
-                                Some("yes_no") => Value::Bool(false),
-                                Some("text") => s(""),
-                                other => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is of type {}, which has no empty value", other.unwrap_or("none"))),
-                            })),
-                        }
-                    }
-                    let drop: Vec<String> = old.iter().filter(|(o, _)| !new.iter().any(|(f, _)| f == o)).map(|(o, _)| o.clone()).collect();
-                    // dropping a field loses what records hold, so it needs a migration the change request declares
-                    if let Some(f) = drop.first() {
-                        return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` leaves the type, and no declared migration keeps or discards its values"));
-                    }
-                    store.migrate(name, &add, &drop);
-                    migrated = true;
-                    let revision = match t.get("revision") { Some(Value::Int(r)) => *r, _ => 1 } + 1;
-                    types.insert(name.clone(), entry(revision));
-                    calls.push((ns.clone(), name.clone(), "updated".into()));
-                }
-                None => {
-                    types.insert(name.clone(), entry(1));
-                    calls.push((ns.clone(), name.clone(), "created".into()));
-                }
-            }
-        }
-        let retired: Vec<String> = types.0.iter().map(|(k, _)| k.clone()).filter(|k| !sealed.iter().any(|(n, _, _)| n == k)).collect();
-        for name in retired {
-            if !types.get(&name).is_some_and(|t| succeeds(t)) {
-                return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it", snap.identity));
-            }
-            let held = store.records_of(&name).0.len();
-            if held > 0 {
-                return Err(format!("DELETE_RECORD_TYPE refuses `{name}`: {held} of its records remain, and the store keeps them"));
-            }
-            types.0.retain(|(k, _)| k != &name);
-            calls.push((ns.clone(), name, "retired".into()));
+        let plan = plan_activation(snap, &ns, &store)?;
+        let migrated = !plan.migrations.is_empty();
+        for (name, add) in &plan.migrations {
+            store.migrate(name, add, &[]);
         }
         if migrated {
             store.stamp("platform::PBSW_UPDATE_RECORD_TYPE", &snap.identity, &snap.identity, |_| None);
         }
-        if types != store.part("types") {
-            store.set_part("types", types);
+        if plan.types != store.part("types") {
+            store.set_part("types", plan.types);
         }
-        store.commit()?;
-        write_views(snap, &ns, &store, state)?;
+        // the whole store keeps the release's rules before anything commits
+        let scope = records::Scope::new(store, snap.record_types(&ns)?, None, "", records::Grant::default())?;
+        scope.check().map_err(|e| format!("activation refuses {ns}: the migrated store breaks a declared rule: {e}"))?;
+        let mut store = scope.store;
+        if store.staged() {
+            if let Some(between) = BEFORE_COMMIT.with(|h| h.borrow_mut().take()) {
+                between();
+            }
+        }
+        let stale = state.join(&ns).join("views.stale");
+        match store.commit_then(|committed| write_views(snap, &ns, committed, state))? {
+            (false, _) => return Err(format!("activation refuses {ns}: another run committed while it ran, so its store stays at its old revision; check readiness again")),
+            (true, Some(_)) => { let _ = std::fs::write(&stale, b""); }
+            (true, None) => {}
+        }
+        calls.extend(plan.calls);
     }
     Ok(calls)
 }
@@ -1143,6 +1253,11 @@ fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &
 }
 
 /// A value as indented JSON, for a view people read.
+/// A value as canonical JSON text, for a line a person reads.
+pub fn render(v: &Value) -> String {
+    canonical_value(v).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default()
+}
+
 fn pretty(v: &Value, depth: usize, out: &mut String) {
     let pad = |n: usize| "  ".repeat(n);
     match v {
@@ -1361,6 +1476,11 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     if ran.failure.is_some() || ran.refused_by.is_some() {
         sc.store.discard();
     } else {
+        // a run whose outcome declines keeps none of its record changes: when a later create of the
+        // run finds its value in use, the creates before it leave nothing behind (F8)
+        if matches!(ran.result_class.as_str(), "refused" | "invalid" | "unavailable") {
+            sc.store.discard();
+        }
         ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());
         // each changed record carries its record envelope (design 3b §2.3)
         let affects: Vec<Value> = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "intent", "affects"]))
@@ -1810,10 +1930,10 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut results: HashMap<i64, Map> = HashMap::new();
     let mut at = int(workflow.get("first"));
     for _ in 0..=steps.len() {
-        let step = steps.iter().find(|s| int(s.get("contract")) == at).ok_or_else(|| format!("the plan has no step for address {at}"))?;
-        let contract_name = snap.name(at)?.to_string();
+        let step = steps.iter().find(|s| int(s.get("step")) == at).ok_or_else(|| format!("the plan has no step for address {at}"))?;
+        let contract_name = snap.name(int(step.get("contract")))?.to_string();
         ran.closure.insert(contract_name.clone());
-        let mut record = Step { contract: contract_name.clone(), ..Step::default() };
+        let mut record = Step { step: snap.name(at)?.to_string(), contract: contract_name.clone(), ..Step::default() };
         let mut inputs = Map::default();
         for i in list(step, "inputs") {
             let (name, from, field) = (snap.name(int(i.get("input")))?, int(i.get("from")), snap.name(int(i.get("field")))?);
@@ -2078,7 +2198,7 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
     let ran = ran?;
     let results = ran.rules.iter().map(|(rule, ok)| map(vec![("rule", s(rule)), ("result", s(if *ok { "holds" } else { "violated" })), ("violations", Value::List(Vec::new()))])).collect();
     let path = ran.path.iter().map(|p| {
-        let mut m = vec![("step", s(&p.contract)), ("outcome", s(&p.outcome)), ("continuation", s(&p.continuation))];
+        let mut m = vec![("step", s(&p.step)), ("contract", s(&p.contract)), ("outcome", s(&p.outcome)), ("continuation", s(&p.continuation))];
         if let (Some(c), Some(d)) = (&p.component, &p.module) {
             m.push(("component", s(c)));
             m.push(("module", s(d)));
@@ -2157,14 +2277,27 @@ mod tests {
     use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
 
     const WF: i64 = 1;
+    /// Activation at the revision readiness reports, as an operator runs it.
+    fn activate_now(snap: &Snapshot, state: &Path) -> Result<Vec<(String, String, String)>, String> {
+        let expected = readiness(snap, state)?.into_iter().map(|r| (r.namespace, r.revision)).collect();
+        activate(snap, state, &expected)
+    }
+
     const STEP_A: i64 = 3;
     const STEP_B: i64 = 5;
     const DONE: i64 = 100_001;
     const GO: i64 = 100_002;
     const OP: i64 = 100_003;
+    /// The identity words of the steps that call STEP_A and STEP_B (S6).
+    const SA: i64 = 100_010;
+    const SB: i64 = 100_011;
+
+    fn addr(contract: i64) -> i64 {
+        match contract { STEP_A => SA, STEP_B => SB, other => other }
+    }
 
     fn snap(plan: Value) -> Snapshot {
-        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op"), (SA, "a"), (SB, "b")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -2172,7 +2305,7 @@ mod tests {
     }
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
-        map(vec![("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
+        map(vec![("step", Value::Int(addr(contract))), ("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
             ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("base", Value::Int(0)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]))])
     }
 
@@ -2181,13 +2314,13 @@ mod tests {
     }
 
     fn next(outcome: i64, to: i64) -> Value {
-        map(vec![("outcome", Value::Int(outcome)), ("next", Value::Int(to))])
+        map(vec![("outcome", Value::Int(outcome)), ("next", Value::Int(addr(to)))])
     }
 
     fn plan(steps: Vec<Value>, first: i64) -> Value {
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(0)), ("actors", Value::List(vec![]))]);
-        let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![])), ("first", Value::Int(first)),
+        let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![])), ("first", Value::Int(addr(first))),
             ("steps", Value::List(steps)), ("classes", Value::List(vec![]))]);
         map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))])
     }
@@ -2248,7 +2381,7 @@ mod tests {
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -2268,7 +2401,7 @@ mod tests {
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("authorization", Value::Int(4)), ("actors", Value::List(vec![]))]);
         let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
-            ("first", Value::Int(STEP_A)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
+            ("first", Value::Int(SA)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
         (snap, Places { data: state.to_path_buf() })
@@ -2282,7 +2415,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         let (mut snap, _) = guarded(&state);
         let outcomes = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, k, o)| format!("{k} {o}")).collect::<Vec<_>>();
-        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account created", "contact created"]);
+        assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account created", "contact created"]);
         let path = state.join("d").join("records.json");
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
@@ -2293,21 +2426,155 @@ mod tests {
         ]))]);
         // a new required field needs a declared migration
         snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(true));
-        assert!(ready(&snap, &state).unwrap_err().contains("is required"));
+        assert!(activate_now(&snap, &state).unwrap_err().contains("is required"));
         // a new optional field takes its empty value in every record
         snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(false));
-        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account ready", "contact updated"]);
+        assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account ready", "contact updated"]);
         let store = records::RecordStore::open(path.clone()).unwrap();
         assert_eq!(store.records_of("contact").get("1").and_then(|r| r.str_at(&["phone"])), Some(""));
         assert_eq!(store.part("types").get("contact").and_then(|t| t.get("revision").cloned()), Some(Value::Int(2)));
         // a type the snapshot no longer seals retires once no record of it remains
         snap.artifacts.remove("d::DPOT_CONTACT");
-        assert!(ready(&snap, &state).unwrap_err().contains("1 of its records remain"));
+        assert!(activate_now(&snap, &state).unwrap_err().contains("1 of its records remain"));
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         pgc_ri2_host::Records::call(&mut store, br#"{"id":"1","op":"remove","type":"contact"}"#).unwrap();
         store.commit().unwrap();
-        assert_eq!(outcomes(ready(&snap, &state).unwrap()), ["account ready", "contact retired"]);
-        assert!(records::RecordStore::open(path).unwrap().part("types").get("contact").is_none());
+        assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account ready", "contact retired"]);
+        assert!(records::RecordStore::open(path.clone()).unwrap().part("types").get("contact").is_none());
+        // the last type retires too, and the domain's store then holds no type
+        snap.artifacts.remove("d::DPOT_ACCOUNT");
+        assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account retired"]);
+        assert!(records::RecordStore::open(path).unwrap().part("types").0.is_empty());
+    }
+
+    /// A type that a sealed type still depends on does not retire (decision 7).
+    #[test]
+    fn a_type_another_depends_on_does_not_retire() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-depends-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let (mut snap, _) = guarded(&state);
+        activate_now(&snap, &state).unwrap();
+        snap.artifacts.remove("d::DPOT_ACCOUNT");
+        assert!(activate_now(&snap, &state).unwrap_err().contains("still depends on it"));
+    }
+
+    /// Readiness checks and reports, and changes nothing. Activation commits only at the revision the
+    /// operator approved. An activation that another commit interrupts leaves the store at its old
+    /// revision, where the old release still runs, and a second activation then succeeds (decision 7).
+    #[test]
+    fn activation_commits_once_at_the_approved_revision() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-activate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let (old, _) = guarded(&state);
+        // readiness on a new store creates nothing
+        assert_eq!(readiness(&old, &state).unwrap().iter().map(|r| (r.revision, r.calls.len())).collect::<Vec<_>>(), [(0, 2)]);
+        assert!(!state.join("d").exists());
+        activate(&old, &state, &HashMap::new()).unwrap();
+        let path = state.join("d").join("records.json");
+        let before = std::fs::read(&path).unwrap();
+        let mut new = guarded(&state).0;
+        new.artifacts.insert("d::DPOT_CONTACT".into(), map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+            ("object", s("contact")), ("object_owner", s("account")),
+            ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(false)), ("type", s("text"))])])),
+        ]))]));
+        let report = readiness(&new, &state).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), before, "readiness wrote the store");
+        let approved: HashMap<String, i64> = report.into_iter().map(|r| (r.namespace, r.revision)).collect();
+        assert!(activate(&new, &state, &HashMap::from([("d".to_string(), 0)])).unwrap_err().contains("the operator approved revision 0"));
+        // another commit lands between the activation's checks and its commit
+        let racer = path.clone();
+        let lost = racing(Box::new(move || {
+            let mut store = records::RecordStore::open(racer).unwrap();
+            pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
+            store.commit().unwrap();
+        }), || activate(&new, &state, &approved));
+        assert!(lost.unwrap_err().contains("another run committed"));
+        let store = records::RecordStore::open(path.clone()).unwrap();
+        assert_eq!(store.part("types").get("contact").and_then(|t| t.get("revision").cloned()), Some(Value::Int(1)));
+        assert_eq!(check_ready(&old, "d", &store), Ok(()));
+        // run again from the revision readiness now reports, the activation commits
+        assert_eq!(activate_now(&new, &state).unwrap().iter().map(|(_, k, o)| format!("{k} {o}")).collect::<Vec<_>>(), ["account ready", "contact updated"]);
+        let store = records::RecordStore::open(path).unwrap();
+        assert!(check_ready(&old, "d", &store).is_err());
+        assert_eq!(check_ready(&new, "d", &store), Ok(()));
+        // READ_RECORD_TYPE answers with the definition and revision the store holds
+        let (outcome, read) = read_record_type(&new, &state, "d", "contact", Some(2)).unwrap();
+        assert_eq!((outcome.as_str(), read.get("revision")), ("found", Some(&Value::Int(2))));
+        assert_eq!(read.get("definition").and_then(|d| d.str_at(&["declared_by"])), Some("d::DPOT_CONTACT"));
+        assert_eq!(read_record_type(&new, &state, "d", "contact", None).unwrap().0, "found");
+        assert_eq!(read_record_type(&new, &state, "d", "contact", Some(1)).unwrap().0, "not_found");
+        assert!(read_record_type(&new, &state, "d", "invoice", None).unwrap_err().contains("seals no such record type"));
+    }
+
+    /// A workflow calls one state workflow several times, each call a step of its own (F8). One run
+    /// creates two notes and a tag: each create gives its own identifier. When the last create finds
+    /// its value in use, the run declines, and none of its creates stays: no record, no reservation
+    /// and no event.
+    #[test]
+    fn several_creates_commit_together_or_not_at_all() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-creates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let ids = [(1, "d::DBWF_W"), (3, "platform::PBSW_CREATE_RECORD"), (4, "d::DBTI_T"), (6, "d::DPOT_NOTE"), (7, "d::DPOT_TAG")];
+        let words = ["accepted", "body", "create", "created", "duplicate", "label", "made", "make", "note_one", "note_two", "refused", "tag", "taken"];
+        let w = |x: &str| Value::Int(WORDS + words.iter().position(|y| *y == x).unwrap() as i64);
+        let mut names: HashMap<i64, String> = ids.iter().map(|(a, n)| (*a, n.to_string())).collect();
+        names.extend(words.iter().enumerate().map(|(k, n)| (WORDS + k as i64, n.to_string())));
+        let word_of = words.iter().enumerate().map(|(k, n)| (n.to_string(), WORDS + k as i64)).collect();
+        let field = |name: &str, unique: bool| {
+            let mut f = vec![("name", s(name)), ("required", Value::Bool(true)), ("type", s("text"))];
+            if unique { f.push(("unique_within", s("service"))); }
+            map(f)
+        };
+        let ot = |object: &str, fields: Vec<Value>| map(vec![("envelope", map(vec![("kind", s("object_type"))])),
+            ("declaration", map(vec![("object", s(object)), ("fields", Value::List(fields))]))]);
+        let mut artifacts: HashMap<String, Value> = ids.iter().map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
+        artifacts.insert("d::DPOT_NOTE".into(), ot("note", vec![field("body", false)]));
+        artifacts.insert("d::DPOT_TAG".into(), ot("tag", vec![field("label", true)]));
+        artifacts.insert("d::DBWF_W".into(), map(vec![("envelope", map(vec![("kind", s("workflow"))])), ("declaration", map(vec![("intent", map(vec![
+            ("inputs", map(vec![("body", map(vec![("holds", s("text"))])), ("label", map(vec![("holds", s("text"))]))])),
+            ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_NOTE")), ("to", s("made"))]), map(vec![("target", s("d::DPOT_TAG")), ("to", s("made"))])])),
+        ]))]))]));
+        let create = |rt: i64| map(vec![("state", w("create")), ("record_type", Value::Int(rt)), ("guard", Value::List(vec![])), ("erases", Value::List(vec![])),
+            ("visible", Value::List(vec![])), ("at_most", Value::Int(0)), ("answers", Value::Int(0)), ("states", Value::List(vec![])), ("when_none", Value::Int(0))]);
+        let input = |field: &str| Value::List(vec![map(vec![("input", w(field)), ("from", Value::Int(0)), ("field", w(field))])]);
+        let routes = |created: Value| Value::List(vec![created, map(vec![("outcome", w("duplicate")), ("end", w("taken"))]), map(vec![("outcome", w("refused")), ("end", w("taken"))])]);
+        let step = |id: &str, rt: i64, field: &str, created: Value| map(vec![("step", w(id)), ("contract", Value::Int(3)), ("inputs", input(field)),
+            ("on", routes(created)), ("handler", create(rt))]);
+        let steps = vec![
+            step("note_one", 6, "body", map(vec![("outcome", w("created")), ("next", w("note_two"))])),
+            step("note_two", 6, "body", map(vec![("outcome", w("created")), ("next", w("tag"))])),
+            step("tag", 7, "label", map(vec![("outcome", w("created")), ("end", w("made"))])),
+        ];
+        let classes = Value::List(vec![map(vec![("outcome", w("made")), ("class", w("accepted"))]), map(vec![("outcome", w("taken")), ("class", w("refused"))])]);
+        let plan = map(vec![("debug_log", Value::Int(0)),
+            ("operations", Value::List(vec![map(vec![("operation", w("make")), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(1)),
+                ("authorization", Value::Int(0)), ("actors", Value::List(vec![]))])])),
+            ("workflows", Value::List(vec![map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("body"), w("label")])), ("first", w("note_one")),
+                ("steps", Value::List(steps)), ("classes", classes)])]))]);
+        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words: word_of };
+        activate_now(&snap, &state).unwrap();
+        let places = Places { data: state.clone() };
+        let ask = |label: &str| {
+            let request = Map(vec![("body".into(), s("hello")), ("label".into(), s(label))]);
+            run(&snap, &Host::default(), &places, "make", "carol", &request, 1_000_000, &HashMap::new()).unwrap()
+        };
+        let made = ask("first");
+        assert_eq!((made.outcome.as_str(), made.failure.as_deref()), ("made", None));
+        let given: Vec<_> = made.path.iter().map(|p| (p.step.clone(), p.outputs.get("id").and_then(Value::as_str).unwrap_or("").to_string())).collect();
+        assert_eq!(given, [("note_one".to_string(), "1".to_string()), ("note_two".into(), "2".into()), ("tag".into(), "1".into())]);
+        let store = || records::RecordStore::open(state.join("d").join("records.json")).unwrap();
+        let counts = || (store().records_of("note").0.len(), store().records_of("tag").0.len());
+        assert_eq!(counts(), (2, 1));
+        // the second run stages two notes, and its tag finds its label in use
+        let taken = ask("first");
+        assert_eq!((taken.outcome.as_str(), taken.result_class.as_str()), ("taken", "refused"));
+        assert_eq!(taken.path.iter().map(|p| p.outcome.as_str()).collect::<Vec<_>>(), ["created", "created", "duplicate"]);
+        assert_eq!(counts(), (2, 1));
+        assert!(taken.announced.is_empty());
+        // nothing the declined run staged holds a value: a new label creates two more notes and a tag
+        let again = ask("second");
+        assert_eq!(again.outcome, "made");
+        assert_eq!(counts(), (4, 2));
     }
 
     /// No component reaches a record (D104): the host provides neither store import, so a component
@@ -2347,7 +2614,7 @@ mod tests {
         let state = std::env::temp_dir().join(format!("pgc-ri2-guard-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         // readiness first, as a release runs it
-        ready(&guarded(&state).0, &state).unwrap();
+        activate_now(&guarded(&state).0, &state).unwrap();
         let mut store = records::RecordStore::open(state.join("d").join("records.json")).unwrap();
         for cmd in [
             r#"{"op":"create","record":{"sign_in_name":"ann"},"type":"account"}"#,

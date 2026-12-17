@@ -27,7 +27,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{racing, ready, serve_identified, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, racing, readiness, serve_identified, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -151,7 +151,9 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
     for (i, step) in case.get("steps").map(Value::list).unwrap_or(&[]).iter().enumerate() {
         let n = i + 1;
         if let Some(want) = step.str_at(&["ready"]) {
-            for (space, kind, outcome) in ready(snap, &cx.data)? {
+            // the operator activates the release at the revision readiness reports
+            let expected = readiness(snap, &cx.data)?.into_iter().map(|r| (r.namespace, r.revision)).collect();
+            for (space, kind, outcome) in activate(snap, &cx.data, &expected)? {
                 if outcome != want {
                     wrong.push(format!("step {n}: readiness gives {outcome} for {space} {kind}, and expects {want}"));
                 }
