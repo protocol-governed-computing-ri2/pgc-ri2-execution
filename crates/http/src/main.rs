@@ -3,15 +3,17 @@
 //!
 //! **One server, one front door, separate domains.** The server takes the sealed release of each
 //! domain it serves. Each domain keeps its own snapshot, store and authority; the server only routes
-//! each request to the domain whose operation it names. At start it runs readiness for each release,
-//! so a new data folder needs no other step.
+//! each request to the domain whose operation it names. It changes no store: it refuses to start on a
+//! store that activation has not brought in line with its release (decision 7).
 //!
 //! **Every page comes from the declarations.** The server holds no code for any one domain:
 //!
 //! - **Sign in.** A person gives their name, which the platform takes on trust until a domain adds
 //!   login (C7-2). A browser cookie keeps it. A person signs in with their email address; a member of
 //!   staff with the name their role declares, such as `contacts administrator`.
-//! - **Your page** lists, per domain, each operation whose own authorization admits that name.
+//! - **The splash page** lists each domain the server serves, with the first sentence its profile
+//!   states, and anyone may read it.
+//! - **A domain's page** lists each of its operations whose own authorization admits that name.
 //! - **An operation's form** draws a control per entry the intent declares: a yes or no entry is a
 //!   Yes/No choice set to its declared default, a required entry is marked, and each carries the
 //!   ingress's description.
@@ -186,12 +188,13 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
                 if given.is_empty() { redirect("/", None) } else { redirect("/", Some(format!("who={}; Path=/; SameSite=Strict; HttpOnly", encode(&given)))) }
             }
             ("POST", "/signout") => redirect("/", Some("who=; Path=/; SameSite=Strict; HttpOnly; Max-Age=0".into())),
+            ("GET", "/") => page("200 OK", "The domains", &splash(edge, &name)),
             (_, _) if name.is_empty() => page("200 OK", "Welcome", &sign_in()),
-            ("GET", "/") => page("200 OK", "Your page", &home(edge, &name)),
+            ("GET", "/domain") => domain_page(edge, &name, &param(&target, "ns")),
             ("GET", "/op") => operation_form(edge, &name, &param(&target, "name")),
             ("POST", "/op") => run(edge, &name, &form(&body)),
             ("GET", "/view") => view(edge, &name, &param(&target, "domain"), &param(&target, "file")),
-            ("GET", _) | ("POST", _) => page("404 Not Found", "Not found", "<p>No such page. <a href=\"/\">Back to your page</a></p>"),
+            ("GET", _) | ("POST", _) => page("404 Not Found", "Not found", "<p>No such page. <a href=\"/\">Back to the domains</a></p>"),
             _ => page("405 Method Not Allowed", "Not allowed", "<p>This server answers GET and POST.</p>"),
         }
     };
@@ -231,11 +234,46 @@ fn views_of(edge: &Edge, ns: &str) -> Vec<String> {
     out
 }
 
-fn home(edge: &Edge, name: &str) -> String {
-    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>.</p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(name));
+/// A domain's namespace, from the operations its release serves.
+fn namespace_of(snap: &Snapshot) -> Option<String> {
+    snap.operations().first().map(|o| o.namespace.clone())
+}
+
+/// What a domain is for, in one sentence: the first sentence its profile's `subjects` states.
+fn purpose_of(snap: &Snapshot, ns: &str) -> String {
+    let subjects = snap.subjects(ns).unwrap_or("");
+    match subjects.find(". ") { Some(i) => subjects[..=i].to_string(), None => subjects.to_string() }
+}
+
+/// The splash page: each domain the server serves, with what it is for, and the way in. Anyone may
+/// read it; a domain's own page asks for a name.
+fn splash(edge: &Edge, name: &str) -> String {
+    let mut body = if name.is_empty() {
+        "<p class=\"lead\">Choose a domain. Each asks you to sign in first.</p>".to_string()
+    } else {
+        format!("<p class=\"lead\">Signed in as <strong>{}</strong>. Choose a domain.</p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(name))
+    };
     for snap in &edge.domains {
+        let Some(ns) = namespace_of(snap) else { continue };
+        body.push_str(&format!("<section><h2><a href=\"/domain?ns={}\">{}</a></h2><p>{}</p></section>", encode(&ns), esc(&domain_title(&ns)), esc(&purpose_of(snap, &ns))));
+    }
+    body
+}
+
+/// One domain's page: each operation whose own authorization admits the name, and the views a name
+/// that may list its records reads.
+fn domain_page(edge: &Edge, name: &str, ns: &str) -> Answer {
+    match edge.domains.iter().find(|s| namespace_of(s).as_deref() == Some(ns)) {
+        Some(snap) => page("200 OK", &domain_title(ns), &home(edge, snap, name)),
+        None => page("404 Not Found", "Not found", "<p>This server serves no such domain. <a href=\"/\">Back to the domains</a></p>"),
+    }
+}
+
+fn home(edge: &Edge, snap: &Snapshot, name: &str) -> String {
+    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>. <a href=\"/\">All domains</a></p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(name));
+    {
         let ops: Vec<_> = snap.operations().into_iter().filter(|o| snap.admits(&o.operation, name)).collect();
-        let Some(ns) = snap.operations().first().map(|o| o.namespace.clone()) else { continue };
+        let Some(ns) = namespace_of(snap) else { return body };
         body.push_str(&format!("<section><h2>{}</h2>", esc(&domain_title(&ns))));
         if ops.is_empty() {
             body.push_str("<p class=\"lead\">Your name may call no operation here.</p>");
@@ -262,7 +300,7 @@ fn operation_form(edge: &Edge, name: &str, public: &str) -> Answer {
     let Some(snap) = domain_of(edge, public) else { return page("404 Not Found", "Not found", "<p>No domain here serves that operation. <a href=\"/\">Back</a></p>") };
     let op = snap.operations().into_iter().find(|o| o.operation == public).expect("the domain serves it");
     if !snap.admits(public, name) {
-        return page("200 OK", &titled(public), "<p class=\"bad\">Your name may not call this operation.</p><p><a href=\"/\">Back to your page</a></p>");
+        return page("200 OK", &titled(public), "<p class=\"bad\">Your name may not call this operation.</p><p><a href=\"/\">Back to the domains</a></p>");
     }
     page("200 OK", &titled(public), &form_of(&op, &[]))
 }
@@ -283,7 +321,7 @@ fn form_of(op: &pgc_ri2_runtime::Operation, given: &[(String, String)]) -> Strin
                 n = esc(&f.name), v = esc(prior.as_deref().unwrap_or("")), r = if f.required { " required" } else { "" }));
         }
     }
-    format!("<form method=\"post\" action=\"/op\"><input type=\"hidden\" name=\"operation\" value=\"{}\">{fields}<button>{}</button></form><p><a href=\"/\">Back to your page</a></p>",
+    format!("<form method=\"post\" action=\"/op\"><input type=\"hidden\" name=\"operation\" value=\"{}\">{fields}<button>{}</button></form><p><a href=\"/\">Back to the domains</a></p>",
         esc(&op.operation), esc(&titled(&op.operation)))
 }
 
@@ -301,7 +339,7 @@ fn run(edge: &Edge, name: &str, fields: &[(String, String)]) -> Answer {
             let again = snap.operations().into_iter().find(|o| o.operation == public).map(|o| form_of(&o, fields)).unwrap_or_default();
             format!("{}<h3>Run it again</h3>{again}", shown(&ran, &record))
         }
-        Err(e) => format!("<p class=\"bad\">The request could not run: {}</p><p><a href=\"/\">Back to your page</a></p>", esc(&e)),
+        Err(e) => format!("<p class=\"bad\">The request could not run: {}</p><p><a href=\"/\">Back to the domains</a></p>", esc(&e)),
     };
     page("200 OK", &titled(&public), &body)
 }
@@ -377,7 +415,7 @@ fn table(items: &[Value]) -> String {
 fn view(edge: &Edge, name: &str, ns: &str, file: &str) -> Answer {
     let allowed = edge.domains.iter().any(|s| s.operations().iter().any(|o| o.namespace == ns && o.lists && s.admits(&o.operation, name)));
     if !allowed || !views_of(edge, ns).iter().any(|f| f == file) {
-        return page("200 OK", "Not available", "<p class=\"bad\">Your name may not read this view.</p><p><a href=\"/\">Back to your page</a></p>");
+        return page("200 OK", "Not available", "<p class=\"bad\">Your name may not read this view.</p><p><a href=\"/\">Back to the domains</a></p>");
     }
     let path = edge.places.data.join(ns).join(format!("{file}.json"));
     let text = std::fs::read(&path).unwrap_or_default();
@@ -391,7 +429,7 @@ fn view(edge: &Edge, name: &str, ns: &str, file: &str) -> Answer {
         }).collect()).unwrap_or_default();
         body.push_str(&format!("<h3>{} <small>{}</small></h3>{}", esc(&words(&kind)), rows.len(), table(&rows)));
     }
-    body.push_str("<p><a href=\"/\">Back to your page</a></p>");
+    body.push_str("<p><a href=\"/\">Back to the domains</a></p>");
     page("200 OK", &format!("The {file} database"), &body)
 }
 

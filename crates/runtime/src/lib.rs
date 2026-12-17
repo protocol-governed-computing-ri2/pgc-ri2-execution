@@ -393,6 +393,12 @@ impl Snapshot {
     /// it carries, from the records the run changed. An event announces only when the run changed
     /// a record of every state it carries. An event that carries nothing announces only when the run
     /// ends in the outcome of its own name, the workflow's success (PGSpec-RI1 D-33, D-77).
+    /// What a domain's profile says the domain serves (P-2), for a page that names the domain.
+    pub fn subjects(&self, ns: &str) -> Option<&str> {
+        self.artifacts.iter().find(|(id, a)| id.starts_with(&format!("{ns}::")) && a.str_at(&["envelope", "kind"]) == Some("domain_profile"))
+            .and_then(|(_, a)| a.str_at(&["declaration", "subjects"]))
+    }
+
     fn announced(&self, workflow: &str, outcome: &str, changed: &[Value]) -> Vec<Value> {
         let mut events: Vec<&str> = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"]))
             .map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
