@@ -1311,8 +1311,9 @@ fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: 
         let record = changed.iter().find(|c| c.str_at(&["type"]) == Some(about)).and_then(|c| c.str_at(&["id"]))
             .ok_or_else(|| format!("{} requests {contract} about a {about}, and the run changed none", ran.workflow))?;
         let mut takes = Map::default();
-        for (field, source) in r.at(&["takes"]).and_then(Value::as_map).map(|m| m.0.clone()).unwrap_or_default() {
-            let value = match source.as_str() {
+        for t in r.at(&["takes"]).map(Value::list).unwrap_or(&[]) {
+            let field = t.str_at(&["field"]).ok_or_else(|| format!("{} gives {contract} a field it does not name", ran.workflow))?.to_string();
+            let value = match t.str_at(&["from"]) {
                 Some("reference") => s(&reference(data, ns, provider, record)?),
                 Some(input) => ran.request.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?,
                 None => return Err(format!("{} gives {contract} its {field} from nothing it names", ran.workflow)),
@@ -1792,8 +1793,19 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         }
         "read" if id.is_some() => match current(&mut sc)? {
             None => Ok(gave("not_found", vec![])),
+            // a read of one record finds it only in the states its step names (S9)
+            Some((id, _)) if handler.get("states").map(Value::list).is_some_and(|l| !l.is_empty()
+                && !sc.store.state_of(&kind, &id).is_some_and(|st| l.iter().any(|w| snap.name(int(Some(w))).ok() == Some(st.as_str())))) =>
+                Ok(gave("not_found", vec![])),
             Some((id, record)) if !guard_holds(&sc, &id, &record) => Ok(StateDone::Guarded),
-            Some((id, record)) => Ok(gave("found", vec![("record", shown(&record)), ("revision", Value::Int(revision_of(&sc, &id)))])),
+            // the record, and each visible field beside it, so an egress or a reply may give one field alone
+            Some((id, record)) => {
+                let mut pairs = vec![("record".to_string(), shown(&record)), ("revision".to_string(), Value::Int(revision_of(&sc, &id)))];
+                if let Value::Map(fields) = shown(&record) {
+                    pairs.extend(fields.0.into_iter().filter(|(k, _)| k != "record" && k != "revision"));
+                }
+                Ok(StateDone::Gave("found".to_string(), Map(pairs)))
+            }
         },
         "read" => {
             if !caller_holds()? {
@@ -2687,7 +2699,7 @@ mod tests {
             ("c::DBWF_ASK", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("to", s("waiting"))])]))])),
                 ("requests", Value::List(vec![map(vec![("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
-                    ("takes", map(vec![("reference", s("reference")), ("text", s("text"))]))])]))])),
+                    ("takes", Value::List(vec![map(vec![("field", s("reference")), ("from", s("reference"))]), map(vec![("field", s("text")), ("from", s("text"))])]))])]))])),
             ("c::DBWF_SETTLE", artifact("workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", txt())])), ("key", s("item")),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
             ("c::DBTI_SETTLE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("reply", map(vec![
@@ -3115,15 +3127,15 @@ mod tests {
             ("p::DBWF_ADD", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("address", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("p::DPOT_CONTACT")), ("to", s("kept"))])]))]))])),
             ("p::DBWF_RESOLVE", artifact("workflow", vec![("ingress", s("p::DBTI_RESOLVE")), ("intent", map(vec![("operation", s("resolve")),
-                ("inputs", map(vec![("contact", txt())])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPOT_CONTACT")]))]))])),
+                ("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("p::DPOT_CONTACT"))]))])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPOT_CONTACT")]))]))])),
             ("p::DBTI_RESOLVE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
                 ("contract", s("p::DBSC_ADDRESS")), ("authorized_by", map(vec![("constitution", s("p::DPCN_P")), ("requirement", s("R1"))])),
                 ("inputs", Value::List(vec![map(vec![("input", s("contact")), ("field", s("reference"))])]))]))])]))])),
-            ("p::DBTE_RESOLVE", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("record"))])]))])),
+            ("p::DBTE_RESOLVE", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1")),
                 ("authorizes", map(vec![("operation", s("resolve")), ("on_request", s("address")), ("from", s("c"))]))])]))])),
             ("p::DBSC_ADDRESS", artifact("service_contract", vec![("service", s("address")), ("delivery", s("interactive")), ("reply_within", Value::Int(30)),
-                ("replies", Value::List(vec![map(vec![("outcome", s("found_it")), ("gives", map(vec![("record", map(vec![("holds", s("mapping"))]))]))])]))])),
+                ("replies", Value::List(vec![map(vec![("outcome", s("found_it")), ("gives", map(vec![("address", map(vec![("holds", s("text"))]))]))])]))])),
             ("p::DBSC_QUEUED", artifact("service_contract", vec![("delivery", s("queued")), ("reply_within", Value::Int(30)), ("replies", Value::List(vec![]))])),
             ("platform::PPLS_LISTENER", artifact("listener", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
@@ -3144,14 +3156,14 @@ mod tests {
         // the caller asks for the address in a step of its own run, and keeps nothing
         let caller = hand_built(&[(1, "c::DBWF_NOTIFY"), (5, "c::DBTI_NOTIFY"), (6, "c::DBTE_NOTIFY")], &words, vec![
             ("c::DBWF_NOTIFY", artifact("workflow", vec![("intent", map(vec![("operation", s("notify")), ("inputs", map(vec![("reference", txt())]))]))])),
-            ("c::DBTE_NOTIFY", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("record"))])]))])),
+            ("c::DBTE_NOTIFY", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
             ("operations", Value::List(vec![op(w, "notify", 1, 5, 6)])),
             ("workflows", Value::List(vec![
                 map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("reference")])), ("first", w("lookup")), ("steps", Value::List(vec![
                     map(vec![("step", w("lookup")), ("contract", Value::Int(0)), ("inputs", Value::List(vec![map(vec![("input", w("reference")), ("from", Value::Int(0)), ("field", w("reference"))])])),
                         ("on", Value::List(vec![end(w, "found_it", "notified"), end(w, "refused", "refused"), end(w, "no_reply", "unreached")])),
-                        ("handler", map(vec![("ask", s("p::DBSC_ADDRESS")), ("gives", Value::List(vec![w("record")]))]))])])),
+                        ("handler", map(vec![("ask", s("p::DBSC_ADDRESS")), ("gives", Value::List(vec![w("address")]))]))])])),
                     ("classes", Value::List(vec![class(w, "notified", "accepted"), class(w, "refused", "refused"), class(w, "unreached", "unavailable")]))]),
             ]))]));
 
@@ -3166,13 +3178,16 @@ mod tests {
         let ask = |permits: Vec<(String, String)>| Places { data: data.clone(),
             ask: Some(asker(vec![("p".to_string(), provider.clone())], data.clone(), evidence.clone(), 1_000_000, permits)) };
         let permitted = ask(vec![("c".into(), "p::DBSC_ADDRESS".into())]);
-        let request = Map(vec![("reference".into(), s(&contact))]);
+        // the caller holds only the provider's reference for the contact, which the provider resolves (decision 5)
+        std::fs::create_dir_all(secret_path(&data, "p").parent().unwrap()).unwrap();
+        std::fs::write(secret_path(&data, "p"), "22".repeat(32)).unwrap();
+        let request = Map(vec![("reference".into(), s(&reference(&data, "p", "c", &contact).unwrap()))]);
 
         // the asking run takes the address into its step, and its public response leaves it out
         let (asked, _) = serve(&caller, &host, &permitted, &evidence, "notify", "web", &request, 1_000_000, &HashMap::new()).unwrap();
         assert_eq!((asked.outcome.as_str(), asked.failure.as_deref()), ("notified", None));
-        assert_eq!(asked.path[0].outputs.get("record").and_then(|r| r.str_at(&["address"])), Some(address));
-        assert!(asked.response.get("record").is_none(), "the reply's fields never reach the public response");
+        assert_eq!(asked.path[0].outputs.get("address").and_then(Value::as_str), Some(address));
+        assert!(asked.response.get("address").is_none(), "the reply's fields never reach the public response");
 
         // nothing outside the provider's own records holds the address: no evidence record, no trail
         let mut held = Vec::new();

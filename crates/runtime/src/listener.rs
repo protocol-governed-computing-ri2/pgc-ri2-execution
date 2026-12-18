@@ -500,9 +500,10 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
             continue;
         }
         drop(store);
-        let request = inputs_of(&l.path, &ev)?;
-        // a relayed request acts for the member that asked
+        // a relayed request acts for the member that asked, and names a record by that member's reference
         let caller = ev.str_at(&["initiating_actor_id"]).or_else(|| ev.str_at(&["from"])).unwrap_or("").to_string();
+        let request = inputs_of(&l.path, &ev)?;
+        let request = if l.kind == "service" { resolved(snap, places_at, ns, &l.workflow, &l.path, &caller, request)? } else { request };
         let cause = Cause { event: ev, path: l.path.clone() };
         out.push(serve_with(snap, host, places_at, evidence, &l.public, &caller, &request, fuel, overrides, Some(&cause), Some(&d), None)?);
         // each delivery commits its record, so the listener never owes the same attempt twice
@@ -590,7 +591,7 @@ pub fn answer(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path,
     let asked = map(vec![("contract", s(contract)), ("from", s(from)), ("takes", Value::Map(takes.clone()))]);
     let id = digest(&canonical_value(&asked).map_err(|r| r.0)?);
     let ev = map(vec![("event_id", s(&id)), ("from", s(from)), ("interactive", Value::Bool(true)), ("request", s(contract)), ("takes", Value::Map(takes.clone()))]);
-    let request = inputs_of(&l.path, &ev)?;
+    let request = resolved(snap, places_at, ns, &l.workflow, &l.path, from, inputs_of(&l.path, &ev)?)?;
     let cause = Cause { event: ev, path: l.path.clone() };
     let started = Instant::now();
     let (ran, _) = serve_with(snap, host, places_at, evidence, &l.public, from, &request, fuel, &HashMap::new(), Some(&cause), None, None)?;
@@ -601,6 +602,30 @@ pub fn answer(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path,
         .find(|r| r.str_at(&["outcome"]) == Some(ran.outcome.as_str())).and_then(|r| r.get("gives")).and_then(Value::as_map)
         .map(|m| m.0.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
     Ok(Some((ran.outcome.clone(), Map(ran.response.0.iter().filter(|(k, _)| gives.contains(k)).cloned().collect()))))
+}
+
+/// A service path's inputs, with each one the request fills from `reference` resolved to the record
+/// it names (decision 5): the input's intent declares the object type it references, and the platform
+/// finds the record whose reference for the asking member is the one given. A reference that names no
+/// record stays as given, so the run finds nothing.
+pub(crate) fn resolved(snap: &Snapshot, places_at: &Places, ns: &str, workflow: &str, path: &Value, from: &str, mut request: Map) -> Result<Map, String> {
+    for i in path.at(&["inputs"]).map(Value::list).unwrap_or(&[]) {
+        if i.str_at(&["field"]) != Some("reference") {
+            continue;
+        }
+        let input = i.str_at(&["input"]).unwrap_or("");
+        let Some(of) = snap.artifacts.get(workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "of"])) else { continue };
+        let (object, _) = snap.object_type(of)?;
+        let given = request.get(input).and_then(Value::as_str).unwrap_or("").to_string();
+        let store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+        for (id, _) in store.records_of(&object).0 {
+            if crate::reference(&places_at.data, ns, from, &id)? == given {
+                request.insert(input.to_string(), s(&id));
+                break;
+            }
+        }
+    }
+    Ok(request)
 }
 
 /// The platform's asker for one host (design 2a §7.4): it lets a caller ask a provider's

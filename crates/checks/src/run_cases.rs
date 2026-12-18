@@ -348,6 +348,25 @@ fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
     }
 }
 
+/// Each member the log's entries name as a request's `provider`, at any depth.
+fn members_named(log: &[Value]) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Map(m) => for (k, x) in &m.0 {
+                match (k.as_str(), x.as_str()) {
+                    ("provider", Some(p)) => out.push(p.to_string()),
+                    _ => walk(x, out),
+                }
+            },
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    log.iter().for_each(|e| walk(e, &mut out));
+    out
+}
+
 /// The records a domain's store holds, by type and identifier.
 fn records(state: &Path, domain: &str) -> Result<Map, String> {
     match std::fs::read(state.join(domain).join("records.json")) {
@@ -511,7 +530,10 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
         // each entry names its run's outcome and result class, so a value equal to one is vocabulary
-        let named = |v: &str| log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
+        // and a member a request names as its provider is the platform's name for that member
+        let members = members_named(&log);
+        let named = |v: &str| members.iter().any(|m| m == v)
+            || log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
         for v in content.iter().filter(|v| !named(v) && holds_word(&log_text, v)) {
             wrong.push(format!("the request log holds the content {v:?}"));
         }
