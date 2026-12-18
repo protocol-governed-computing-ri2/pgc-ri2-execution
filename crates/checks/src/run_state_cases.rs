@@ -81,7 +81,7 @@ fn serve(snap: &Snapshot, cx: &Ctx, step: &Value, ids: &HashMap<String, String>)
         Value::Map(m) => m,
         _ => return Err("a step's request is not a mapping".into()),
     };
-    let places = Places { data: cx.data.clone() };
+    let places = Places { data: cx.data.clone(), ask: None };
     Ok(serve_identified(snap, &Host::default(), &places, &cx.evidence, public, caller, &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
 }
 

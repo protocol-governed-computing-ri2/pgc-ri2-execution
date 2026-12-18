@@ -50,7 +50,7 @@ pub mod listener;
 pub mod outside;
 pub mod records;
 
-pub use listener::{deliver, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
+pub use listener::{answer, asker, deliver, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
@@ -111,6 +111,7 @@ pub fn secret_path(state: &Path, namespace: &str) -> PathBuf {
     state.join("platform").join("secrets").join(format!("{namespace}.secret"))
 }
 
+#[derive(Clone)]
 pub struct Snapshot {
     pub identity: String,
     /// The folder the snapshot was accepted from. The runtime loads each component from its component
@@ -164,7 +165,15 @@ pub struct Field {
 /// Where a run keeps its data. Components come only from the snapshot's component leaves.
 pub struct Places {
     pub data: PathBuf,
+    /// How an ask step reaches another member's interactive service (design 2a §7.4). None reaches
+    /// nobody, so every ask step ends in `no_reply`.
+    pub ask: Option<Asker>,
 }
+
+/// An interactive request, as the caller's run makes it: the caller's namespace, the provider's
+/// service contract, and the fields the request takes. It gives the reply's outcome and fields, or
+/// nothing when no reply arrives in time. The reply's fields live only in the run that asked.
+pub type Asker = Rc<dyn Fn(&str, &str, &Map) -> Option<(String, Map)>>;
 
 /// One step of a run's path.
 #[derive(Default)]
@@ -507,7 +516,15 @@ impl Snapshot {
                 let contract = num(step, "step", &at)?;
                 let sat = format!("{at} step {contract}");
                 word(contract, &sat)?;
-                identity(num(step, "contract", &sat)?, &sat)?;
+                // an ask step names another member's contract as text, which the snapshot does not hold (S11)
+                let asks = step.at(&["handler", "ask"]).is_some();
+                if asks {
+                    if num(step, "contract", &sat)? != 0 || !step.str_at(&["handler", "ask"]).is_some_and(|c| c.contains("::")) {
+                        return Err(format!("{sat} asks, and names a contract of its own or no contract identity to ask"));
+                    }
+                } else {
+                    identity(num(step, "contract", &sat)?, &sat)?;
+                }
                 for i in lst(step, "inputs", &sat)? {
                     word(num(&i, "input", &sat)?, &sat)?;
                     word(num(&i, "field", &sat)?, &sat)?;
@@ -571,12 +588,18 @@ impl Snapshot {
                             }
                         }
                     }
+                    // an ask step names the reply fields it uses, each a word (S11)
+                    (None, None) if asks => {
+                        for g in lst(handler, "gives", &sat)? {
+                            word(int(Some(&g)), &sat)?;
+                        }
+                    }
                     // a state step calls one of the platform's eight state workflows (design 3b, D104)
                     (None, None) if handler.get("state").is_some() => {
                         word(num(handler, "state", &sat)?, &sat)?;
                         identity(num(handler, "record_type", &sat)?, &sat)?;
                     }
-                    _ => return Err(format!("{sat} has a handler that is neither a check, a component nor a state workflow")),
+                    _ => return Err(format!("{sat} has a handler that is neither a check, a component, a state workflow nor an ask")),
                 }
             }
             for c in lst(&w, "classes", &at)? {
@@ -1490,6 +1513,9 @@ pub fn racing<T>(between: Box<dyn FnOnce()>, f: impl FnOnce() -> T) -> T {
 /// The rule a reused request identity breaks, after its ingress's identity.
 const REQUEST_IDENTITY: &str = "#request_identity";
 
+/// The outcome of an ask step that gets no reply within its contract's `reply_within` (S11).
+pub const NO_REPLY: &str = "no_reply";
+
 /// How many times a run whose commit loses the revision check runs again, in all (decision 8).
 const ATTEMPTS: usize = 3;
 
@@ -1563,7 +1589,8 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             outbox.push(("requested", Value::List(requested)));
         }
     }
-    if let Some(c) = cause.filter(|c| c.event.get("request").is_some()) {
+    // an interactive request replies to the run that asked, and never through the trail (design 2a §7.4)
+    if let Some(c) = cause.filter(|c| c.event.get("request").is_some() && c.event.get("interactive").is_none()) {
         if ran.failure.is_none() {
             outbox.push(("replied", reply_of(snap, &ran, c)?));
         }
@@ -2012,11 +2039,21 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
 
     let steps = list(workflow, "steps");
     let mut results: HashMap<i64, Map> = HashMap::new();
+    // the values an ask step's reply gave: they reach later steps, and never the public response,
+    // which a request binding keeps (design 2a §7.4)
+    let mut transient: Vec<Value> = Vec::new();
     let mut at = int(workflow.get("first"));
     for _ in 0..=steps.len() {
         let step = steps.iter().find(|s| int(s.get("step")) == at).ok_or_else(|| format!("the plan has no step for address {at}"))?;
-        let contract_name = snap.name(int(step.get("contract")))?.to_string();
-        ran.closure.insert(contract_name.clone());
+        // an ask step names another member's service, which this snapshot does not hold (S11)
+        let asked = step.at(&["handler", "ask"]).and_then(Value::as_str).map(String::from);
+        let contract_name = match &asked {
+            Some(contract) => contract.clone(),
+            None => snap.name(int(step.get("contract")))?.to_string(),
+        };
+        if asked.is_none() {
+            ran.closure.insert(contract_name.clone());
+        }
         let mut record = Step { step: snap.name(at)?.to_string(), contract: contract_name.clone(), ..Step::default() };
         let mut inputs = Map::default();
         for i in list(step, "inputs") {
@@ -2027,7 +2064,19 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             }
         }
         let handler = step.get("handler").ok_or("a step without a handler")?;
-        let (outcome, outputs) = if let Some(rules) = handler.get("check") {
+        let (outcome, outputs) = if let Some(contract) = &asked {
+            // the platform asks the provider at once; no reply in time is `no_reply` (S11)
+            record.module = Some("the platform's interactive request".into());
+            let used: Vec<String> = list(handler, "gives").iter().map(|g| snap.name(int(Some(g))).map(String::from)).collect::<Result<_, _>>()?;
+            match places_at.ask.as_ref().and_then(|a| a(&ns, contract, &inputs)) {
+                Some((outcome, gives)) => {
+                    let kept = Map(gives.0.into_iter().filter(|(k, _)| used.contains(k)).collect());
+                    transient.extend(kept.0.iter().map(|(_, v)| v.clone()));
+                    (outcome, kept)
+                }
+                None => (NO_REPLY.to_string(), Map::default()),
+            }
+        } else if let Some(rules) = handler.get("check") {
             let mut outcome = "passed".to_string();
             for r in rules.list() {
                 let constitution_name = snap.name(int(r.get("constitution")))?.to_string();
@@ -2192,7 +2241,9 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             if egress != 0 {
                 for n in snap.artifact(egress)?.at(&["declaration", "normalization"]).map(Value::list).unwrap_or(&[]) {
                     if let Some(v) = n.str_at(&["output"]).and_then(|o| ended_with.get(o).map(|v| (o, v))) {
-                        ran.response.insert(v.0.to_string(), v.1.clone());
+                        if !transient.contains(v.1) {
+                            ran.response.insert(v.0.to_string(), v.1.clone());
+                        }
                     }
                 }
             }
@@ -2488,7 +2539,7 @@ mod tests {
             ("first", Value::Int(SA)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
-        (snap, Places { data: state.to_path_buf() })
+        (snap, Places { data: state.to_path_buf(), ask: None })
     }
 
     /// A release brings the store's record types in line with its snapshot: it creates a new type,
@@ -2668,8 +2719,8 @@ mod tests {
                 ("contract", s("p::DBSC_PING")), ("authorized_by", map(vec![("constitution", s("p::DPCN_P")), ("requirement", s("R1"))])),
                 ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]))])]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1")),
-                ("authorizes", map(vec![("operation", s("ping")), ("on_request", s("p::DBSC_PING")), ("from", s("c"))]))])]))])),
-            ("p::DBSC_PING", artifact("service_contract", vec![("delivery", s("queued")), ("replies", Value::List(vec![map(vec![("outcome", s("pinged")), ("gives", map(vec![]))])]))])),
+                ("authorizes", map(vec![("operation", s("ping")), ("on_request", s("ping")), ("from", s("c"))]))])]))])),
+            ("p::DBSC_PING", artifact("service_contract", vec![("service", s("ping")), ("delivery", s("queued")), ("replies", Value::List(vec![map(vec![("outcome", s("pinged")), ("gives", map(vec![]))])]))])),
             ("platform::PPLS_LISTENER", listener()),
         ], |w| map(vec![("debug_log", Value::Int(0)),
             ("operations", Value::List(vec![op(w, "ping", 1, 5)])),
@@ -2681,7 +2732,7 @@ mod tests {
                     ("classes", Value::List(vec![map(vec![("outcome", w("pinged")), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]),
             ]))]));
 
-        let places = Places { data: data.clone() };
+        let places = Places { data: data.clone(), ask: None };
         let evidence = data.join("evidence");
         std::fs::create_dir_all(&evidence).unwrap();
         activate(&caller, &data, &HashMap::new()).unwrap();
@@ -2773,7 +2824,7 @@ mod tests {
                 ("steps", Value::List(steps)), ("classes", classes)])]))]);
         let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words: word_of };
         activate_now(&snap, &state).unwrap();
-        let places = Places { data: state.clone() };
+        let places = Places { data: state.clone(), ask: None };
         let ask = |label: &str| {
             let request = Map(vec![("body".into(), s("hello")), ("label".into(), s(label))]);
             run(&snap, &Host::default(), &places, "make", "carol", &request, 1_000_000, &HashMap::new()).unwrap()
@@ -3035,5 +3086,114 @@ mod tests {
         for p in [path, moved_at, again_at] {
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
         }
+    }
+
+    /// An interactive request (slice 2, sweep 2, step 1): a caller's ask step reaches the provider's
+    /// service path at once, under a permit, and takes the reply's fields into its run. The fields
+    /// reach no public response, no trail, no store of the caller's and no evidence record. With no
+    /// asker or no permit, the step ends in `no_reply`; nobody waits on a queued contract; and the
+    /// provider answers only a member its own constitution authorizes.
+    #[test]
+    fn an_interactive_request_answers_the_asking_run_and_leaves_no_trace() {
+        let data = std::env::temp_dir().join(format!("pgc-ri2-ask-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        let txt = || map(vec![("holds", s("text"))]);
+        let field = |n: &str| map(vec![("name", s(n)), ("required", Value::Bool(true)), ("type", s("text"))]);
+        let op = |w: &dyn Fn(&str) -> Value, name: &str, wf: i64, ing: i64, eg: i64| map(vec![("operation", w(name)), ("ingress", Value::Int(ing)), ("egress", Value::Int(eg)),
+            ("workflow", Value::Int(wf)), ("authorization", Value::Int(0)), ("actors", Value::List(vec![]))]);
+        let class = |w: &dyn Fn(&str) -> Value, o: &str, c: &str| map(vec![("outcome", w(o)), ("class", w(c))]);
+        let end = |w: &dyn Fn(&str) -> Value, o: &str, e: &str| map(vec![("outcome", w(o)), ("end", w(e))]);
+        let words = ["accepted", "add", "added", "address", "conflict", "contact", "create", "create_contact", "created", "duplicate", "found", "found_it",
+            "lookup", "no_reply", "not_found", "notified", "notify", "read", "read_contact", "record", "reference", "refused", "resolve", "unavailable", "unreached"];
+        let address = "carol@example.org";
+
+        // the provider keeps contacts, and its service path answers p::DBSC_ADDRESS with a contact's record
+        let provider = hand_built(&[(1, "p::DBWF_ADD"), (2, "p::DBWF_RESOLVE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_READ_RECORD"),
+            (5, "p::DBTI_ADD"), (6, "p::DBTI_RESOLVE"), (7, "p::DPOT_CONTACT"), (8, "p::DPCN_P"), (9, "p::DBSC_ADDRESS"), (10, "p::DBSC_QUEUED"),
+            (11, "platform::PPLS_LISTENER"), (12, "p::DBTE_RESOLVE")], &words, vec![
+            ("p::DPOT_CONTACT", artifact("object_type", vec![("object", s("contact")), ("fields", Value::List(vec![field("address")]))])),
+            ("p::DBWF_ADD", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("address", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("p::DPOT_CONTACT")), ("to", s("kept"))])]))]))])),
+            ("p::DBWF_RESOLVE", artifact("workflow", vec![("ingress", s("p::DBTI_RESOLVE")), ("intent", map(vec![("operation", s("resolve")),
+                ("inputs", map(vec![("contact", txt())])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPOT_CONTACT")]))]))])),
+            ("p::DBTI_RESOLVE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
+                ("contract", s("p::DBSC_ADDRESS")), ("authorized_by", map(vec![("constitution", s("p::DPCN_P")), ("requirement", s("R1"))])),
+                ("inputs", Value::List(vec![map(vec![("input", s("contact")), ("field", s("reference"))])]))]))])]))])),
+            ("p::DBTE_RESOLVE", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("record"))])]))])),
+            ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1")),
+                ("authorizes", map(vec![("operation", s("resolve")), ("on_request", s("address")), ("from", s("c"))]))])]))])),
+            ("p::DBSC_ADDRESS", artifact("service_contract", vec![("service", s("address")), ("delivery", s("interactive")), ("reply_within", Value::Int(30)),
+                ("replies", Value::List(vec![map(vec![("outcome", s("found_it")), ("gives", map(vec![("record", map(vec![("holds", s("mapping"))]))]))])]))])),
+            ("p::DBSC_QUEUED", artifact("service_contract", vec![("delivery", s("queued")), ("reply_within", Value::Int(30)), ("replies", Value::List(vec![]))])),
+            ("platform::PPLS_LISTENER", artifact("listener", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))])),
+        ], |w| map(vec![("debug_log", Value::Int(0)),
+            ("operations", Value::List(vec![op(w, "add", 1, 5, 0), op(w, "resolve", 2, 6, 12)])),
+            ("workflows", Value::List(vec![
+                map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("address")])), ("first", w("create_contact")), ("steps", Value::List(vec![
+                    map(vec![("step", w("create_contact")), ("contract", Value::Int(3)), ("inputs", Value::List(vec![map(vec![("input", w("address")), ("from", Value::Int(0)), ("field", w("address"))])])),
+                        ("on", Value::List(vec![end(w, "created", "added"), end(w, "duplicate", "refused"), end(w, "conflict", "refused")])), ("handler", state_handler(w, "create", 7))])])),
+                    ("classes", Value::List(vec![class(w, "added", "accepted"), class(w, "refused", "refused")]))]),
+                map(vec![("workflow", Value::Int(2)), ("inputs", Value::List(vec![w("contact")])), ("first", w("read_contact")), ("steps", Value::List(vec![
+                    map(vec![("step", w("read_contact")), ("contract", Value::Int(4)), ("inputs", Value::List(vec![])),
+                        ("on", Value::List(vec![end(w, "found", "found_it"), end(w, "not_found", "refused")])),
+                        ("handler", map(vec![("state", w("read")), ("record_type", Value::Int(7)), ("guard", Value::List(vec![])), ("erases", Value::List(vec![])),
+                            ("visible", Value::List(vec![w("address")])), ("at_most", Value::Int(0)), ("answers", Value::Int(0)), ("states", Value::List(vec![])), ("when_none", Value::Int(0))]))])])),
+                    ("classes", Value::List(vec![class(w, "found_it", "accepted"), class(w, "refused", "refused")]))]),
+            ]))]));
+
+        // the caller asks for the address in a step of its own run, and keeps nothing
+        let caller = hand_built(&[(1, "c::DBWF_NOTIFY"), (5, "c::DBTI_NOTIFY"), (6, "c::DBTE_NOTIFY")], &words, vec![
+            ("c::DBWF_NOTIFY", artifact("workflow", vec![("intent", map(vec![("operation", s("notify")), ("inputs", map(vec![("reference", txt())]))]))])),
+            ("c::DBTE_NOTIFY", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("record"))])]))])),
+        ], |w| map(vec![("debug_log", Value::Int(0)),
+            ("operations", Value::List(vec![op(w, "notify", 1, 5, 6)])),
+            ("workflows", Value::List(vec![
+                map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("reference")])), ("first", w("lookup")), ("steps", Value::List(vec![
+                    map(vec![("step", w("lookup")), ("contract", Value::Int(0)), ("inputs", Value::List(vec![map(vec![("input", w("reference")), ("from", Value::Int(0)), ("field", w("reference"))])])),
+                        ("on", Value::List(vec![end(w, "found_it", "notified"), end(w, "refused", "refused"), end(w, "no_reply", "unreached")])),
+                        ("handler", map(vec![("ask", s("p::DBSC_ADDRESS")), ("gives", Value::List(vec![w("record")]))]))])])),
+                    ("classes", Value::List(vec![class(w, "notified", "accepted"), class(w, "refused", "refused"), class(w, "unreached", "unavailable")]))]),
+            ]))]));
+
+        let evidence = data.join("evidence");
+        std::fs::create_dir_all(&evidence).unwrap();
+        activate(&provider, &data, &HashMap::new()).unwrap();
+        let host = Host::default();
+        let alone = Places { data: data.clone(), ask: None };
+        let added = run(&provider, &host, &alone, "add", "admin", &Map(vec![("address".into(), s(address))]), 1_000_000, &HashMap::new()).unwrap();
+        assert_eq!((added.outcome.as_str(), added.failure.as_deref()), ("added", None));
+        let contact = added.path[0].outputs.get("id").and_then(Value::as_str).unwrap().to_string();
+        let ask = |permits: Vec<(String, String)>| Places { data: data.clone(),
+            ask: Some(asker(vec![("p".to_string(), provider.clone())], data.clone(), evidence.clone(), 1_000_000, permits)) };
+        let permitted = ask(vec![("c".into(), "p::DBSC_ADDRESS".into())]);
+        let request = Map(vec![("reference".into(), s(&contact))]);
+
+        // the asking run takes the address into its step, and its public response leaves it out
+        let (asked, _) = serve(&caller, &host, &permitted, &evidence, "notify", "web", &request, 1_000_000, &HashMap::new()).unwrap();
+        assert_eq!((asked.outcome.as_str(), asked.failure.as_deref()), ("notified", None));
+        assert_eq!(asked.path[0].outputs.get("record").and_then(|r| r.str_at(&["address"])), Some(address));
+        assert!(asked.response.get("record").is_none(), "the reply's fields never reach the public response");
+
+        // nothing outside the provider's own records holds the address: no evidence record, no trail
+        let mut held = Vec::new();
+        for f in std::fs::read_dir(&evidence).unwrap().map(|e| e.unwrap().path()) {
+            if std::fs::read_to_string(&f).unwrap().contains(address) {
+                held.push(f.display().to_string());
+            }
+        }
+        let p_trail = records::RecordStore::open(data.join("p").join("records.json")).unwrap().log();
+        assert!(!render(&Value::List(p_trail)).contains(address), "the provider's trail keeps no reply field");
+        assert!(!data.join("c").exists() || !std::fs::read_to_string(data.join("c").join("records.json")).unwrap_or_default().contains(address));
+        assert!(held.is_empty(), "evidence holds the address: {held:?}");
+
+        // no asker, no permit, a queued contract: no reply; another member: the provider refuses it
+        let (lone, _) = serve(&caller, &host, &alone, &evidence, "notify", "web", &request, 1_000_000, &HashMap::new()).unwrap();
+        assert_eq!(lone.outcome, "unreached");
+        let (unpermitted, _) = serve(&caller, &host, &ask(vec![]), &evidence, "notify", "web", &request, 1_000_000, &HashMap::new()).unwrap();
+        assert_eq!(unpermitted.outcome, "unreached");
+        assert!(answer(&provider, &host, &alone, &evidence, 1_000_000, "p", "c", "p::DBSC_QUEUED", &request).is_err(), "nobody waits on a queued contract");
+        // a member no row of the provider's constitution authorizes gets no reply at all
+        assert!(answer(&provider, &host, &alone, &evidence, 1_000_000, "p", "x", "p::DBSC_ADDRESS", &request).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&data);
     }
 }

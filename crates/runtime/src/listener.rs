@@ -28,13 +28,15 @@
 //!   entry of its own. A member event path takes it like any event, and the subscriber's own
 //!   constitution authorizes the run.
 
-use crate::{command_path, holds, int, list, map, records, s, said, serve_with, Host, Places, Ran, Snapshot};
+use crate::{canonical_value, command_path, holds, int, list, map, records, s, said, serve_with, Asker, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
 use pgc_ri2_host::Component;
 use pgc_ri2_snapshot_format::{digest, Map, Value};
 use crate::{iso_of, ms_of};
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Instant;
 
 /// The event that starts a run, and the event path its ingress takes it through (design 3d
 /// §2.2).
@@ -107,7 +109,9 @@ pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, intent:
     } else if let Some(contract) = c.event.str_at(&["request"]) {
         // a relayed service request: the row names the contract and the member that asks
         let from = c.event.str_at(&["from"]).unwrap_or("");
-        (format!("{from}'s request under {contract}"), row.str_at(&["authorizes", "on_request"]) == Some(contract) && row.str_at(&["authorizes", "from"]) == Some(from))
+        // the row names the request by its contract's service word, as a row names an event by its word
+        let service = snap.artifacts.get(contract).and_then(|a| a.str_at(&["declaration", "service"]));
+        (format!("{from}'s request under {contract}"), service.is_some() && row.str_at(&["authorizes", "on_request"]) == service && row.str_at(&["authorizes", "from"]) == Some(from))
     } else if let Some(contract) = c.event.str_at(&["reply_to"]).and(c.event.str_at(&["contract"])) {
         // a relayed reply: the row names the contract and the reply's outcome
         let outcome = c.event.str_at(&["outcome"]).unwrap_or("");
@@ -567,6 +571,55 @@ pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &s
 /// of its own, committed alone. It reads the manifest only from its sealed, accepted snapshot. An
 /// event the subscriber's trail holds already, by its `event_id`, it copies no more. Gives each
 /// event it copied, as the subscriber and the `event_id`.
+/// An interactive request (design 2a §7.4): the provider runs its service path for `contract` at
+/// once, for the member `from`, and the run gives its reply to the asking step alone. The provider's
+/// own constitution authorizes the run, as for a queued request. The run writes no reply entry, no
+/// request binding and no relay envelope, and its execution record keeps its outcome and never the
+/// reply's fields. Gives the outcome and only the fields the contract's reply for it gives, or
+/// nothing when the run stops or takes longer than `reply_within`.
+#[allow(clippy::too_many_arguments)]
+pub fn answer(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, ns: &str, from: &str, contract: &str, takes: &Map)
+    -> Result<Option<(String, Map)>, String> {
+    let declared = snap.artifacts.get(contract).ok_or_else(|| format!("the snapshot holds no {contract}"))?;
+    if declared.str_at(&["declaration", "delivery"]) != Some("interactive") {
+        return Err(format!("{contract} is queued, so no step may ask it and wait"));
+    }
+    let within = int(declared.at(&["declaration", "reply_within"]));
+    let l = listeners(snap, ns)?.into_iter().find(|l| l.kind == "service" && l.path.str_at(&["contract"]) == Some(contract))
+        .ok_or_else(|| format!("no service path of {ns} takes {contract}"))?;
+    let asked = map(vec![("contract", s(contract)), ("from", s(from)), ("takes", Value::Map(takes.clone()))]);
+    let id = digest(&canonical_value(&asked).map_err(|r| r.0)?);
+    let ev = map(vec![("event_id", s(&id)), ("from", s(from)), ("interactive", Value::Bool(true)), ("request", s(contract)), ("takes", Value::Map(takes.clone()))]);
+    let request = inputs_of(&l.path, &ev)?;
+    let cause = Cause { event: ev, path: l.path.clone() };
+    let started = Instant::now();
+    let (ran, _) = serve_with(snap, host, places_at, evidence, &l.public, from, &request, fuel, &HashMap::new(), Some(&cause), None, None)?;
+    if ran.failure.is_some() || started.elapsed().as_secs() as i64 >= within {
+        return Ok(None);
+    }
+    let gives: Vec<String> = declared.at(&["declaration", "replies"]).map(Value::list).unwrap_or(&[]).iter()
+        .find(|r| r.str_at(&["outcome"]) == Some(ran.outcome.as_str())).and_then(|r| r.get("gives")).and_then(Value::as_map)
+        .map(|m| m.0.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
+    Ok(Some((ran.outcome.clone(), Map(ran.response.0.iter().filter(|(k, _)| gives.contains(k)).cloned().collect()))))
+}
+
+/// The platform's asker for one host (design 2a §7.4): it lets a caller ask a provider's
+/// interactive service only when a permit names the caller and the contract, as the federation
+/// manifest's `requests` do, and runs the provider's service path with [`answer`]. Any other ask,
+/// and any ask whose provider stops, gets no reply.
+pub fn asker(providers: Vec<(String, Snapshot)>, data: PathBuf, evidence: PathBuf, fuel: u64, permits: Vec<(String, String)>) -> Asker {
+    let providers = Rc::new(providers);
+    Rc::new(move |caller: &str, contract: &str, takes: &Map| {
+        if !permits.iter().any(|(c, k)| c == caller && k == contract) {
+            return None;
+        }
+        let ns = contract.split("::").next().unwrap_or("");
+        let (_, snap) = providers.iter().find(|(n, _)| n == ns)?;
+        let places = Places { data: data.clone(), ask: None };
+        answer(snap, &Host::default(), &places, &evidence, fuel, ns, caller, contract, takes).ok().flatten()
+    })
+}
+
 /// A relayed reply with the record its request was about, which the caller's own trail keeps in the
 /// request's entry. The record never left the caller's store.
 pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {

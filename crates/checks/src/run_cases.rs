@@ -180,7 +180,7 @@ fn go() -> Result<bool, String> {
         stand_in_secret(&state, &domain)?;
         // readiness establishes each record type in the empty store, as a release does
         activate(&snap, &state, &HashMap::new())?;
-        let places = Places { data: state.clone() };
+        let places = Places { data: state.clone(), ask: None };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -447,7 +447,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     stand_in_secret(&state, domain)?;
     activate(snap, &state, &HashMap::new())?;
-    let places = Places { data: state.clone() };
+    let places = Places { data: state.clone(), ask: None };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);

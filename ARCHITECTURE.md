@@ -217,6 +217,12 @@ catch it.
   the caller's listener takes it through a `reply` path, with the record the request was about as
   its input. A reply path's join holds that record to the waiting state, so a late reply changes
   nothing;
+- **the interactive request:** a workflow step that names `ask` calls another member's interactive
+  service at once, through the `Asker` its `Places` holds. `asker` lets a caller ask only what a
+  permit names, and `answer` runs the provider's service path under the provider's own
+  constitution. The step ends in the reply's outcome, or in `no_reply` when no asker, permit or
+  timely reply exists. The reply's fields reach the later steps of the run, and never the public
+  response, the trail or the evidence (D123);
 - **the web interface:** one server for every domain release it is given, on this host only (D122).
   It changes no store: it refuses to start on a store that activation has not brought in line with
   its release (decision 7). It routes each request to the domain whose operation it names.

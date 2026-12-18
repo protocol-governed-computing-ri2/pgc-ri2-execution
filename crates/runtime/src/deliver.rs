@@ -53,7 +53,7 @@ fn go() -> Result<i32, String> {
     let [snapshot, domain] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    let places = Places { data: flag("data")?.into() };
+    let places = Places { data: flag("data")?.into(), ask: None };
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     let host = Host::default();

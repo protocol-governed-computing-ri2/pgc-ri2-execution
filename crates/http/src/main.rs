@@ -100,7 +100,7 @@ fn go() -> Result<(), String> {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
-    let places = Places { data: flag("data")?.into() };
+    let places = Places { data: flag("data")?.into(), ask: None };
     let mut domains = Vec::new();
     for dir in &plain {
         let snap = Snapshot::open_complete(&PathBuf::from(dir))?;

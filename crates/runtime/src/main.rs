@@ -43,7 +43,7 @@ fn go() -> Result<i32, String> {
     if let Some(k) = flags.keys().find(|k| !["caller", "data", "evidence", "fuel", "request"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run. {USAGE}"));
     }
-    let places = Places { data: flag("data")?.into() };
+    let places = Places { data: flag("data")?.into(), ask: None };
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     for id in reconcile(&snap, &places.data)? {
         println!("reconciled intent {id}");
