@@ -36,6 +36,9 @@ pub enum Mode {
     Answers,
     /// It takes each connection and never answers, so every call times out.
     Silent,
+    /// It answers every command, and takes each message it is sent, then breaks off before it
+    /// acknowledges it, so a send is uncertain though the message went (SF-04).
+    LosesAck,
 }
 
 pub struct StandIn {
@@ -66,7 +69,7 @@ impl StandIn {
                             while matches!(c.read(&mut sink), Ok(n) if n > 0) {}
                             return;
                         }
-                        let _ = if imap_side { serve_imap(conn, &mailbox) } else { serve_smtp(conn, &mailbox) };
+                        let _ = if imap_side { serve_imap(conn, &mailbox) } else { serve_smtp(conn, &mailbox, mode) };
                     });
                 }
             });
@@ -256,7 +259,7 @@ fn header_fields(raw: &[u8]) -> Vec<u8> {
     out.into_bytes()
 }
 
-fn serve_smtp(conn: TcpStream, mailbox: &Arc<Mutex<Mailbox>>) -> std::io::Result<()> {
+fn serve_smtp(conn: TcpStream, mailbox: &Arc<Mutex<Mailbox>>, mode: Mode) -> std::io::Result<()> {
     let mut w = conn.try_clone()?;
     let mut r = BufReader::new(conn);
     w.write_all(b"220 stand-in ready\r\n")?;
@@ -294,6 +297,9 @@ fn serve_smtp(conn: TcpStream, mailbox: &Arc<Mutex<Mailbox>>) -> std::io::Result
             let mut m = mailbox.lock().expect("the stand-in's mailbox");
             let uid = m.sent.len() as u64 + 1;
             m.sent.push(Stored { uid, raw, seen: true, flagged: false });
+            if mode == Mode::LosesAck {
+                return Ok(());
+            }
             w.write_all(b"250 queued\r\n")?;
         } else if upper == "QUIT" {
             w.write_all(b"221 bye\r\n")?;

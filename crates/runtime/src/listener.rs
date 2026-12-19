@@ -368,6 +368,9 @@ pub(crate) fn entered_at(log: &[Value], kind: &str, id: &str) -> Option<String> 
 /// record stands in the state it entered at the time the event names. Each reads the store as it
 /// stands at delivery.
 pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value], l: &Listener, ev: &Value) -> Result<bool, String> {
+    if l.kind == "reply" && !answers_pending(log, ev) {
+        return Ok(false);
+    }
     if l.deadline {
         let kind = object_of(snap, l.path.str_at(&["record"]).unwrap_or("")).ok_or("the deadline path names no record type the snapshot holds")?;
         let id = ev.str_at(&["record"]).unwrap_or("");
@@ -388,6 +391,22 @@ pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value]
     let id = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
         .and_then(|c| c.str_at(&["record"])).ok_or_else(|| format!("{event} carries no {carried}"))?;
     Ok(store.state_of(kind, id).is_some_and(|st| states.contains(&st.as_str())))
+}
+
+/// True when a relayed reply answers the request the caller waits on (decision 4): it comes from the
+/// provider its contract names, and it replies to the latest request this trail made about the same
+/// record under that contract. A reply to an earlier attempt, after a retry asked again, changes
+/// nothing.
+pub(crate) fn answers_pending(log: &[Value], ev: &Value) -> bool {
+    let contract = ev.str_at(&["contract"]).unwrap_or("");
+    if ev.str_at(&["from"]) != contract.split("::").next() {
+        return false;
+    }
+    let record = ev.str_at(&["about", "record"]);
+    let latest = log.iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).to_vec())
+        .filter(|r| r.str_at(&["contract"]) == Some(contract) && r.str_at(&["about", "record"]) == record)
+        .last().and_then(|r| r.str_at(&["request_id"]).map(String::from));
+    latest.is_some() && latest.as_deref() == ev.str_at(&["reply_to"])
 }
 
 /// A time event: a record of `record_type` has stood in `state` for `after` seconds since
@@ -492,7 +511,17 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let (log, part) = (store.log(), store.listener());
         let before = list_of(&part, "deliveries").len();
         let Some((l, ev, d)) = next_delivery(snap, &ls, &log, &part, partitions, attempts)? else { break };
-        let ev = if l.kind == "reply" { with_about(&log, ev)? } else { ev };
+        // a reply that names no request this trail made is forged: the listener settles it and runs nothing
+        let ev = match (l.kind == "reply").then(|| with_about(&log, ev.clone())) {
+            None => ev,
+            Some(Ok(e)) => e,
+            Some(Err(_)) => {
+                let mut store = store;
+                settle(&mut store, &d, "not_taken", "");
+                store.commit()?;
+                continue;
+            }
+        };
         if !takes(snap, &store, &log, l, &ev)? {
             let mut store = store;
             settle(&mut store, &d, "not_taken", "");
@@ -777,4 +806,30 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn requested(id: &str, record: &str) -> Value {
+        map(vec![("requested", Value::List(vec![map(vec![("about", map(vec![("record", s(record)), ("state", s("contact"))])),
+            ("contract", s("p::DBSC_NOTICE")), ("request_id", s(id))])]))])
+    }
+
+    fn reply(from: &str, to: &str, record: &str) -> Value {
+        map(vec![("about", map(vec![("record", s(record)), ("state", s("contact"))])), ("contract", s("p::DBSC_NOTICE")), ("from", s(from)), ("reply_to", s(to))])
+    }
+
+    /// The caller takes a reply only from the contract's provider, and only to its latest request
+    /// about the record (decision 4, SF-16, SF-18).
+    #[test]
+    fn only_the_provider_s_reply_to_the_latest_request_is_taken() {
+        let log = vec![requested("first", "1"), requested("other", "2"), requested("retry", "1")];
+        assert!(answers_pending(&log, &reply("p", "retry", "1")), "the reply to the retry is taken");
+        assert!(!answers_pending(&log, &reply("p", "first", "1")), "the earlier attempt's late reply is not");
+        assert!(!answers_pending(&log, &reply("q", "retry", "1")), "another member's reply is not");
+        assert!(!answers_pending(&log, &reply("p", "forged", "1")), "a reply to no request is not");
+        assert!(answers_pending(&log, &reply("p", "other", "2")), "each record keeps its own latest request");
+    }
 }

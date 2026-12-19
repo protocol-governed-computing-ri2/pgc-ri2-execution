@@ -199,16 +199,17 @@ pub fn stand_in(given: &Value) -> Result<(pgc_ri2_mail::standin::StandIn, Accoun
         flagged: flag(m, "flagged"),
     }).collect();
     let mailbox = Box_ { address: STAND_IN_ADDRESS.into(), password: STAND_IN_PASSWORD.into(), inbox, sent: vec![] };
-    let s = StandIn::start(mailbox, Mode::Answers).map_err(|e| format!("the stand-in did not start: {e}"))?;
+    let mode = if given.str_at(&["server"]) == Some("loses_ack") { Mode::LosesAck } else { Mode::Answers };
+    let s = StandIn::start(mailbox, mode).map_err(|e| format!("the stand-in did not start: {e}"))?;
     let mut account = s.account("Owner");
     match given.str_at(&["server"]).unwrap_or("answers") {
-        "answers" => {}
+        "answers" | "loses_ack" => {}
         "closed" => {
             account.imap = "127.0.0.1:1".into();
             account.smtp = "127.0.0.1:1".into();
         }
         "rejects" => account.password = "not-the-password".into(),
-        other => return Err(format!("a stand-in server answers, is closed or rejects, not {other:?}")),
+        other => return Err(format!("a stand-in server answers, loses each acknowledgement, is closed or rejects, not {other:?}")),
     }
     Ok((s, account))
 }

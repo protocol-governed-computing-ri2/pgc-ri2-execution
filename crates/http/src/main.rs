@@ -180,6 +180,11 @@ fn own(edge: &Edge, method: &str, head: &str) -> bool {
 }
 
 /// The signed-in name, from the browser's cookie.
+/// True when a name is a domain's: one this server serves.
+fn is_member(edge: &Edge, name: &str) -> bool {
+    edge.domains.iter().filter_map(namespace_of).any(|ns| ns == name)
+}
+
 fn who(head: &str) -> String {
     header(head, "cookie").and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("who=").map(decode))).unwrap_or_default()
 }
@@ -188,8 +193,13 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let (method, target, head, body) = read_request(&mut stream)?;
     let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
     let name = who(&head);
+    let given = (method == "POST" && path == "/signin").then(|| form(&body).into_iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim().to_string()).unwrap_or_default());
     let answer = if !own(edge, &method, &head) {
         page("403 Forbidden", "Not allowed", "<p>This server answers only its own pages.</p>")
+    } else if let Some(member) = [Some(name.as_str()), given.as_deref()].into_iter().flatten().find(|n| is_member(edge, n)).filter(|_| path != "/signout") {
+        // a member's name is the platform's to give, to a request it relays; no person signs in with it (SF-11)
+        page("403 Forbidden", "Not allowed", &format!("<p><em>{}</em> names a domain. A person signs in with their own name, and only the platform acts for a domain.</p>\
+            <form method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(member)))
     } else {
         match (method.as_str(), path) {
             ("POST", "/signin") => {

@@ -931,6 +931,18 @@ pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
 }
 
 /// End a run with a closure failure: the step it stopped at, and why (EN-9).
+/// A conformance case's stop point (SF-02, SF-03, SF-19). With `PGC_STOP_AT=<point>@<operation>`,
+/// the process exits at once when a run of that operation reaches the point, as a crash would:
+/// `before_effect`, before the step's side effect and its intent; `after_effect`, after the
+/// side effect's receipt and before the commit; `after_commit`, after the commit and before the
+/// execution record and any delivery. Only the conformance cases set it.
+fn stop_point(point: &str, public: &str) {
+    if std::env::var("PGC_STOP_AT").is_ok_and(|v| v == format!("{point}@{public}")) {
+        eprintln!("stopped at {point} of {public}");
+        std::process::exit(86);
+    }
+}
+
 fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
     if let Some(mut step) = step {
         step.stopped = Some(why.clone());
@@ -1663,6 +1675,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     let stale = places_at.data.join(&ns).join("views.stale");
     match sc.store.commit_then(|committed| write_views(snap, &ns, committed, &places_at.data)) {
         Ok((true, refused)) => {
+            stop_point("after_commit", public);
             if wrote && refused.is_some() {
                 let _ = std::fs::write(&stale, b"");
             } else if wrote {
@@ -2195,7 +2208,10 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                             if let Target::File(p) = &effects.target {
                                 std::fs::create_dir_all(p.parent().unwrap()).map_err(|e| e.to_string())?;
                             }
-                            host.run_effect(&module_now, &request_bytes, fuel, &effects)
+                            stop_point("before_effect", public);
+                            let done = host.run_effect(&module_now, &request_bytes, fuel, &effects);
+                            stop_point("after_effect", public);
+                            done
                         }
                         Some(KEYED_HASH) => {
                             let path = secret_path(&places_at.data, &ns);
