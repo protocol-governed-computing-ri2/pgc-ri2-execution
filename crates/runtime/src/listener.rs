@@ -645,6 +645,34 @@ pub fn asker(providers: Vec<(String, Snapshot)>, data: PathBuf, evidence: PathBu
     })
 }
 
+/// The asker a sealed federation manifest feeds (design 2a §7.4). It reads the manifest only from
+/// its sealed, accepted snapshot, and refuses a caller whose seal the manifest does not pin, so only
+/// the pinned release of a member may ask. It opens each provider a permit names from the manifest's
+/// own store, by the seal the manifest pins, and lets [`asker`] admit only the manifest's `requests`.
+pub fn federated(manifest: &Path, callers: &[&Snapshot], data: &Path, evidence: &Path, fuel: u64) -> Result<Asker, String> {
+    use pgc_ri2_snapshot_format::{accept, names};
+    accept::check(manifest)?;
+    let decl = accept::artifacts(manifest)?.into_iter().map(|(_, a)| a)
+        .find(|a| a.str_at(&["envelope", "kind"]) == Some("federation_manifest"))
+        .and_then(|a| a.get("declaration").cloned()).ok_or("the snapshot holds no federation manifest")?;
+    let (_, _, store) = names::placed(manifest)?;
+    let members: Vec<(String, String)> = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter()
+        .map(|m| (m.str_at(&["domain"]).unwrap_or("").to_string(), m.str_at(&["seal"]).unwrap_or("").to_string())).collect();
+    for snap in callers {
+        if !members.iter().any(|(_, seal)| *seal == snap.identity) {
+            return Err(format!("the federation manifest pins no member whose seal is {}", snap.identity));
+        }
+    }
+    let permits: Vec<(String, String)> = decl.at(&["requests"]).map(Value::list).unwrap_or(&[]).iter()
+        .map(|r| (r.str_at(&["caller"]).unwrap_or("").to_string(), r.str_at(&["contract"]).unwrap_or("").to_string())).collect();
+    let mut providers = Vec::new();
+    for ns in permits.iter().map(|(_, k)| k.split("::").next().unwrap_or("").to_string()).collect::<BTreeSet<_>>() {
+        let (_, seal) = members.iter().find(|(d, _)| *d == ns).ok_or_else(|| format!("the manifest permits a request of {ns}, which is no member"))?;
+        providers.push((ns, Snapshot::open_complete(&names::locate(&store, seal)?)?));
+    }
+    Ok(asker(providers, data.to_path_buf(), evidence.to_path_buf(), fuel, permits))
+}
+
 /// A relayed reply with the record its request was about, which the caller's own trail keeps in the
 /// request's entry. The record never left the caller's store.
 pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {

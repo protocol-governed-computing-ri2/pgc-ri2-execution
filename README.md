@@ -42,6 +42,11 @@ $X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --
 $X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
 
+`run`, `deliver` and `serve` also take `--federation <manifest snapshot>`. The runtime builds the
+asker from that sealed manifest. It refuses a caller release the manifest does not pin, and opens
+each provider from the manifest's own store by its seal. Without `--federation`, every ask step ends
+in `no_reply`.
+
 Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a
 signed manifest only when the operator's signature holds under that key (`SPECIFICATION.md` §5 in
 `pgc-ri2-snapshot`).

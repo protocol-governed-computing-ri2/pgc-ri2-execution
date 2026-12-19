@@ -50,7 +50,7 @@ pub mod listener;
 pub mod outside;
 pub mod records;
 
-pub use listener::{answer, asker, deliver, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
+pub use listener::{answer, asker, deliver, federated, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};

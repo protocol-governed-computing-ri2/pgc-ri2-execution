@@ -1,5 +1,5 @@
-//! `serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>]`: the system's web
-//! interface for people, over HTTP (C7-1).
+//! `serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--federation <manifest snapshot>]`:
+//! the system's web interface for people, over HTTP (C7-1).
 //!
 //! **One server, one front door, separate domains.** The server takes the sealed release of each
 //! domain it serves. Each domain keeps its own snapshot, store and authority; the server only routes
@@ -22,6 +22,10 @@
 //! - **A domain's views,** the files the platform writes beside its store, open read-only to a name
 //!   that may list the domain's records.
 //!
+//! **A federation lets one domain ask another.** With `--federation`, the server serves only the
+//! releases the sealed manifest pins, and an ask step reaches each interactive service the manifest
+//! permits. With no manifest every ask step ends in `no_reply`.
+//!
 //! The runtime judges every request: the page only offers what the declarations allow. The server
 //! listens on 127.0.0.1 only (`reach: this_host_only`), answers only a request whose `Host` names
 //! it, and takes a post only when its `Origin`, if any, is this server. The page loads nothing from
@@ -33,13 +37,13 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{readiness, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{federated, readiness, reconcile, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::Value;
 
 #[path = "../../checks/src/json.rs"]
 mod json;
 
-const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>]";
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--federation <manifest snapshot>]";
 
 struct Edge {
     port: u16,
@@ -96,11 +100,11 @@ fn go() -> Result<(), String> {
         return Err(USAGE.into());
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
-    let places = Places { data: flag("data")?.into(), ask: None };
+    let mut places = Places { data: flag("data")?.into(), ask: None };
     let mut domains = Vec::new();
     for dir in &plain {
         let snap = Snapshot::open_complete(&PathBuf::from(dir))?;
@@ -117,7 +121,12 @@ fn go() -> Result<(), String> {
         println!("serving snapshot {}", snap.identity);
         domains.push(snap);
     }
-    let edge = Edge { port, domains, host: Host::default(), places, evidence: flag("evidence")?.into(), fuel: flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))? };
+    let (evidence, fuel): (PathBuf, u64) = (flag("evidence")?.into(), flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?);
+    if let Some(m) = flags.get("federation") {
+        places.ask = Some(federated(&PathBuf::from(m), &domains.iter().collect::<Vec<_>>(), &places.data, &evidence, fuel)?);
+        println!("asking under the federation manifest {m}");
+    }
+    let edge = Edge { port, domains, host: Host::default(), places, evidence, fuel };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
     for stream in listener.incoming().flatten() {

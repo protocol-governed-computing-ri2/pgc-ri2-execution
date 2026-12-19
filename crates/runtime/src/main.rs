@@ -1,15 +1,17 @@
-//! `run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [<input>=<value>...]`:
+//! `run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]`:
 //! reconcile any intent without a receipt, run one request, and print what it gave, and each
 //! delivery the platform scheduler made after it. `--request` names the request's identity: a retry
-//! under it returns the committed outcome, and other input under it is refused.
+//! under it returns the committed outcome, and other input under it is refused. `--federation` names
+//! the sealed manifest that pins the snapshot: an ask step then reaches each interactive service the
+//! manifest permits, and with no manifest every ask step ends in `no_reply`.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{reconcile, serve_identified, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{federated, reconcile, serve_identified, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [<input>=<value>...]";
+const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]";
 
 fn main() {
     std::process::exit(match go() {
@@ -40,11 +42,14 @@ fn go() -> Result<i32, String> {
     let [snapshot, operation] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    if let Some(k) = flags.keys().find(|k| !["caller", "data", "evidence", "fuel", "request"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["caller", "data", "evidence", "fuel", "request", "federation"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run. {USAGE}"));
     }
-    let places = Places { data: flag("data")?.into(), ask: None };
+    let mut places = Places { data: flag("data")?.into(), ask: None };
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
+    if let Some(m) = flags.get("federation") {
+        places.ask = Some(federated(&PathBuf::from(m), &[&snap], &places.data, &PathBuf::from(flag("evidence")?), fuel)?);
+    }
     for id in reconcile(&snap, &places.data)? {
         println!("reconciled intent {id}");
     }
