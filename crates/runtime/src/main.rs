@@ -6,7 +6,7 @@
 //! manifest permits, and with no manifest every ask step ends in `no_reply`.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{federated, reconcile, serve_identified, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{federated, recover, serve_identified, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -50,8 +50,8 @@ fn go() -> Result<i32, String> {
     if let Some(m) = flags.get("federation") {
         places.ask = Some(federated(&PathBuf::from(m), &[&snap], &places.data, &PathBuf::from(flag("evidence")?), fuel)?);
     }
-    for id in reconcile(&snap, &places.data)? {
-        println!("reconciled intent {id}");
+    for line in recover(&snap, &places.data, &PathBuf::from(flag("evidence")?))? {
+        println!("{line}");
     }
     let ((ran, record), delivered) = serve_identified(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &flag("caller")?, &request, fuel, &HashMap::new(),
         flags.get("request").map(String::as_str))?;

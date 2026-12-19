@@ -5,16 +5,17 @@
 //! answer is `{"outcome": ..., "outputs": {...}}`: `answered` with the outputs, or a failure word with
 //! none.
 //!
-//! **An entry** is `{"entry": {"asks": "mark" | "send", "request": {...}}, "intent": <id>}`, from
-//! `PBCS_MUTATE_EXTERNAL`. It gives the status the host's `target_append` gives: 0 changed, 1
+//! **An entry** is `{"entry": {"asks": "mark" | "send", "request": {...}}, "intent": <id>, "key": <key>}`,
+//! from `PBCS_MUTATE_EXTERNAL`. It gives the status the host's `target_append` gives: 0 changed, 1
 //! refused, 2 unknown, 3 unchanged.
 //!
-//! A sent message carries the message id `<pgc-<intent>-<digest>@pgc-ri2.local>`, where the digest
-//! is the entry's, so the runtime can look for it in the sent folder when it reconciles the intent.
+//! A sent message carries the message id `<pgc-<key>@pgc-ri2.local>`, from the first 32 characters of
+//! the entry's key (D131). The mailbox sends nothing when its sent folder already holds that id, and
+//! the runtime looks for it there when it reconciles an intent.
 
 use pgc_ri2_host::Outside;
 use pgc_ri2_mail::{Account, Failure, Flag, MailServer, Message, Summary};
-use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Value};
+use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
 use std::path::Path;
 
 /// One page holds this many messages.
@@ -99,10 +100,9 @@ fn mark_of(request: &Value) -> Option<(Flag, bool)> {
     }
 }
 
-/// The message id a send carries.
-pub fn message_id(entry: &Value, intent: i64) -> Result<String, String> {
-    let d = digest(&canonical_value(entry).map_err(|r| r.0)?);
-    Ok(format!("<pgc-{intent}-{}@pgc-ri2.local>", &d[..16]))
+/// The message id a send under `key` carries.
+pub fn message_id(key: &str) -> String {
+    format!("<pgc-{}@pgc-ri2.local>", &key[..key.len().min(32)])
 }
 
 impl Outside for Mailbox {
@@ -133,7 +133,7 @@ impl Outside for Mailbox {
 
     fn mutate(&mut self, line: &[u8]) -> u32 {
         let Ok(v) = from_canonical(line) else { return 1 };
-        let (Some(entry), Some(Value::Int(intent))) = (v.get("entry"), v.get("intent")) else { return 1 };
+        let (Some(entry), Some(key)) = (v.get("entry"), v.str_at(&["key"])) else { return 1 };
         let request = entry.get("request").cloned().unwrap_or(map(vec![]));
         let status = |r: Result<bool, Failure>| match r {
             Ok(true) => 0,
@@ -148,9 +148,17 @@ impl Outside for Mailbox {
             },
             Some("send") => {
                 let to: Vec<String> = field(&request, "to").split(',').map(|a| a.trim().to_string()).filter(|a| !a.is_empty()).collect();
-                let Ok(id) = message_id(entry, *intent) else { return 1 };
+                let id = message_id(key);
                 if to.is_empty() {
                     return 1;
+                }
+                // a send whose key the sent folder already holds went out before a stop (SF-03). A
+                // lost answer says nothing, so it gives unknown; any other failure lets the send
+                // itself say what the server refuses
+                match self.server.sent_holds(&id) {
+                    Ok(true) => return 3,
+                    Err(Failure::Uncertain(_)) => return 2,
+                    _ => {}
                 }
                 status(self.server.send(&to, field(&request, "subject"), request.str_at(&["text"]).unwrap_or(""), &id).map(|_| true))
             }
@@ -160,19 +168,14 @@ impl Outside for Mailbox {
 }
 
 /// Whether the mailbox holds what an open intent asked for: `Some(true)` when it does,
-/// `Some(false)` when it does not, and `None` when the server cannot say now.
-pub fn holds(mailbox: &Mailbox, entry: &Value, intent: i64) -> Option<bool> {
-    let request = entry.get("request").cloned().unwrap_or(map(vec![]));
-    match entry.str_at(&["asks"]) {
-        Some("send") => mailbox.server.sent_holds(&message_id(entry, intent).ok()?).ok(),
-        Some("mark") => {
-            let (flag, set) = mark_of(&request)?;
-            match mailbox.server.has_flag(uid(&request)?, flag) {
-                Ok(has) => Some(has == set),
-                Err(Failure::NotFound) => Some(false),
-                Err(_) => None,
-            }
-        }
+/// `Some(false)` when it does not, and `None` when nobody can say now. The intent keeps only the
+/// entry's `asks` and key (SF-06). The sent folder answers for a send, by the key's message id. A mark
+/// repeats safely, and its intent keeps no message, so it stays open until its run asks again, and the
+/// mailbox then checks the flag itself.
+pub fn holds(mailbox: &Mailbox, asks: Option<&str>, key: &str) -> Option<bool> {
+    match asks {
+        Some("send") => mailbox.server.sent_holds(&message_id(key)).ok(),
+        Some("mark") => None,
         _ => Some(false),
     }
 }

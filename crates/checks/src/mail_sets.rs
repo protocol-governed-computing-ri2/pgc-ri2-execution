@@ -33,7 +33,8 @@ pub fn run(a: &Args, host: &Host, component: &Component, platform: &Component, p
             let log = dir.join("intents_and_receipts");
             let mailbox = Mailbox { server: MailServer::new(account) };
             let effects = Effects { platform: platform.clone(), serves: serves.to_string(), log: log.clone(),
-                                    target: Target::Outside(Rc::new(RefCell::new(mailbox))), target_refuses: false };
+                                    target: Target::Outside(Rc::new(RefCell::new(mailbox))), target_refuses: false,
+                                    key: pgc_ri2_snapshot_format::digest(name.as_bytes()), handed: Default::default() };
             let ran = host.run_effect(component, request, a.fuel, &effects);
             let written = read_file(&log).unwrap_or_default();
             let _ = std::fs::remove_dir_all(&dir);

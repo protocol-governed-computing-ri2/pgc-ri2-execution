@@ -37,7 +37,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{federated, readiness, reconcile, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{federated, readiness, recover, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::Value;
 
 #[path = "../../checks/src/json.rs"]
@@ -115,8 +115,8 @@ fn go() -> Result<(), String> {
                     snap.identity, places.data.display(), r.revision));
             }
         }
-        for id in reconcile(&snap, &places.data)? {
-            println!("reconciled intent {id}");
+        for line in recover(&snap, &places.data, &PathBuf::from(flag("evidence")?))? {
+            println!("{line}");
         }
         println!("serving snapshot {}", snap.identity);
         domains.push(snap);

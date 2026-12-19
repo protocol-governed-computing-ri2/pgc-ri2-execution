@@ -17,7 +17,7 @@
 //!   has settled the event drops the repeat by its delivery key, and a delivery record says so.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{clock_ms, deliver, deliver_again, federated, ms_of, raise_due, release, Places, Snapshot};
+use pgc_ri2_runtime::{clock_ms, deliver, deliver_again, federated, ms_of, raise_due, recover, release, Places, Snapshot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
@@ -60,6 +60,9 @@ fn go() -> Result<i32, String> {
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     if let Some(m) = flags.get("federation") {
         places.ask = Some(federated(&PathBuf::from(m), &[&snap], &places.data, &evidence, fuel)?);
+    }
+    for line in recover(&snap, &places.data, &evidence)? {
+        println!("{line}");
     }
     let host = Host::default();
     if let Some(id) = flags.get("again") {

@@ -403,7 +403,8 @@ fn check() -> Result<bool, String> {
             let once = |request: &[u8]| -> Result<(Run, (Vec<u8>, Vec<u8>)), String> {
                 let dir = scratch()?;
                 let place = dir.join("place");
-                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses };
+                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses,
+                    key: pgc_ri2_snapshot_format::digest(name.as_bytes()), handed: Default::default() };
                 let run = host.run_effect(&component, request, a.fuel, &effects);
                 let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&place).unwrap_or_default());
                 let _ = std::fs::remove_dir_all(&dir);

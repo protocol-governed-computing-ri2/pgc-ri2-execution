@@ -224,6 +224,11 @@ pub struct Ran {
     /// The public response: each output the egress declares, taken from the step that ended the
     /// run. Every client shows this and nothing else (H5).
     pub response: Map,
+    /// The run's effect key (D131), from its cause or request identity. A run that runs again after
+    /// a stop gives each side effect the key it had, so the platform's door replays its receipt.
+    pub effect_key: String,
+    /// The run's identity, once its commit holds (H10). Its execution record names it.
+    pub run: Option<String>,
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -366,9 +371,9 @@ impl Snapshot {
                     let finals = t.at(&["declaration", "lifecycle", "final"]).map(Value::list).unwrap_or(&[]);
                     let kept_in_field = t.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[])
                         .iter().any(|f| f.str_at(&["role"]) == Some("lifecycle"));
-                    match a.str_at(&["from"]) {
+                    match from_states(a).as_deref() {
                         None => "create",
-                        Some(from) if from == to => "update",
+                        Some([from]) if from == to => "update",
                         // a workflow that calls DELETE_RECORD on the type removes it, whatever field keeps its state (D104)
                         Some(_) if finals.iter().any(|f| f.as_str() == Some(to)) && (!kept_in_field || list(entry, "steps").iter()
                             .filter_map(|st| st.get("handler")).any(|h| self.name(int(h.get("state"))).ok() == Some("delete")
@@ -888,46 +893,65 @@ fn places(snap: &Snapshot, state: &Path) -> Result<Vec<(String, PathBuf)>, Strin
 }
 
 /// Write a receipt for every intent the log holds without one, and give the intents it reconciled.
+/// An intent keeps the entry's digest and key, and its `asks`, never the entry (D131, SF-06).
 ///
 /// - An entry for a local place is `mutated` when a place the plan writes to holds a line that
-///   carries the intent's id, and `not_mutated` otherwise.
+///   carries the intent's key, and `not_mutated` otherwise.
 /// - An entry for a mail server asks that mailbox: a send is `mutated` when the sent folder holds
-///   its message id, and a mark when the message has the state it asked for. When the mailbox cannot
-///   answer now, the intent stays open for the next start.
+///   the key's message id. A mark keeps no message in its intent, so it stays open until its run
+///   asks again. When the mailbox cannot answer now, the intent stays open for the next start.
 pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     let log = state.join("platform").join("intents_and_receipts");
     let lines: Vec<Value> = std::fs::read_to_string(&log).unwrap_or_default().lines()
         .map(|l| from_canonical(l.as_bytes()).map_err(|r| format!("{}: {}", log.display(), r.0))).collect::<Result<_, _>>()?;
     let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt")).map(|l| int(l.get("intent"))).collect();
     let all = places(snap, state)?;
-    let held: Vec<i64> = all.iter().filter(|(r, _)| r == "local_place").flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
-        .filter_map(|l| from_canonical(l.as_bytes()).ok()).map(|v| int(v.get("intent"))).collect();
+    let held: Vec<String> = all.iter().filter(|(r, _)| r == "local_place").flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+        .filter_map(|l| from_canonical(l.as_bytes()).ok()).filter_map(|v| v.str_at(&["key"]).map(String::from)).collect();
     let mailboxes: Vec<&PathBuf> = all.iter().filter(|(r, _)| r == "mail_server").map(|(_, p)| p).collect();
     let mut done = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let id = (i + 1) as i64;
         if l.str_at(&["record"]) == Some("intent") && !receipted.contains(&id) {
-            let entry = l.get("entry").cloned().unwrap_or(Value::Map(Map::default()));
-            let outcome = if entry.get("asks").is_some() {
+            let key = l.str_at(&["key"]).unwrap_or("").to_string();
+            let outcome = if let Some(asks) = l.str_at(&["asks"]) {
                 let [secrets] = mailboxes.as_slice() else { continue };
                 let Ok(mailbox) = outside::Mailbox::open(secrets) else { continue };
-                match outside::holds(&mailbox, &entry, id) {
+                match outside::holds(&mailbox, Some(asks), &key) {
                     Some(true) => "mutated",
                     Some(false) => "not_mutated",
                     None => continue,
                 }
-            } else if held.contains(&id) {
+            } else if held.contains(&key) {
                 "mutated"
             } else {
                 "not_mutated"
             };
-            let receipt = canonical(&map(vec![("intent", Value::Int(id)), ("outcome", s(outcome)), ("reconciled", Value::Bool(true)), ("record", s("receipt"))])).map_err(|r| r.0)?;
+            let receipt = canonical(&map(vec![("intent", Value::Int(id)), ("key", s(&key)), ("outcome", s(outcome)), ("reconciled", Value::Bool(true)), ("record", s("receipt"))])).map_err(|r| r.0)?;
             let mut f = std::fs::OpenOptions::new().append(true).open(&log).map_err(|e| e.to_string())?;
             f.write_all(&receipt).and_then(|_| f.write_all(b"\n")).map_err(|e| e.to_string())?;
             done.push(id);
         }
     }
     Ok(done)
+}
+
+/// What a process does when it starts, before any run (C6-2, SF-19): it reconciles every intent
+/// without a receipt, then publishes every execution record a commit owes. It gives one line for each.
+pub fn recover(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
+    let mut said: Vec<String> = reconcile(snap, state)?.into_iter().map(|id| format!("reconciled intent {id}")).collect();
+    said.extend(restore(snap, state, evidence)?.into_iter().map(|id| format!("restored execution record {id}")));
+    Ok(said)
+}
+
+/// The states an `affects` entry moves a record from: one word, or a list when the change leaves
+/// several states (D132). A create names none.
+fn from_states(a: &Value) -> Option<Vec<String>> {
+    match a.get("from") {
+        Some(Value::Str(f)) => Some(vec![f.clone()]),
+        Some(Value::List(l)) => Some(l.iter().filter_map(|f| f.as_str().map(String::from)).collect()),
+        _ => None,
+    }
 }
 
 /// End a run with a closure failure: the step it stopped at, and why (EN-9).
@@ -1665,6 +1689,13 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         sc.store.set_part("requests", bound);
     }
     let wrote = sc.store.staged();
+    // a run that writes carries its execution record's determinative part in the same commit, so a
+    // stop after the commit leaves a record that the next start publishes (SF-19)
+    if wrote && ran.failure.is_none() {
+        ran.run = Some(run_id.clone());
+        let owed = determinative(snap, &ran, caller, cause)?;
+        sc.store.set_part("owed", Map(vec![(run_id.clone(), owed)]));
+    }
     if wrote {
         if let Some(between) = BEFORE_COMMIT.with(|h| h.borrow_mut().take()) {
             between();
@@ -1685,6 +1716,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         Ok((false, _)) => return Ok((ran, true)),
         Err(e) => {
             drop(sc);
+            ran.run = None;
             ran = stop(ran, None, format!("the record store did not commit: {e}"));
         }
     }
@@ -1726,7 +1758,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         .and_then(|m| m.0.iter().find(|(_, d)| d.str_at(&["of"]) == snap.name(rt).ok()).map(|(k, _)| k.clone())));
     let id = named.and_then(|k| request.get(&k).and_then(Value::as_str).map(String::from));
     let from = intent.get("affects").map(Value::list).unwrap_or(&[]).iter()
-        .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(|a| a.str_at(&["from"])).map(String::from);
+        .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(from_states);
     // the platform writes the record's lifecycle field: the state the declared transition moves it to
     let to = intent.get("affects").map(Value::list).unwrap_or(&[]).iter()
         .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(|a| a.str_at(&["to"])).map(String::from);
@@ -1859,7 +1891,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
             if !guard_holds(&sc, &id, &record) {
                 return Ok(StateDone::Guarded);
             }
-            if from.as_ref().is_some_and(|f| sc.store.state_of(&kind, &id).is_some_and(|st| st != *f)) {
+            if from.as_ref().is_some_and(|f| sc.store.state_of(&kind, &id).is_some_and(|st| !f.contains(&st))) {
                 return Ok(gave("out_of_state", vec![]));
             }
             if verb == "delete" {
@@ -1917,9 +1949,21 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let interaction = map(vec![("caller", s(caller)), ("operation", s(public)), ("request", Value::Map(request.clone()))].into_iter()
         .chain(cause.map(|c| ("event", s(c.event.str_at(&["event_id"]).unwrap_or(""))))).collect());
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
+    // the run's effect key (D131). A run under a cause or a request identity runs again after a
+    // stop with the same key. A run with neither is new each time, so its key also counts the
+    // log's lines when it starts
+    let log_lines = || std::fs::read_to_string(places_at.data.join("platform").join("intents_and_receipts")).map(|t| t.lines().count()).unwrap_or(0);
+    let keyed: Vec<(&str, Value)> = match (cause, id) {
+        (Some(_), _) => vec![("interaction", s(&interaction_digest))],
+        (None, Some(id)) => vec![("identity", s(&digest(id.as_bytes()))), ("interaction", s(&interaction_digest))],
+        (None, None) => vec![("interaction", s(&interaction_digest)), ("lines", Value::Int(log_lines() as i64))],
+    };
+    let effect_key = digest(&canonical_value(&map(keyed)).map_err(|r| r.0)?);
+    let handed = Rc::new(std::cell::Cell::new(0u32));
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
-        request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default() };
+        request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
+        effect_key, run: None };
 
     // readiness, before anything runs: a domain that keeps records runs only on a store readiness
     // established (decision 3)
@@ -2203,6 +2247,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                                 log: places_at.data.join("platform").join("intents_and_receipts"),
                                 target,
                                 target_refuses: false,
+                                key: ran.effect_key.clone(),
+                                handed: handed.clone(),
                             };
                             std::fs::create_dir_all(places_at.data.join("platform")).map_err(|e| e.to_string())?;
                             if let Target::File(p) = &effects.target {
@@ -2359,6 +2405,18 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
         Err(e) => debug_line(snap, &places_at.data, &format!("{} run_end {public} error {e}", now_ms()))?,
     }
     let ran = ran?;
+    let determinative = determinative(snap, &ran, caller, cause)?;
+    let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
+    let id = publish(&places_at.data, evidence, &ns, determinative, vec![
+        ("occurred_at", s(&now_ms())),
+        ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
+    ])?;
+    Ok((ran, id))
+}
+
+/// The determinative part of a run's execution record. It holds no clock, so the commit can carry
+/// it as the record it owes (SF-19), and a restart publishes the same part.
+fn determinative(snap: &Snapshot, ran: &Ran, caller: &str, cause: Option<&Cause>) -> Result<Value, String> {
     let results = ran.rules.iter().map(|(rule, ok)| map(vec![("rule", s(rule)), ("result", s(if *ok { "holds" } else { "violated" })), ("violations", Value::List(Vec::new()))])).collect();
     let path = ran.path.iter().map(|p| {
         let mut m = vec![("step", s(&p.step)), ("contract", s(&p.contract)), ("outcome", s(&p.outcome)), ("continuation", s(&p.continuation))];
@@ -2389,40 +2447,45 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
     for (k, v) in &ran.request.0 {
         captured.push(s(&captured_input(k, v)?));
     }
+    Ok(map(vec![
+        ("record_type", s("execution")),
+        ("consequence", s(consequence)),
+        ("governing_ref", s(&snap.claimed)),
+        ("subject_ref", s(&ran.interaction_digest)),
+        ("input_ref", s(&input_ref)),
+        ("closure", Value::List(closure)),
+        ("rules_supplied", Value::List(ran.rules.iter().map(|(r, _)| s(r)).collect())),
+        ("results", Value::List(results)),
+        ("resulting_state", s(&resulting_state)),
+        ("captured_inputs", Value::List(captured)),
+        ("path", Value::List(path)),
+        // the path that started the run, and for an event or deadline path the event that started it
+        ("trigger", s(match cause { Some(c) if c.by_time() => "deadline", Some(_) => "event", None => "command" })),
+    ].into_iter()
+        .chain(cause.map(|c| ("cause", s(c.event.str_at(&["event_id"]).unwrap_or("")))))
+        // a run whose commit holds names its run identity, so a restart finds the record it owes
+        .chain(ran.run.as_ref().map(|r| ("run", s(r))))
+        // a retry under a bound request identity names the run whose outcome it returns
+        .chain(ran.replay_of.as_ref().map(|r| ("replay_of", s(r))))
+        .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect()))
+}
+
+/// Write one execution record into `evidence`, after the domain's chain head, and make it the head
+/// (D52). `observed` holds the record's observational readings beyond the fixed ones.
+fn publish(state: &Path, evidence: &Path, ns: &str, determinative: Value, observed: Vec<(&str, Value)>) -> Result<String, String> {
     // each execution record names the domain's record before it, so a removed record shows (D52).
     // The platform keeps the head of the chain beside the secrets, apart from the domain's places
-    let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
-    let head = chain_head(&places_at.data, &ns);
+    let head = chain_head(state, ns);
     // the domain's first record names none, and leaves the field out: a word such as `none` could be
     // a request's own value, which no record may hold
     let previous = std::fs::read_to_string(&head).map(|t| t.trim().to_string()).ok();
     let record = map(vec![
-        ("determinative", map(vec![
-            ("record_type", s("execution")),
-            ("consequence", s(consequence)),
-            ("governing_ref", s(&snap.claimed)),
-            ("subject_ref", s(&ran.interaction_digest)),
-            ("input_ref", s(&input_ref)),
-            ("closure", Value::List(closure)),
-            ("rules_supplied", Value::List(ran.rules.iter().map(|(r, _)| s(r)).collect())),
-            ("results", Value::List(results)),
-            ("resulting_state", s(&resulting_state)),
-            ("captured_inputs", Value::List(captured)),
-            ("path", Value::List(path)),
-            // the path that started the run, and for an event or deadline path the event that started it
-            ("trigger", s(match cause { Some(c) if c.by_time() => "deadline", Some(_) => "event", None => "command" })),
-        ].into_iter()
-            .chain(cause.map(|c| ("cause", s(c.event.str_at(&["event_id"]).unwrap_or("")))))
-            // a retry under a bound request identity names the run whose outcome it returns
-            .chain(ran.replay_of.as_ref().map(|r| ("replay_of", s(r))))
-            .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect())),
-        ("observational", map(vec![
-            ("occurred_at", s(&now_ms())),
-            ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
+        ("determinative", determinative),
+        ("observational", map(observed.into_iter().chain(vec![
             ("node", s("local")),
             ("recorder", s("runtime")),
             ("environment_readings", Value::List(vec![s(&evaluator())])),
-        ].into_iter().chain(previous.map(|p| ("previous", s(&p)))).collect())),
+        ]).chain(previous.map(|p| ("previous", s(&p)))).collect())),
     ]);
     let bytes = canonical(&record).map_err(|r| r.0)?;
     let id = digest(&bytes);
@@ -2431,13 +2494,69 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
     // the record is written, so it becomes the head of the domain's chain (D52)
     std::fs::create_dir_all(head.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&head, &id).map_err(|e| e.to_string())?;
-    Ok((ran, id))
+    Ok(id)
+}
+
+/// Publish each execution record a domain's last commit owes and its chain does not hold, and give
+/// their identities (SF-19). The commit of every run that writes carries its record's determinative
+/// part as the store's `owed` part. A process that stops after the commit leaves the record
+/// unpublished, so each start publishes it, marked `restored`, before any run. The chain holds the
+/// record when a walk back from its head meets the run's identity before any other run's.
+pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
+    let mut done = Vec::new();
+    for ns in namespaces_with_records(snap) {
+        let path = state.join(&ns).join("records.json");
+        if !path.exists() {
+            continue;
+        }
+        let owed = records::RecordStore::open(path)?.part("owed");
+        for (run, det) in owed.0.iter() {
+            if !chain_holds(state, evidence, &ns, run) {
+                done.push(publish(state, evidence, &ns, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
+            }
+        }
+    }
+    Ok(done)
+}
+
+/// Whether the domain's chain of execution records holds the record of `run`: walking back from the
+/// head, a record that names `run` comes before any record that names another run.
+fn chain_holds(state: &Path, evidence: &Path, ns: &str, run: &str) -> bool {
+    let mut at = std::fs::read_to_string(chain_head(state, ns)).map(|t| t.trim().to_string()).ok();
+    while let Some(id) = at {
+        let Ok(bytes) = std::fs::read(evidence.join(format!("{id}.json"))) else { return false };
+        let Ok(record) = from_canonical(&bytes) else { return false };
+        match record.str_at(&["determinative", "run"]) {
+            Some(r) => return r == run,
+            None => at = record.str_at(&["observational", "previous"]).map(String::from),
+        }
+    }
+    false
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
+
+    /// SF-19: the chain holds a run's record when, walking back from the head, it meets that run
+    /// before any other run. A record with no run, such as a read, never decides it.
+    #[test]
+    fn the_chain_holds_a_runs_record_until_another_run_comes_first() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-owed-{}", std::process::id()));
+        let evidence = state.join("evidence");
+        let det = |run: Option<&str>| map(vec![("record_type", s("execution"))].into_iter().chain(run.map(|r| ("run", s(r)))).collect());
+        assert!(!chain_holds(&state, &evidence, "d", "r1"), "an empty chain holds nothing");
+        publish(&state, &evidence, "d", det(Some("r1")), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", "r1"));
+        publish(&state, &evidence, "d", det(None), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", "r1"), "a read after the run leaves the run's record found");
+        assert!(!chain_holds(&state, &evidence, "d", "r2"), "a run the chain never recorded is owed");
+        publish(&state, &evidence, "d", det(Some("r2")), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", "r2"));
+        assert!(!chain_holds(&state, &evidence, "d", "r1"), "a later run comes first");
+        let _ = std::fs::remove_dir_all(&state);
+    }
 
     const WF: i64 = 1;
     /// Activation at the revision readiness reports, as an operator runs it.
@@ -2983,7 +3102,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default() }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None }
     }
 
     #[test]
