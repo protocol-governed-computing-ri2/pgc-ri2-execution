@@ -8,7 +8,7 @@ through a sealed snapshot's execution plan, and writes a record of every run. Ma
 here. [ARCHITECTURE.md](ARCHITECTURE.md) describes what this repository owns.
 
 > This repository holds no content. Component source lives beside its owner, in `pgc-ri2-platforms`
-> and `pgc-ri2-domains`, and every rule comes from the sealed snapshot.
+> and `pgc-ri2-conformance`, and every rule comes from the sealed snapshot.
 
 ```
 component.wasm → check-component → check record → generator writes the binding → construction seals it

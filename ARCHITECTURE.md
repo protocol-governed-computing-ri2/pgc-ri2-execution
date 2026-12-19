@@ -17,7 +17,7 @@ refusal and every run that stops.
 > names, and records what happened.
 
 **What this repo is not.** It holds no content: no rule, no workflow, no component source. Component
-source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-domains`. It never changes a
+source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-conformance`. It never changes a
 snapshot, and it reaches the world only through the platform's effect component.
 
 ## 2. Where it sits
