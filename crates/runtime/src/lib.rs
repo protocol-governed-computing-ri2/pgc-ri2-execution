@@ -50,7 +50,7 @@ pub mod listener;
 pub mod outside;
 pub mod records;
 
-pub use listener::{answer, asker, deliver, federated, deliver_again, raise_due, relay, relay_with, release, Cause, Delivery};
+pub use listener::{answer, asker, deliver, federated, deliver_again, inbox, manifest_of, outbox, raise_due, relay, relay_with, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
@@ -1183,6 +1183,13 @@ fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> R
         types.0.retain(|(k, _)| k != &name);
         calls.push((ns.to_string(), name, "retired".into()));
     }
+    // a store never goes back (SF-09): the release that last activated it lies on this release's chain,
+    // also for a domain that keeps no record type
+    if let Some(by) = store.part("release").get("activated_by").and_then(Value::as_str) {
+        if !chain.iter().any(|c| c == by) {
+            return Err(format!("activation refuses {ns}: release {by} activated its store, and snapshot {} does not succeed it", snap.identity));
+        }
+    }
     Ok(Activation { calls, types, migrations })
 }
 
@@ -1221,6 +1228,8 @@ pub struct Readiness {
     pub namespace: String,
     pub revision: i64,
     pub calls: Vec<(String, String, String)>,
+    /// True when another release, or none, activated the store, so activation moves it to this one.
+    pub moves: bool,
 }
 
 /// Readiness at a release (decision 7): for each namespace of the snapshot, what activation would do
@@ -1231,7 +1240,9 @@ pub fn readiness(snap: &Snapshot, state: &Path) -> Result<Vec<Readiness>, String
     for ns in namespaces_with_records(snap) {
         let store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
         let plan = plan_activation(snap, &ns, &store)?;
-        out.push(Readiness { namespace: ns, revision: store.sequence(), calls: plan.calls });
+        // a store the release has not activated yet moves to it, even when no record type changes
+        let moves = store.part("release").get("activated_by").and_then(Value::as_str) != Some(snap.identity.as_str());
+        out.push(Readiness { namespace: ns, revision: store.sequence(), calls: plan.calls, moves });
     }
     Ok(out)
 }
@@ -1264,6 +1275,11 @@ pub fn activate(snap: &Snapshot, state: &Path, expected: &HashMap<String, i64>) 
         }
         if plan.types != store.part("types") {
             store.set_part("types", plan.types);
+        }
+        // the store keeps the release that activated it, so no earlier release takes it back (SF-09)
+        let marker = Map(vec![("activated_by".to_string(), s(&snap.identity))]);
+        if store.part("release") != marker {
+            store.set_part("release", marker);
         }
         // the whole store keeps the release's rules before anything commits
         let scope = records::Scope::new(store, snap.record_types(&ns)?, None, "", records::Grant::default())?;

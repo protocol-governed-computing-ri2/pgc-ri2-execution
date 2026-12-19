@@ -57,7 +57,10 @@ fn go() -> Result<(), String> {
             changes |= outcome != "ready";
             println!("{call} {ns} {kind}: {}", if outcome == "ready" { "ready".to_string() } else { format!("activation gives {outcome}") });
         }
-        if changes {
+        if r.moves {
+            println!("the store of {} moves to snapshot {}", r.namespace, snap.identity);
+        }
+        if changes || r.moves {
             expect.push(format!("--expect {}={}", r.namespace, r.revision));
         }
     }

@@ -808,6 +808,123 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
     Ok(out)
 }
 
+/// The declaration of the federation manifest that a sealed, accepted snapshot holds.
+pub fn manifest_of(manifest: &Path) -> Result<Value, String> {
+    use pgc_ri2_snapshot_format::accept;
+    accept::check(manifest)?;
+    accept::artifacts(manifest)?.into_iter().map(|(_, a)| a)
+        .find(|a| a.str_at(&["envelope", "kind"]) == Some("federation_manifest"))
+        .and_then(|a| a.get("declaration").cloned()).ok_or_else(|| "the snapshot holds no federation manifest".to_string())
+}
+
+/// Each entry of `log` under `key` whose contract is `contract`, one entry or a list of them.
+fn entries_of(log: &[Value], key: &str, contract: &str) -> Vec<Value> {
+    log.iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
+        .filter(|x| x.str_at(&["contract"]) == Some(contract)).collect()
+}
+
+/// What member `me` offers its peers across a link (D135): each event a subscription lists that
+/// `me` published, each service request `me` made that the manifest permits, without the record it
+/// is about, and each reply `me` gave to a permitted request. Each item is `{entry, kind, to}`, where
+/// `entry` is the copy [`relay_with`] writes into the receiver's trail.
+pub fn outbox(decl: &Value, places_at: &Places, me: &str) -> Result<Vec<Value>, String> {
+    let log = records::RecordStore::open(places_at.data.join(me).join("records.json"))?.log();
+    let item = |kind: &str, to: &str, entry: Value| map(vec![("entry", entry), ("kind", s(kind)), ("to", s(to))]);
+    let mut out = Vec::new();
+    for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
+        if sub.str_at(&["publisher"]) != Some(me) {
+            continue;
+        }
+        let event = format!("{me}::DBEV_{}", sub.str_at(&["event"]).unwrap_or("").to_uppercase());
+        let to = sub.str_at(&["subscriber"]).unwrap_or("");
+        for ev in log.iter().flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec()).filter(|ev| ev.str_at(&["event"]) == Some(event.as_str())) {
+            out.push(item("event", to, ev));
+        }
+    }
+    for permit in decl.at(&["requests"]).map(Value::list).unwrap_or(&[]) {
+        let (caller, contract) = (permit.str_at(&["caller"]).unwrap_or(""), permit.str_at(&["contract"]).unwrap_or(""));
+        let provider = contract.split("::").next().unwrap_or("");
+        if caller == me {
+            for r in entries_of(&log, "requested", contract).into_iter().filter(|r| r.str_at(&["provider"]) == Some(provider)) {
+                let copy = map(vec![("event_id", s(r.str_at(&["request_id"]).unwrap_or(""))), ("from", s(me)), ("request", s(contract)),
+                    ("takes", r.get("takes").cloned().unwrap_or(Value::Map(Map::default())))]);
+                out.push(item("request", provider, copy));
+            }
+        }
+        if provider == me {
+            for r in entries_of(&log, "replied", contract).into_iter().filter(|r| r.str_at(&["to"]) == Some(caller)) {
+                let copy = map(vec![("contract", s(contract)), ("event_id", s(r.str_at(&["reply_id"]).unwrap_or(""))), ("from", s(me)),
+                    ("gives", r.get("gives").cloned().unwrap_or(Value::Map(Map::default()))), ("outcome", s(r.str_at(&["outcome"]).unwrap_or(""))),
+                    ("reply_to", s(r.str_at(&["reply_to"]).unwrap_or("")))]);
+                out.push(item("reply", caller, copy));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Take one item that the peer `from` sends member `me` across a link (D135), under the manifest's
+/// declaration, as [`relay_with`] takes it on one platform. It refuses an item for another recipient,
+/// a sender that is no member, an event no subscription lists, a request or a reply the manifest does
+/// not permit between the two, a copy that names another sender, and a request identity that comes
+/// again with other content. It gives `admitted` when the entry joins `me`'s trail, and `held` when
+/// the trail holds it already.
+pub fn inbox(decl: &Value, places_at: &Places, me: &str, from: &str, item: &Value, now: i64) -> Result<&'static str, String> {
+    let members: BTreeSet<&str> = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter().filter_map(|m| m.str_at(&["domain"])).collect();
+    if !members.contains(from) || !members.contains(me) || from == me {
+        return Err(format!("{from} is no other member of the federation"));
+    }
+    if item.str_at(&["to"]) != Some(me) {
+        return Err(format!("the item names the recipient {}, and this is {me}", item.str_at(&["to"]).unwrap_or("nobody")));
+    }
+    let entry = item.get("entry").cloned().ok_or("the item carries no entry")?;
+    let id = entry.str_at(&["event_id"]).unwrap_or("").to_string();
+    let permits = decl.at(&["requests"]).map(Value::list).unwrap_or(&[]);
+    let permitted = |caller: &str, contract: &str| permits.iter().any(|p| p.str_at(&["caller"]) == Some(caller) && p.str_at(&["contract"]) == Some(contract));
+    let mut store = records::RecordStore::open(places_at.data.join(me).join("records.json"))?;
+    let log = store.log();
+    let (key, held) = match item.str_at(&["kind"]) {
+        Some("event") => {
+            let listed = decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]).iter().any(|sub| sub.str_at(&["publisher"]) == Some(from)
+                && sub.str_at(&["subscriber"]) == Some(me) && entry.str_at(&["event"]) == Some(format!("{from}::DBEV_{}", sub.str_at(&["event"]).unwrap_or("").to_uppercase()).as_str()));
+            if !listed {
+                return Err(format!("the manifest subscribes {me} to no such event of {from}"));
+            }
+            ("relayed_event", log.iter().flat_map(events_in).any(|ev| ev.str_at(&["event_id"]) == Some(id.as_str())))
+        }
+        Some("request") => {
+            let contract = entry.str_at(&["request"]).unwrap_or("");
+            if !permitted(from, contract) || contract.split("::").next() != Some(me) {
+                return Err(format!("the manifest permits {from} no request of {contract}"));
+            }
+            if entry.str_at(&["from"]) != Some(from) {
+                return Err(format!("the request names the sender {}, and {from} sent it", entry.str_at(&["from"]).unwrap_or("nobody")));
+            }
+            match log.iter().filter_map(|e| e.get("relayed_request")).find(|h| h.str_at(&["event_id"]) == Some(id.as_str()) && h.str_at(&["from"]) == Some(from)) {
+                Some(h) if *h != entry => return Err(format!("refused {id}: the request identity comes again with other content")),
+                found => ("relayed_request", found.is_some()),
+            }
+        }
+        Some("reply") => {
+            let contract = entry.str_at(&["contract"]).unwrap_or("");
+            if !permitted(me, contract) || contract.split("::").next() != Some(from) {
+                return Err(format!("the manifest permits no reply from {from} for {contract}"));
+            }
+            if entry.str_at(&["from"]) != Some(from) {
+                return Err(format!("the reply names the sender {}, and {from} sent it", entry.str_at(&["from"]).unwrap_or("nobody")));
+            }
+            ("relayed_reply", log.iter().any(|e| e.at(&["relayed_reply", "event_id"]).and_then(Value::as_str) == Some(id.as_str())))
+        }
+        other => return Err(format!("the item's kind is {other:?}, and a link carries an event, a request or a reply")),
+    };
+    if held {
+        return Ok("held");
+    }
+    store.append_log(map(vec![("at", s(&iso_of(now))), (key, entry)]));
+    store.commit()?;
+    Ok("admitted")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

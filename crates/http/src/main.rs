@@ -26,24 +26,38 @@
 //! releases the sealed manifest pins, and an ask step reaches each interactive service the manifest
 //! permits. With no manifest every ask step ends in `no_reply`.
 //!
+//! **A link joins the members of a federation across processes** (D135, SF-13). With `--peers
+//! <member>=<port>,...`, the server serves one member from its own data folder, and each peer is a
+//! server on another port of this host. A peer posts to `/federation/inbox` an item of its outbox: an
+//! event a subscription lists, a request the manifest permits, or a reply to one. It posts to
+//! `/federation/ask` an interactive request. The link key in `platform/links/<peer>.key`, in this
+//! member's own data folder, signs every post and every answer with HMAC-SHA-256; the server refuses
+//! any post without a valid signature, and any item the manifest does not permit between the two.
+//! Between requests the server raises its due time events, delivers its trail, and offers each
+//! outbox item a peer has not taken. The link carries no TLS, so it stays on this host.
+//!
 //! The runtime judges every request: the page only offers what the declarations allow. The server
 //! listens on 127.0.0.1 only (`reach: this_host_only`), answers only a request whose `Host` names
 //! it, and takes a post only when its `Origin`, if any, is this server. The page loads nothing from
 //! the network and runs no script.
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{federated, readiness, recover, serve, Places, Ran, Snapshot};
-use pgc_ri2_snapshot_format::Value;
+use pgc_ri2_host::keyed_hash;
+use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, outbox, raise_due, readiness, recover, serve, Places, Ran, Snapshot};
+use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 
 #[path = "../../checks/src/json.rs"]
 mod json;
 
-const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--federation <manifest snapshot>]";
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
 
 struct Edge {
     port: u16,
@@ -52,6 +66,8 @@ struct Edge {
     places: Places,
     evidence: PathBuf,
     fuel: u64,
+    /// The link to the federation's other members, when the server serves one member (D135).
+    link: Option<Rc<Link>>,
 }
 
 /// What a route answers: its status, any extra header, and the page.
@@ -100,7 +116,7 @@ fn go() -> Result<(), String> {
         return Err(USAGE.into());
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
@@ -122,17 +138,48 @@ fn go() -> Result<(), String> {
         domains.push(snap);
     }
     let (evidence, fuel): (PathBuf, u64) = (flag("evidence")?.into(), flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?);
-    if let Some(m) = flags.get("federation") {
-        places.ask = Some(federated(&PathBuf::from(m), &domains.iter().collect::<Vec<_>>(), &places.data, &evidence, fuel)?);
-        println!("asking under the federation manifest {m}");
+    let mut link = None;
+    match (flags.get("federation"), flags.get("peers")) {
+        (Some(m), Some(peers)) => {
+            let [snap] = domains.as_slice() else { return Err(format!("a server on a link serves one member, and was given {}", domains.len())) };
+            let l = Rc::new(Link::open(&PathBuf::from(m), snap, &places.data, peers)?);
+            places.ask = Some(Link::asker(&l));
+            println!("linked as {} to {} under the federation manifest {m}", l.me, l.peers.iter().map(|(n, p, _)| format!("{n} at port {p}")).collect::<Vec<_>>().join(", "));
+            link = Some(l);
+        }
+        (Some(m), None) => {
+            places.ask = Some(federated(&PathBuf::from(m), &domains.iter().collect::<Vec<_>>(), &places.data, &evidence, fuel)?);
+            println!("asking under the federation manifest {m}");
+        }
+        (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
+        (None, None) => {}
     }
-    let edge = Edge { port, domains, host: Host::default(), places, evidence, fuel };
+    let edge = Edge { port, domains, host: Host::default(), places, evidence, fuel, link };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
-    for stream in listener.incoming().flatten() {
-        let _ = handle(&edge, stream);
+    let Some(link) = edge.link.clone() else {
+        for stream in listener.incoming().flatten() {
+            let _ = handle(&edge, stream);
+        }
+        return Ok(());
+    };
+    // on a link the server works its trail between requests, so it never waits on a peer while a
+    // peer waits on it for longer than one post's wait
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    loop {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = handle(&edge, stream);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                pump(&edge, &link);
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
     }
-    Ok(())
 }
 
 /// Read one request: the method, the target, the head and the body.
@@ -196,6 +243,8 @@ fn handle(edge: &Edge, mut stream: TcpStream) -> std::io::Result<()> {
     let given = (method == "POST" && path == "/signin").then(|| form(&body).into_iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim().to_string()).unwrap_or_default());
     let answer = if !own(edge, &method, &head) {
         page("403 Forbidden", "Not allowed", "<p>This server answers only its own pages.</p>")
+    } else if let Some(link) = edge.link.as_ref().filter(|_| method == "POST" && path.starts_with("/federation/")) {
+        federation(edge, link, path, &head, &body)
     } else if let Some(member) = [Some(name.as_str()), given.as_deref()].into_iter().flatten().find(|n| is_member(edge, n)).filter(|_| path != "/signout") {
         // a member's name is the platform's to give, to a request it relays; no person signs in with it (SF-11)
         page("403 Forbidden", "Not allowed", &format!("<p><em>{}</em> names a domain. A person signs in with their own name, and only the platform acts for a domain.</p>\
@@ -528,4 +577,161 @@ svg{{width:100%;height:auto;background:var(--card);border:1px solid var(--line);
 section{{margin:16px 0 24px}}pre{{white-space:pre-wrap;overflow-wrap:anywhere;background:var(--card);border:1px solid var(--line);border-radius:8px;padding:12px;font:inherit}}
 .marks{{display:flex;flex-wrap:wrap;gap:8px}}form.inline{{display:inline;padding:0;border:0;margin:0;background:none}}tr.unread td{{font-weight:600}}.scroll{{overflow-x:auto}}table{{border-collapse:collapse;width:100%;font-size:.9rem}}td,th{{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line)}}a{{color:var(--accent)}}
 </style></head><body><main><h1>{t}</h1>{body}</main></body></html>"#, t = esc(title))
+}
+
+/// The link to the other members of a federation over HTTP (D135, SF-13): this server serves one
+/// member, `me`, and each peer listens on a port of this host. A link key in the member's own data
+/// folder, `platform/links/<peer>.key`, signs every request and every answer across the link.
+struct Link {
+    me: String,
+    decl: Value,
+    peers: Vec<(String, u16, Vec<u8>)>,
+    /// Each outbox item a peer has taken, as `<recipient> <event_id>`, so the pump offers it once.
+    pushed: RefCell<BTreeSet<String>>,
+}
+
+/// The header that names the sending member, and the one that carries the body's keyed hash.
+const FROM: &str = "x-pgc-from";
+const SIGNED: &str = "x-pgc-link";
+
+impl Link {
+    fn open(manifest: &PathBuf, snap: &Snapshot, data: &PathBuf, peers: &str) -> Result<Link, String> {
+        let me = namespace_of(snap).ok_or("the release names no domain")?;
+        let decl = manifest_of(manifest)?;
+        let pinned = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter().any(|m| m.str_at(&["seal"]) == Some(snap.identity.as_str()));
+        if !pinned {
+            return Err(format!("the federation manifest pins no member whose seal is {}", snap.identity));
+        }
+        let mut out = Vec::new();
+        for p in peers.split(',').filter(|p| !p.is_empty()) {
+            let (ns, port) = p.split_once('=').ok_or_else(|| format!("--peers takes <member>=<port>, and got {p}"))?;
+            let port: u16 = port.parse().map_err(|e| format!("--peers {p}: {e}"))?;
+            let path = data.join("platform").join("links").join(format!("{ns}.key"));
+            let key = std::fs::read_to_string(&path).map_err(|e| format!("the link key {}: {e}", path.display()))
+                .and_then(|t| pgc_ri2_host::secret_from_hex(&t).map_err(|e| format!("the link key {}: {e}", path.display())))?;
+            out.push((ns.to_string(), port, key));
+        }
+        Ok(Link { me, decl, peers: out, pushed: RefCell::new(BTreeSet::new()) })
+    }
+
+    fn key_of(&self, peer: &str) -> Option<&Vec<u8>> {
+        self.peers.iter().find(|(n, _, _)| n == peer).map(|(_, _, k)| k)
+    }
+
+    /// Send one signed post to a peer, and give the answer's status and body once its signature holds.
+    fn post(&self, peer: &str, path: &str, body: &[u8], wait: Duration) -> Result<(u16, String), String> {
+        let (_, port, key) = self.peers.iter().find(|(n, _, _)| n == peer).ok_or_else(|| format!("{peer} is no peer of this link"))?;
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], *port));
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(|e| format!("{peer} at {addr}: {e}"))?;
+        stream.set_read_timeout(Some(wait)).map_err(|e| e.to_string())?;
+        let head = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{FROM}: {}\r\n{SIGNED}: {}\r\nConnection: close\r\n\r\n",
+            body.len(), self.me, keyed_hash(key, body));
+        stream.write_all(head.as_bytes()).and_then(|_| stream.write_all(body)).map_err(|e| format!("{peer}: {e}"))?;
+        let mut answer = Vec::new();
+        stream.read_to_end(&mut answer).map_err(|e| format!("{peer} gave no answer: {e}"))?;
+        let end = answer.windows(4).position(|w| w == b"\r\n\r\n").ok_or_else(|| format!("{peer} gave no HTTP answer"))?;
+        let head = String::from_utf8_lossy(&answer[..end]).to_string();
+        let body = &answer[end + 4..];
+        if header(&head, SIGNED).as_deref() != Some(keyed_hash(key, body).as_str()) {
+            return Err(format!("{peer}'s answer carries no valid signature"));
+        }
+        let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        Ok((status, String::from_utf8_lossy(body).to_string()))
+    }
+
+    /// The asker across the link: an ask step reaches a peer's interactive service when the
+    /// manifest permits the caller and the contract, and the peer answers within the wait.
+    fn asker(link: &Rc<Link>) -> pgc_ri2_runtime::Asker {
+        let link = link.clone();
+        Rc::new(move |caller: &str, contract: &str, takes: &Map| {
+            let permitted = link.decl.at(&["requests"]).map(Value::list).unwrap_or(&[]).iter()
+                .any(|p| p.str_at(&["caller"]) == Some(caller) && p.str_at(&["contract"]) == Some(contract));
+            let provider = contract.split("::").next().unwrap_or("");
+            if !permitted || caller != link.me || link.key_of(provider).is_none() {
+                return None;
+            }
+            let body = canonical(&map(vec![("contract", Value::Str(contract.into())), ("takes", Value::Map(takes.clone()))])).ok()?;
+            let (status, answer) = link.post(provider, "/federation/ask", &body, Duration::from_secs(30)).ok()?;
+            let v = from_canonical(answer.as_bytes()).ok().filter(|_| status == 200)?;
+            Some((v.str_at(&["outcome"])?.to_string(), v.get("gives").and_then(Value::as_map).cloned().unwrap_or_default()))
+        })
+    }
+}
+
+/// Answer a peer's post on the link: `/federation/inbox` takes one outbox item into this member's
+/// trail, and `/federation/ask` runs one interactive service path for the peer. Each answer is signed.
+fn federation(edge: &Edge, link: &Link, path: &str, head: &str, body: &str) -> Answer {
+    let from = header(head, FROM).unwrap_or_default();
+    let signed = |status: &'static str, text: String| {
+        let sig = link.key_of(&from).map(|k| keyed_hash(k, text.as_bytes())).unwrap_or_default();
+        Answer { status, headers: vec![format!("{SIGNED}: {sig}")], page: text }
+    };
+    let Some(key) = link.key_of(&from) else { return signed("403 Forbidden", format!("refused: {from:?} is no peer of this link")) };
+    if header(head, SIGNED).as_deref() != Some(keyed_hash(key, body.as_bytes()).as_str()) {
+        return signed("403 Forbidden", "refused: the post carries no valid signature from its sender".into());
+    }
+    let Ok(v) = from_canonical(body.as_bytes()) else { return signed("400 Bad Request", "refused: the body is no canonical JSON".into()) };
+    let snap = &edge.domains[0];
+    match path {
+        "/federation/inbox" => match inbox(&link.decl, &edge.places, &link.me, &from, &v, clock_ms()) {
+            Ok(said) => signed("200 OK", said.into()),
+            Err(e) => signed("403 Forbidden", format!("refused: {e}")),
+        },
+        "/federation/ask" => {
+            let contract = v.str_at(&["contract"]).unwrap_or("").to_string();
+            let permitted = link.decl.at(&["requests"]).map(Value::list).unwrap_or(&[]).iter()
+                .any(|p| p.str_at(&["caller"]) == Some(from.as_str()) && p.str_at(&["contract"]) == Some(contract.as_str()));
+            if !permitted || contract.split("::").next() != Some(link.me.as_str()) {
+                return signed("403 Forbidden", format!("refused: the manifest permits {from} no ask of {contract}"));
+            }
+            let takes = v.get("takes").and_then(Value::as_map).cloned().unwrap_or_default();
+            let places = Places { data: edge.places.data.clone(), ask: None };
+            let reply = match answer(snap, &edge.host, &places, &edge.evidence, edge.fuel, &link.me, &from, &contract, &takes) {
+                Ok(Some((outcome, gives))) => map(vec![("gives", Value::Map(gives)), ("outcome", Value::Str(outcome))]),
+                Ok(None) => Value::Map(Map::default()),
+                Err(e) => return signed("403 Forbidden", format!("refused: {e}")),
+            };
+            signed("200 OK", String::from_utf8_lossy(&canonical(&reply).unwrap_or_default()).to_string())
+        }
+        _ => signed("404 Not Found", "refused: the link answers /federation/inbox and /federation/ask".into()),
+    }
+}
+
+/// What the server does between requests on a link: it raises the member's due time events,
+/// delivers its trail, and offers each outbox item a peer has not taken yet.
+fn pump(edge: &Edge, link: &Link) {
+    let snap = &edge.domains[0];
+    let _ = raise_due(snap, &edge.places, &link.me, clock_ms());
+    match deliver(snap, &edge.host, &edge.places, &edge.evidence, edge.fuel, &HashMap::new(), &link.me) {
+        Ok(done) => {
+            for (ran, record) in done {
+                println!("delivered to {}: {} ({}) · record {record}", ran.workflow, ran.outcome, ran.result_class);
+            }
+        }
+        Err(e) => println!("delivery stopped: {e}"),
+    }
+    let Ok(items) = outbox(&link.decl, &edge.places, &link.me) else { return };
+    for item in items {
+        let (to, id) = (item.str_at(&["to"]).unwrap_or("").to_string(), item.str_at(&["entry", "event_id"]).unwrap_or("").to_string());
+        let tag = format!("{to} {id}");
+        if link.pushed.borrow().contains(&tag) {
+            continue;
+        }
+        let Ok(body) = canonical(&item) else { continue };
+        match link.post(&to, "/federation/inbox", &body, Duration::from_secs(2)) {
+            Ok((200, said)) => {
+                println!("linked to {to}: {id} {said}");
+                link.pushed.borrow_mut().insert(tag);
+            }
+            Ok((_, said)) => {
+                println!("linked to {to}: {id} {said}");
+                link.pushed.borrow_mut().insert(tag);
+            }
+            Err(e) => println!("link to {to} waits: {e}"),
+        }
+    }
+}
+
+fn map(pairs: Vec<(&str, Value)>) -> Value {
+    Value::Map(Map(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect()))
 }
