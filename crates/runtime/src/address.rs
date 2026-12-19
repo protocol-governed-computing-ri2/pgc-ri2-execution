@@ -1,6 +1,7 @@
 //! A keyed address (D49): the identifier the store assigns to a record type identified by
-//! `keyed_address`. The store hashes its counter for the type, as decimal text, with the domain's
-//! secret (HMAC-SHA-256, D47), keeps the last 40 hex digits, and writes the letters in Ethereum's
+//! `keyed_address`. The store hashes the type's name and its counter for the type, as
+//! `<type>:<counter>` with the counter in decimal, with the domain's secret (HMAC-SHA-256, D47),
+//! so two types never share an address (D137), keeps the last 40 hex digits, and writes the letters in Ethereum's
 //! mixed-case check (EIP-55): a letter is upper case where the matching hex digit of the Keccak-256
 //! digest of the lower-case address is 8 or more. The identifier leaves out Ethereum's `0x`, because
 //! a record refuses a word that a YAML reader takes as a hexadecimal number (`pgc-ri2-snapshot`
@@ -8,9 +9,10 @@
 //! counter always give the same address, so a replay that holds the secret assigns what the first
 //! run did.
 
-/// The address for counter `n`, with `secret`: 40 hex digits in EIP-55's mixed case, without `0x`.
-pub fn keyed_address(secret: &[u8], n: i64) -> String {
-    let hash = pgc_ri2_host::keyed_hash(secret, n.to_string().as_bytes());
+/// The address for record type `kind` and counter `n`, with `secret`: 40 hex digits in EIP-55's
+/// mixed case, without `0x`.
+pub fn keyed_address(secret: &[u8], kind: &str, n: i64) -> String {
+    let hash = pgc_ri2_host::keyed_hash(secret, format!("{kind}:{n}").as_bytes());
     checksummed(&hash[hash.len() - 40..])[2..].to_string()
 }
 
@@ -97,12 +99,14 @@ mod tests {
     }
 
     #[test]
-    fn the_same_secret_and_counter_give_the_same_address() {
+    fn the_same_secret_type_and_counter_give_the_same_address() {
         let secret = [7u8; 32];
-        assert_eq!(keyed_address(&secret, 1), keyed_address(&secret, 1));
-        assert_ne!(keyed_address(&secret, 1), keyed_address(&secret, 2));
-        assert_ne!(keyed_address(&secret, 1), keyed_address(&[8u8; 32], 1));
-        assert_eq!(keyed_address(&secret, 1).len(), 40);
-        assert!(!keyed_address(&secret, 1).starts_with("0x"));
+        assert_eq!(keyed_address(&secret, "wallet", 1), keyed_address(&secret, "wallet", 1));
+        assert_ne!(keyed_address(&secret, "wallet", 1), keyed_address(&secret, "wallet", 2));
+        assert_ne!(keyed_address(&secret, "wallet", 1), keyed_address(&[8u8; 32], "wallet", 1));
+        // two types with the same counter never share an address, so a wallet never shows its user's
+        assert_ne!(keyed_address(&secret, "wallet", 1), keyed_address(&secret, "user", 1));
+        assert_eq!(keyed_address(&secret, "wallet", 1).len(), 40);
+        assert!(!keyed_address(&secret, "wallet", 1).starts_with("0x"));
     }
 }

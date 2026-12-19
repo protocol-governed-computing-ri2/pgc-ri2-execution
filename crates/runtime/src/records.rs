@@ -846,7 +846,7 @@ impl Scope {
                 if t.keyed && cmd.get("id").is_none() {
                     let secret = self.store.secret.clone().ok_or("the domain's secret is missing, so the store cannot assign a keyed address")?;
                     let n = self.store.count(&kind);
-                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, n)));
+                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, &kind, n)));
                 }
                 cmd.insert("record".into(), Value::Map(record));
                 let out = self.store.command(&Value::Map(cmd))?;
@@ -1289,9 +1289,9 @@ mod tests {
         let secret = vec![3u8; 32];
         let mut s = handles("keyed", Some(secret.clone()));
         let out = sc(&mut s, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap();
-        assert!(out.contains(&crate::address::keyed_address(&secret, 1)), "{out}");
+        assert!(out.contains(&crate::address::keyed_address(&secret, "account", 1)), "{out}");
         let second = sc(&mut s, r#"{"op":"create","record":{"first_name":"Jane"},"type":"account"}"#).unwrap();
-        assert!(second.contains(&crate::address::keyed_address(&secret, 2)), "{second}");
+        assert!(second.contains(&crate::address::keyed_address(&secret, "account", 2)), "{second}");
         let mut none = handles("keyed_without", None);
         let why = sc(&mut none, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap_err();
         assert!(why.contains("secret is missing"), "{why}");
