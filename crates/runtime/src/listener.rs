@@ -630,7 +630,28 @@ pub fn answer(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path,
     let gives: Vec<String> = declared.at(&["declaration", "replies"]).map(Value::list).unwrap_or(&[]).iter()
         .find(|r| r.str_at(&["outcome"]) == Some(ran.outcome.as_str())).and_then(|r| r.get("gives")).and_then(Value::as_map)
         .map(|m| m.0.iter().map(|(k, _)| k.clone()).collect()).unwrap_or_default();
-    Ok(Some((ran.outcome.clone(), Map(ran.response.0.iter().filter(|(k, _)| gives.contains(k)).cloned().collect()))))
+    let mut given = Map(ran.response.0.iter().filter(|(k, _)| gives.contains(k)).cloned().collect());
+    // a reply that gives `reference` gives the asker its own reference for the one record the run
+    // found, and never the record's identity (D138)
+    if gives.iter().any(|g| g == "reference") && given.get("reference").is_none() {
+        if let Some(id) = found_one(&ran) {
+            given.insert("reference".into(), s(&crate::reference(&places_at.data, ns, from, &id)?));
+        }
+    }
+    Ok(Some((ran.outcome.clone(), given)))
+}
+
+/// The one record a run's last step found: the record a read gives, or the only record a selection
+/// lists.
+fn found_one(ran: &Ran) -> Option<String> {
+    let out = &ran.path.last()?.outputs;
+    if let Some(id) = out.get("record").and_then(|r| r.str_at(&["id"])) {
+        return Some(id.to_string());
+    }
+    match out.get("records").map(Value::list) {
+        Some([one]) => one.str_at(&["id"]).map(String::from),
+        _ => None,
+    }
 }
 
 /// A service path's inputs, with each one the request fills from `reference` resolved to the record

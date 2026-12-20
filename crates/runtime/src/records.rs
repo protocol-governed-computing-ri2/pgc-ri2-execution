@@ -57,8 +57,11 @@
 //!   its type declares and no record of the type requires.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
 //!   A new owned record takes the caller's account in its owner field. A component never names either.
-//! - **The caller reaches only their own records.** A record another account owns reads as
-//!   `not_found`, and a list leaves it out. A link is reachable when the records at both its ends
+//!   An operation that names no account, such as a run an event starts, names the owner itself: the
+//!   account its input gives (D138).
+//! - **The caller reaches only their own records.** Under an operation that names an account, a record
+//!   another account owns reads as `not_found`, and a list leaves it out. An operation that names no
+//!   account reaches every record its authorization admits it to. A link is reachable when the records at both its ends
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
 
 use pgc_ri2_host::Records;
@@ -746,7 +749,7 @@ impl Scope {
         if let Some((a, b)) = &t.ends {
             return [a, b].iter().all(|end| record.str_at(&[end.as_str()]).is_some_and(|e| self.reaches(end, e)));
         }
-        if let Some(owner) = &t.owner {
+        if let Some(owner) = t.owner.as_ref().filter(|_| self.account.is_some()) {
             return record.str_at(&[owner.as_str()]).is_some() && record.str_at(&[owner.as_str()]) == self.account_id.as_deref();
         }
         match &self.account {
@@ -793,7 +796,7 @@ impl Scope {
             if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
                 return Err(format!("`{kind}` declares no field `{f}`"));
             }
-            let platform_writes = [t.owner.as_deref(), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
+            let platform_writes = [t.owner.as_deref().filter(|_| self.account.is_some()), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
             if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
                 return Err(format!("a component writes `{kind}.{f}`, which only the platform writes"));
             }
@@ -816,8 +819,12 @@ impl Scope {
             "create" => {
                 let mut record = cmd.get("record").and_then(Value::as_map).cloned().ok_or("create needs a `record` mapping")?;
                 if let Some(owner) = &t.owner {
-                    let id = self.account_id.clone().ok_or("the caller has no account, so no record can be owned")?;
-                    record.insert(owner.clone(), Value::Str(id));
+                    if self.account.is_some() {
+                        let id = self.account_id.clone().ok_or("the caller has no account, so no record can be owned")?;
+                        record.insert(owner.clone(), Value::Str(id));
+                    } else if record.get(owner).and_then(Value::as_str).is_none_or(str::is_empty) {
+                        return Err(format!("a `{kind}` names no `{owner}`, and the operation names no account to own it"));
+                    }
                 }
                 if let Some((a, field)) = self.account.clone().filter(|(a, _)| *a == kind) {
                     if let Some(id) = self.store.find(&a, &field, &self.caller)? {

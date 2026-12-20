@@ -717,6 +717,19 @@ impl Snapshot {
     /// True when the authorization of the operation published as `public` admits a caller of this
     /// name. A page offers a person only the operations their name may call; the runtime still
     /// judges every request.
+    /// True when an actor of the snapshot declares the name, as a member of staff signs in with
+    /// the name their role declares (D138).
+    pub fn declares_actor(&self, name: &str) -> bool {
+        self.artifacts.values().any(|a| a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "declared_as"]) == Some(name))
+    }
+
+    /// The other member's service contract through which the platform signs this domain's people
+    /// in, when an actor declares one (D138).
+    pub fn signs_in_through(&self) -> Option<String> {
+        self.artifacts.values().filter(|a| a.str_at(&["envelope", "kind"]) == Some("actor"))
+            .find_map(|a| a.str_at(&["declaration", "signs_in_through"]).map(String::from))
+    }
+
     pub fn admits(&self, public: &str, caller: &str) -> bool {
         let Some(op) = self.words.get(public) else { return false };
         let Some(entry) = list(&self.plan, "operations").iter().find(|o| int(o.get("operation")) == *op) else { return false };

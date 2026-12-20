@@ -24,7 +24,17 @@
 //!
 //! **A federation lets one domain ask another.** With `--federation`, the server serves only the
 //! releases the sealed manifest pins, and an ask step reaches each interactive service the manifest
-//! permits. With no manifest every ask step ends in `no_reply`.
+//! permits. With no manifest every ask step ends in `no_reply`. Between requests the server relays
+//! what the manifest permits between the members it serves, raises each member's due time events and
+//! delivers each member's trail, so one server runs the whole federation (decision 9, D139).
+//!
+//! **A person signs in once** (D138). A member whose actor declares `signs_in_through`, another
+//! member's service, signs people in through it. When a person opens that member's pages, the server
+//! asks that service with the person's sign-in name, on the member's behalf and under the manifest's
+//! permit, and the member sees the person only under the reference the reply gives: its own reference
+//! for them. A person the
+//! service does not know reaches the member with no name. A name an actor of the member declares,
+//! such as `wallet operator`, reaches it unchanged.
 //!
 //! **A link joins the members of a federation across processes** (D135, SF-13). With `--peers
 //! <member>=<port>,...`, the server serves one member from its own data folder, and each peer is a
@@ -51,7 +61,7 @@ use std::time::Duration;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_host::keyed_hash;
-use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, outbox, raise_due, readiness, recover, serve, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, outbox, raise_due, readiness, recover, relay_with, serve, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 
 #[path = "../../checks/src/json.rs"]
@@ -68,6 +78,8 @@ struct Edge {
     fuel: u64,
     /// The link to the federation's other members, when the server serves one member (D135).
     link: Option<Rc<Link>>,
+    /// The sealed federation manifest's declaration, when the server runs under one.
+    manifest: Option<Value>,
 }
 
 /// What a route answers: its status, any extra header, and the page.
@@ -139,6 +151,7 @@ fn go() -> Result<(), String> {
     }
     let (evidence, fuel): (PathBuf, u64) = (flag("evidence")?.into(), flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?);
     let mut link = None;
+    let manifest = flags.get("federation").map(|m| manifest_of(&PathBuf::from(m))).transpose()?;
     match (flags.get("federation"), flags.get("peers")) {
         (Some(m), Some(peers)) => {
             let [snap] = domains.as_slice() else { return Err(format!("a server on a link serves one member, and was given {}", domains.len())) };
@@ -154,17 +167,17 @@ fn go() -> Result<(), String> {
         (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
         (None, None) => {}
     }
-    let edge = Edge { port, domains, host: Host::default(), places, evidence, fuel, link };
+    let edge = Edge { port, domains, host: Host::default(), places, evidence, fuel, link, manifest };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
-    let Some(link) = edge.link.clone() else {
+    if edge.link.is_none() && edge.manifest.is_none() {
         for stream in listener.incoming().flatten() {
             let _ = handle(&edge, stream);
         }
         return Ok(());
-    };
-    // on a link the server works its trail between requests, so it never waits on a peer while a
-    // peer waits on it for longer than one post's wait
+    }
+    // under a manifest the server works the trails between requests: on a link it never waits on a
+    // peer while a peer waits on it for longer than one post's wait; alone it runs every member
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     loop {
         match listener.accept() {
@@ -174,7 +187,10 @@ fn go() -> Result<(), String> {
                 let _ = handle(&edge, stream);
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                pump(&edge, &link);
+                match edge.link.clone() {
+                    Some(link) => pump(&edge, &link),
+                    None => pump_all(&edge),
+                }
                 std::thread::sleep(Duration::from_millis(100));
             }
             Err(_) => std::thread::sleep(Duration::from_millis(100)),
@@ -337,8 +353,10 @@ fn domain_page(edge: &Edge, name: &str, ns: &str) -> Answer {
     }
 }
 
-fn home(edge: &Edge, snap: &Snapshot, name: &str) -> String {
-    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>. <a href=\"/\">All domains</a></p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(name));
+fn home(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
+    let mut body = format!("<p class=\"lead\">Signed in as <strong>{}</strong>. <a href=\"/\">All domains</a></p><form class=\"inline\" method=\"post\" action=\"/signout\"><button>Sign out</button></form>", esc(signed_in));
+    let name = caller_at(edge, snap, signed_in);
+    let name = name.as_str();
     {
         let ops: Vec<_> = snap.operations().into_iter().filter(|o| snap.admits(&o.operation, name)).collect();
         let Some(ns) = namespace_of(snap) else { return body };
@@ -364,8 +382,10 @@ fn domain_of<'a>(edge: &'a Edge, public: &str) -> Option<&'a Snapshot> {
     edge.domains.iter().find(|s| s.operations().iter().any(|o| o.operation == public))
 }
 
-fn operation_form(edge: &Edge, name: &str, public: &str) -> Answer {
+fn operation_form(edge: &Edge, signed_in: &str, public: &str) -> Answer {
     let Some(snap) = domain_of(edge, public) else { return page("404 Not Found", "Not found", "<p>No domain here serves that operation. <a href=\"/\">Back</a></p>") };
+    let name = caller_at(edge, snap, signed_in);
+    let name = name.as_str();
     let op = snap.operations().into_iter().find(|o| o.operation == public).expect("the domain serves it");
     if !snap.admits(public, name) {
         return page("200 OK", &titled(public), "<p class=\"bad\">Your name may not call this operation.</p><p><a href=\"/\">Back to the domains</a></p>");
@@ -393,9 +413,11 @@ fn form_of(op: &pgc_ri2_runtime::Operation, given: &[(String, String)]) -> Strin
         esc(&op.operation), esc(&titled(&op.operation)))
 }
 
-fn run(edge: &Edge, name: &str, fields: &[(String, String)]) -> Answer {
+fn run(edge: &Edge, signed_in: &str, fields: &[(String, String)]) -> Answer {
     let public = fields.iter().find(|(k, _)| k == "operation").map(|(_, v)| v.clone()).unwrap_or_default();
     let Some(snap) = domain_of(edge, &public) else { return page("404 Not Found", "Not found", "<p>No domain here serves that operation. <a href=\"/\">Back</a></p>") };
+    let name = caller_at(edge, snap, signed_in);
+    let name = name.as_str();
     let mut request = pgc_ri2_snapshot_format::Map::default();
     for (k, v) in fields {
         if let Some(input) = k.strip_prefix("in.") {
@@ -480,8 +502,8 @@ fn table(items: &[Value]) -> String {
 }
 
 /// A domain's view, read-only, for a name that may list the domain's records.
-fn view(edge: &Edge, name: &str, ns: &str, file: &str) -> Answer {
-    let allowed = edge.domains.iter().any(|s| s.operations().iter().any(|o| o.namespace == ns && o.lists && s.admits(&o.operation, name)));
+fn view(edge: &Edge, signed_in: &str, ns: &str, file: &str) -> Answer {
+    let allowed = edge.domains.iter().any(|s| { let name = caller_at(edge, s, signed_in); s.operations().iter().any(|o| o.namespace == ns && o.lists && s.admits(&o.operation, &name)) });
     if !allowed || !views_of(edge, ns).iter().any(|f| f == file) {
         return page("200 OK", "Not available", "<p class=\"bad\">Your name may not read this view.</p><p><a href=\"/\">Back to the domains</a></p>");
     }
@@ -699,6 +721,44 @@ fn federation(edge: &Edge, link: &Link, path: &str, head: &str, body: &str) -> A
 
 /// What the server does between requests on a link: it raises the member's due time events,
 /// delivers its trail, and offers each outbox item a peer has not taken yet.
+/// The name a member sees for a signed-in person (D138). A member whose actor signs people in
+/// through another member's service sees a person only under the reference that service gives it,
+/// and a person the service does not know under no name. A name the member's actors declare reaches
+/// it as given.
+fn caller_at(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
+    let (Some(ns), Some(contract)) = (namespace_of(snap), snap.signs_in_through()) else { return signed_in.to_string() };
+    let declared = snap.declares_actor(signed_in);
+    if declared || signed_in.is_empty() {
+        return signed_in.to_string();
+    }
+    let takes = Map(vec![("name".to_string(), Value::Str(signed_in.to_string()))]);
+    match edge.places.ask.as_ref().and_then(|ask| ask(&ns, &contract, &takes)) {
+        Some((_, gives)) => gives.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
+        None => String::new(),
+    }
+}
+
+/// One server under a manifest runs every member it serves: it relays what the manifest permits,
+/// then raises each member's due time events and delivers each member's trail (D139).
+fn pump_all(edge: &Edge) {
+    let Some(decl) = edge.manifest.as_ref() else { return };
+    if let Err(e) = relay_with(decl, &edge.places, clock_ms()) {
+        println!("relay stopped: {e}");
+    }
+    for snap in &edge.domains {
+        let Some(ns) = namespace_of(snap) else { continue };
+        let _ = raise_due(snap, &edge.places, &ns, clock_ms());
+        match deliver(snap, &edge.host, &edge.places, &edge.evidence, edge.fuel, &HashMap::new(), &ns) {
+            Ok(done) => {
+                for (ran, record) in done {
+                    println!("delivered to {}: {} ({}) · record {record}", ran.workflow, ran.outcome, ran.result_class);
+                }
+            }
+            Err(e) => println!("delivery stopped: {e}"),
+        }
+    }
+}
+
 fn pump(edge: &Edge, link: &Link) {
     let snap = &edge.domains[0];
     let _ = raise_due(snap, &edge.places, &link.me, clock_ms());
