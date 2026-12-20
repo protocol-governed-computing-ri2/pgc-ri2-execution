@@ -1782,9 +1782,12 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         from_canonical(&out).map_err(|r| r.0)
     };
     let intent = snap.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "intent"])).ok_or_else(|| format!("{workflow} declares no intent"))?;
-    // the record a step names: the intent's key, or for a read, the input that holds a reference to its type
-    let named = intent.str_at(&["key"]).map(String::from).or_else(|| intent.get("inputs").and_then(Value::as_map)
-        .and_then(|m| m.0.iter().find(|(_, d)| d.str_at(&["of"]) == snap.name(rt).ok()).map(|(k, _)| k.clone())));
+    // the record a step names: the intent's key when it names a record of the step's type, or
+    // otherwise the input that references that type. So a read step finds a record the run does not
+    // change, beside the one its key names (D144)
+    let of_type = |k: &str| intent.str_at(&["inputs", k, "of"]) == snap.name(rt).ok();
+    let named = intent.str_at(&["key"]).filter(|k| of_type(k)).map(String::from).or_else(|| intent.get("inputs").and_then(Value::as_map)
+        .and_then(|m| m.0.iter().find(|(k, _)| of_type(k)).map(|(k, _)| k.clone())));
     let id = named.and_then(|k| request.get(&k).and_then(Value::as_str).map(String::from));
     let from = intent.get("affects").map(Value::list).unwrap_or(&[]).iter()
         .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(from_states);
@@ -1993,6 +1996,22 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
         effect_key, run: None };
+    // an input found by a field holds the identity of the one record whose field holds the value
+    // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
+    // keeps the value as sent: the digests and the captured inputs above read it before this
+    for name in &declared {
+        if let (Some(of), Some(by)) = (intent.str_at(&["declaration", "intent", "inputs", name, "of"]), intent.str_at(&["declaration", "intent", "inputs", name, "by"])) {
+            let given = request.get(name).and_then(Value::as_str).unwrap_or("").to_string();
+            if !given.is_empty() {
+                let (object, _) = snap.object_type(of)?;
+                let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
+                let found = store.records_of(&object).0.into_iter().find(|(_, r)| r.str_at(&[by]) == Some(given.as_str())).map(|(id, _)| id);
+                if let Some(id) = found {
+                    request.insert(name.clone(), s(&id));
+                }
+            }
+        }
+    }
 
     // readiness, before anything runs: a domain that keeps records runs only on a store readiness
     // established (decision 3)
@@ -2864,7 +2883,7 @@ mod tests {
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("to", s("waiting"))])]))])),
                 ("requests", Value::List(vec![map(vec![("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
                     ("takes", Value::List(vec![map(vec![("field", s("reference")), ("from", s("reference"))]), map(vec![("field", s("text")), ("from", s("text"))])]))])]))])),
-            ("c::DBWF_SETTLE", artifact("workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", txt())])), ("key", s("item")),
+            ("c::DBWF_SETTLE", artifact("workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPOT_ITEM"))]))])), ("key", s("item")),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
             ("c::DBTI_SETTLE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("reply", map(vec![
                 ("contract", s("p::DBSC_PING")), ("outcome", s("pinged")), ("authorized_by", map(vec![("constitution", s("c::DPCN_C")), ("requirement", s("R1"))])),
