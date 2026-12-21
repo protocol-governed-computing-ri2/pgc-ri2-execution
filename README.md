@@ -1,14 +1,14 @@
 # pgc-ri2-execution
 
 **RI-2 — the machine that runs a sealed snapshot** (binaries: `check-component`, `run-cases`, `run`,
-`serve`).
+`ready`, `activate`, `serve`).
 
 Checks each component against its declaration before a binding may name it, runs each request
 through a sealed snapshot's execution plan, and writes a record of every run. Machine builders work
 here. [ARCHITECTURE.md](ARCHITECTURE.md) describes what this repository owns.
 
 > This repository holds no content. Component source lives beside its owner, in `pgc-ri2-platforms`
-> and `pgc-ri2-domains`, and every rule comes from the sealed snapshot.
+> and `pgc-ri2-conformance`, and every rule comes from the sealed snapshot.
 
 ```
 component.wasm → check-component → check record → generator writes the binding → construction seals it
@@ -22,8 +22,8 @@ sealed snapshot + request → run · serve → outcome + execution record
 | `crates/host` | Loads a core WebAssembly module, checks its imports, and runs it in `wasmi` under fuel |
 | `crates/mail` | Reads a mailbox over IMAP and sends over SMTP, both under TLS, and serves a stand-in mail server for run cases |
 | `crates/checks` | `check-component`, the six checks of one component, and `run-cases`, which runs every run case of a domain end to end |
-| `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address |
-| `crates/http` | `serve`: a web page on 127.0.0.1 that runs each operation through the runtime |
+| `crates/runtime` | `run`: one request through the execution plan, dispatched by integer address. `ready`: readiness at a release, which checks and reports and changes nothing. `activate`: activation at a release, which brings each store in line at the revision the operator approved |
+| `crates/http` | `serve`: the system's web interface on 127.0.0.1, for every domain release it is given |
 
 ## Build
 
@@ -39,8 +39,13 @@ X=target/release
 $X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
 $X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot> --data <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>]
 ```
+
+`run`, `deliver` and `serve` also take `--federation <manifest snapshot>`. The runtime builds the
+asker from that sealed manifest. It refuses a caller release the manifest does not pin, and opens
+each provider from the manifest's own store by its seal. Without `--federation`, every ask step ends
+in `no_reply`.
 
 Every binary takes `--trust <public key file>`. A node runs a snapshot whose profile asks for a
 signed manifest only when the operator's signature holds under that key (`SPECIFICATION.md` §5 in

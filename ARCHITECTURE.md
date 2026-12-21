@@ -17,7 +17,7 @@ refusal and every run that stops.
 > names, and records what happened.
 
 **What this repo is not.** It holds no content: no rule, no workflow, no component source. Component
-source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-domains`. It never changes a
+source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-conformance`. It never changes a
 snapshot, and it reaches the world only through the platform's effect component.
 
 ## 2. Where it sits
@@ -127,7 +127,7 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   no value.
 - **The run commits when it ends in a declared outcome.** A refusal or a closure failure commits
   nothing.
-- **Each stored record carries its State Atom envelope** (paper 03, section 4.5). Before it commits,
+- **Each stored record carries its record envelope** (design 3b §2.3). Before it commits,
   the runtime stamps each changed record's envelope, beside its fields: its `revision`, its lifecycle
   `state`, `written_by`, the workflow and the run, and the `snapshot` the run executed under. A
   component reaches only the fields, so it never sees an envelope.
@@ -205,11 +205,31 @@ catch it.
   the publisher's trail holds into the subscriber's trail, in an entry of its own, and skips one
   the trail holds already. The subscriber's listener reaches it through a member event path, and
   the subscriber's own constitution authorizes the run;
-- **the web edge:** one form per operation, on this host only. A domain that keeps each caller's
-  records also gets a page per person, `/home?caller=<name>`. The edge builds it from the snapshot
-  alone. It runs each view, an operation that finds the caller's account, takes no input and only
-  reads, and shows what it gives as a table. Every other operation is a form that carries the
-  caller's name. The page reaches the records only through declared operations.
+- **the service request:** a workflow names the requests it makes, each under another member's
+  service contract (`DBSC`). When its run ends in the outcome a request names, the run's commit
+  writes the request into the caller's trail: the request identity, the record it is about, and
+  the fields it takes. A field taken as `reference` holds a keyed hash of the record's identity and
+  the provider's name, under the caller's secret. For each request the manifest permits, the relay
+  copies the request into the provider's trail without the record, names the caller as its sender,
+  and refuses a request that comes again under its identity with other content. The provider's
+  listener takes it through a `service` path, once, and the provider's commit writes the reply:
+  the outcome and only the fields the contract's reply gives. The relay carries the reply back, and
+  the caller's listener takes it through a `reply` path, with the record the request was about as
+  its input. A reply path's join holds that record to the waiting state, so a late reply changes
+  nothing;
+- **the interactive request:** a workflow step that names `ask` calls another member's interactive
+  service at once, through the `Asker` its `Places` holds. `asker` lets a caller ask only what a
+  permit names, and `answer` runs the provider's service path under the provider's own
+  constitution. The step ends in the reply's outcome, or in `no_reply` when no asker, permit or
+  timely reply exists. The reply's fields reach the later steps of the run, and never the public
+  response, the trail or the evidence (D123);
+- **the web interface:** one server for every domain release it is given, on this host only (D122).
+  It changes no store: it refuses to start on a store that activation has not brought in line with
+  its release (decision 7). It routes each request to the domain whose operation it names.
+  A person signs in by name. Their page offers each operation whose authorization admits that name,
+  as a form with one typed control per declared entry, and shows the egress's message and public
+  response. A name that may list a domain's records reads its views. The server holds no code for
+  any one domain, and the runtime still judges every request.
 
 **It never:**
 
@@ -225,7 +245,7 @@ catch it.
 
 ## 7. Try it: run Collatz
 
-Seal and build everything with the regression first (`.github/process/regression.sh --live`). Then
+Seal and build everything with the regression first (`pgc-ri2-conformance/conform.sh --clean`). Then
 run every run case, and serve the web edge:
 
 ```sh
@@ -259,11 +279,13 @@ crates/
     runtime/     crate pgc-ri2-runtime, binary run: one request through the plan, and each delivery after it
                  binary deliver: the listener on demand at a given time, a parked event's release, a repeat delivery
                  binary relay: each event a federation's manifest subscribes, into the subscriber's trail
+                 binary ready: readiness at a release, which checks and reports, and READ_RECORD_TYPE
+                 binary activate: activation at a release, at the store revision the operator approved
     checks/      binary check-component: the six checks
                  binary run-cases: every run case, end to end
                  binary check-store: the platform's store component, end to end
                  binary stand-in: a stand-in mail server, for an offline run
-    http/        binary serve: the web edge on 127.0.0.1
+    http/        binary serve: the web interface on 127.0.0.1
 ```
 
 ## 9. Rules this repo enforces
@@ -281,7 +303,7 @@ crates/
 
 ```sh
 cargo test
-cd ~/protocol-governed-computing-ri2 && bash .github/process/regression.sh
+cd ~/protocol-governed-computing-ri2 && bash pgc-ri2-conformance/conform.sh
 ```
 
 The unit tests plant broken plans that the runtime must refuse. The regression builds each
@@ -291,7 +313,7 @@ request from a foreign `Origin` it must refuse.
 
 ## 11. Where the architecture is explained
 
-- `pgc-ri2-transformation/reference/DESIGN.md`: the determination contract
+- `pgc-ri2-transformation/design/DESIGN.md`: the determination contract
   (Part III), closure at execution (§12), and the implementation set.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
 - `.github/process/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.

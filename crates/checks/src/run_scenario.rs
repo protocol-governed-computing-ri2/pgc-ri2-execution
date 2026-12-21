@@ -27,7 +27,7 @@
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{clock_ms, deliver, raise_due, reconcile, serve_all, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, clock_ms, deliver, raise_due, recover, serve_all, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -81,7 +81,7 @@ fn go() -> Result<bool, String> {
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    let places = Places { data: flag("data")?.into() };
+    let places = Places { data: flag("data")?.into(), ask: None };
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     let story = read_json(Path::new(&scenario))?;
@@ -91,10 +91,14 @@ fn go() -> Result<bool, String> {
         return Err(format!("{} already holds what earlier runs kept, and a scenario starts from an empty store", store.display()));
     }
     std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
-    for id in reconcile(&snap, &places.data)? {
-        println!("reconciled intent {id}");
+    for line in recover(&snap, &places.data, &evidence)? {
+        println!("{line}");
     }
 
+    // activation establishes each record type in the new store before the first request
+    for (ns, kind, outcome) in activate(&snap, &places.data, &HashMap::new())? {
+        println!("activation: {ns} {kind} {outcome}");
+    }
     let operations = snap.operations();
     let mut rows: Vec<String> = Vec::new();
     let mut reached: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();

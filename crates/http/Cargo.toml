@@ -16,5 +16,3 @@ pgc-ri2-runtime = { path = "../runtime" }
 pgc-ri2-host = { path = "../host" }
 # Declared need: the value model a request and a reply are written in.
 pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
-# Declared need: the first-start page writes the mailbox's secrets file in the form the mail crate reads (C6-4).
-pgc-ri2-mail = { path = "../mail" }

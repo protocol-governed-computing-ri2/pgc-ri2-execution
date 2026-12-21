@@ -1,5 +1,5 @@
-//! `deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--release <event_id> | --again <event_id>]`:
-//! the platform scheduler's listener, on demand (paper 04, section 7).
+//! `deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--federation <manifest snapshot>] [--release <event_id> | --again <event_id>]`:
+//! the platform scheduler's listener, on demand (design 3c §7).
 //!
 //! - **With no option, it delivers what the domain's trail owes.** Each event goes to every
 //!   operation whose ingress listens for it, one delivery at a time, until the listener owes none.
@@ -7,19 +7,21 @@
 //!   release.
 //! - **`--release <event_id>` is the operator's release of a parked event (E4).** The listener then
 //!   delivers it, and the events about the same record that waited behind it, in order.
-//! - **`--now <time>` gives the scheduler the time** (paper 05, section 2.4). It raises each time
+//! - **`--now <time>` gives the scheduler the time** (design 3d §2.4). It raises each time
 //!   event due by then before it delivers, so a test needs no waiting. The time is one the trail
 //!   stamps, such as `2026-12-11T09:00:00.000Z`, or `+<seconds>` past the clock. With no `--now`,
 //!   the scheduler reads the clock.
+//! - **`--federation <manifest snapshot>` lets a delivered run ask.** An ask step then reaches each
+//!   interactive service the sealed manifest permits the domain. With no manifest it ends in `no_reply`.
 //! - **`--again <event_id>` delivers an event a second time, as a broker might (E2).** A listener that
 //!   has settled the event drops the repeat by its delivery key, and a delivery record says so.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{clock_ms, deliver, deliver_again, ms_of, raise_due, release, Places, Snapshot};
+use pgc_ri2_runtime::{clock_ms, deliver, deliver_again, federated, ms_of, raise_due, recover, release, Places, Snapshot};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--release <event_id> | --again <event_id>]";
+const USAGE: &str = "usage: deliver <snapshot> <domain> --data <dir> --evidence <dir> --fuel <units> [--now <time>] [--federation <manifest snapshot>] [--release <event_id> | --again <event_id>]";
 
 fn main() {
     std::process::exit(match go() {
@@ -44,7 +46,7 @@ fn go() -> Result<i32, String> {
             i += 1;
         }
     }
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "now", "release", "again"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "now", "release", "again", "federation"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of deliver. {USAGE}"));
     }
     if flags.contains_key("release") && flags.contains_key("again") {
@@ -53,9 +55,15 @@ fn go() -> Result<i32, String> {
     let [snapshot, domain] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    let places = Places { data: flag("data")?.into() };
+    let mut places = Places { data: flag("data")?.into(), ask: None };
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
+    if let Some(m) = flags.get("federation") {
+        places.ask = Some(federated(&PathBuf::from(m), &[&snap], &places.data, &evidence, fuel)?);
+    }
+    for line in recover(&snap, &places.data, &evidence)? {
+        println!("{line}");
+    }
     let host = Host::default();
     if let Some(id) = flags.get("again") {
         println!("dropped {} repeats of {id}", deliver_again(&snap, &places, &domain, id)?);

@@ -8,25 +8,26 @@
 //! **A side effect reaches the world only through the platform (D23).** The host links one function
 //! into a domain side effect: the one its step's door serves.
 //!
-//! - `pgc.mutate_external(ptr, len) -> status` runs the platform's effect component on the entry. It
-//!   gives 0 when the platform reports `mutated`, 1 for `not_mutated`, 2 for `unknown` and 3 for
-//!   `unchanged`.
+//! - `pgc.mutate_external(ptr, len) -> status` runs the platform's effect component on the entry,
+//!   wrapped with the entry's digest and its key (D131). It gives 0 when the platform reports
+//!   `mutated`, 1 for `not_mutated`, 2 for `unknown` and 3 for `unchanged`. The run's n-th entry
+//!   takes the key SHA-256 of `<run's effect key>:<n>`, so a run that runs again gives each entry
+//!   the key it had.
 //! - `pgc.observe_external(ptr, len) -> answer` runs the platform's observing component on the query,
 //!   and writes the component's reply into the side effect's memory.
 //!
 //! The host links its primitives only into those two platform components:
 //! `pgc.log_append(ptr, len) -> position` appends one line to the intents-and-receipts log and gives
-//! its line number, or -1; `pgc.target_append(ptr, len) -> status` hands one entry to the place the
+//! its line number, or -1; `pgc.log_find(ptr, len) -> answer` gives what the log holds for one key
+//! ([`log_find`]); `pgc.target_append(ptr, len) -> status` hands one entry to the place the
 //! side effect is bound to, and gives the status above; `pgc.target_query(ptr, len) -> answer` asks
 //! the bound place one question and writes its answer into the component's memory. A place is a local
-//! file, which takes appends only, or an outside system such as a mail server (`Outside`). A
-//! transform gets no function at all. A component that imports anything else fails to start.
+//! file, which takes appends only, or an outside system such as a mail server (`Outside`). Each place
+//! keeps an entry whose key it already holds, and gives 3. A transform gets no function at all. A
+//! component that imports anything else fails to start.
 //!
-//! **A record store is reached only through the platform's store component.** The host links one
-//! primitive into that component alone, `pgc.record(ptr, len) -> answer`. It hands the component's command,
-//! canonical JSON, to the store the runtime gives, and writes the store's reply into the component's
-//! memory through its `alloc`. `answer` packs the reply as `run` does. The store stages every write,
-//! and the runtime decides whether the run commits.
+//! **No component reaches a record.** The platform's state workflows alone read and change records
+//! (D104, D110), so the host links no record primitive into any component.
 //!
 //! **A domain's secret is reached only through the platform's keyed-hash component (C14).** The host
 //! links one primitive into that component alone, `pgc.secret_hash(ptr, len) -> answer`: it gives
@@ -34,10 +35,6 @@
 //! as `run` packs a reply. A domain side effect reaches the component through one function,
 //! `pgc.keyed_hash(ptr, len) -> answer`, and gets the component's reply. The host keeps the secret, so
 //! no component ever holds it. Checks and run cases use [`STAND_IN_SECRET`] in place of a domain's own.
-//!
-//! **A domain side effect reaches its records only through that store component.** The host links one
-//! function into it, `pgc.store_records(ptr, len) -> answer`. It runs the platform's store component on
-//! the command, under the run's fuel, and writes the component's reply into the side effect's memory.
 
 use std::cell::RefCell;
 use std::io::Write;
@@ -100,21 +97,26 @@ pub struct Effects {
     pub target: Target,
     /// When true, the place refuses every write. Component checks use it to plant a failing store.
     pub target_refuses: bool,
+    /// The run's effect key: 64 lowercase hex characters the runtime works out from the run's cause,
+    /// so a run that runs again after a stop gives the same key (D131). The host keys the run's
+    /// n-th entry with SHA-256 of `<key>:<n>`.
+    pub key: String,
+    /// How many entries the run has handed the platform's effect component so far.
+    pub handed: Rc<std::cell::Cell<u32>>,
 }
 
-/// The door to a domain's records: the platform's store component, and the store the run reaches.
-#[derive(Clone)]
-pub struct Door {
-    pub platform: Component,
-    pub records: Rc<RefCell<dyn Records>>,
-    /// The fuel the host adds to the side effect for each record a store read returns (B1).
-    pub per_record: u64,
-    /// The fuel the host adds for each byte of each store reply (B1).
-    pub per_byte: u64,
-    /// The most fuel the run may hold in all: the node's ceiling.
-    pub ceiling: u64,
-    /// The bytes of every store reply the side effect was handed, so far.
-    pub handed: Rc<std::cell::Cell<u64>>,
+impl Effects {
+    /// The key of the next entry the run hands the platform's effect component.
+    fn next_key(&self) -> String {
+        let n = self.handed.get() + 1;
+        self.handed.set(n);
+        hex(&Sha256::digest(format!("{}:{n}", self.key).as_bytes()))
+    }
+}
+
+/// Lowercase hex of `bytes`.
+pub fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The door to a domain's secret: the platform's keyed-hash component, and the secret it hashes with.
@@ -178,8 +180,6 @@ pub trait Records {
 #[derive(Default)]
 struct Ctx {
     effects: Option<Effects>,
-    records: Option<Rc<RefCell<dyn Records>>>,
-    door: Option<Door>,
     /// The door to the domain's secret, for a domain side effect that imports `pgc.keyed_hash`.
     keyed: Option<Keyed>,
     /// The secret, for the platform's keyed-hash component alone.
@@ -187,10 +187,6 @@ struct Ctx {
     /// Fuel the platform's effect component used inside this run. The host adds it to the run's own
     /// fuel when the run ends, and refuses a run whose total passes its fuel.
     nested: u64,
-    /// The fuel the run started with.
-    start: u64,
-    /// Fuel the host added during the run, for the records the store handed back (B1).
-    credited: u64,
 }
 
 impl Default for Host {
@@ -206,7 +202,9 @@ impl Default for Host {
 
 /// Every import this host provides, as `component.name`. A snapshot whose components import anything else
 /// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
-pub const PROVIDES: [&str; 9] = ["pgc.keyed_hash", "pgc.log_append", "pgc.mutate_external", "pgc.observe_external", "pgc.record", "pgc.secret_hash", "pgc.store_records", "pgc.target_append", "pgc.target_query"];
+/// No component reaches a record: the platform's state workflows alone read and change records (D104),
+/// so the host provides neither `pgc.record` nor `pgc.store_records`.
+pub const PROVIDES: [&str; 8] = ["pgc.keyed_hash", "pgc.log_append", "pgc.log_find", "pgc.mutate_external", "pgc.observe_external", "pgc.secret_hash", "pgc.target_append", "pgc.target_query"];
 
 impl Host {
     /// Load a component. Refuses bytes that are not a valid core module.
@@ -226,7 +224,7 @@ impl Host {
         let engine = self.engine.clone();
         let wired = match effects.serves.as_str() {
             "mutate_external" => linker.func_wrap("pgc", "mutate_external", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-                let bytes = nested_platform(&engine, &mut caller, at, len)?;
+                let bytes = nested_mutate(&engine, &mut caller, at, len)?;
                 MUTATE_REPLIES.iter().position(|r| *r == bytes.as_slice()).map(|n| n as u32).ok_or_else(|| {
                     wasmi::Error::new(format!("the platform's effect component replied {}", String::from_utf8_lossy(&bytes)))
                 })
@@ -241,12 +239,6 @@ impl Host {
             return Run::Trap(e.to_string());
         }
         run_on(&linker, Ctx { effects: Some(effects.clone()), ..Ctx::default() }, component, request, fuel)
-    }
-
-    /// Run the platform's store component once on `request`, with `fuel` units of fuel. The component
-    /// reaches `records` through `pgc.record`, and nothing else.
-    pub fn run_store(&self, component: &Component, request: &[u8], fuel: u64, records: Rc<RefCell<dyn Records>>) -> Run {
-        run_on(&store_linker(&self.engine), Ctx { records: Some(records), ..Ctx::default() }, component, request, fuel)
     }
 
     /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
@@ -274,50 +266,28 @@ impl Host {
         }
         run_on(&linker, Ctx { keyed: Some(keyed.clone()), ..Ctx::default() }, component, request, fuel)
     }
-
-    /// Run a domain side effect once on `request`, with `fuel` units of fuel shared with the
-    /// platform's store component. The side effect reaches the records only through `door`.
-    pub fn run_with_store(&self, component: &Component, request: &[u8], fuel: u64, door: &Door) -> Run {
-        let mut linker = Linker::new(&self.engine);
-        let engine = self.engine.clone();
-        let wired = linker.func_wrap("pgc", "store_records", move |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-            let command = read(&caller, at, len)?;
-            let door = caller.data().door.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
-            let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
-            let before = door.records.borrow().returned();
-            let ctx = Ctx { records: Some(door.records.clone()), ..Ctx::default() };
-            match run_on(&store_linker(&engine), ctx, &door.platform, &command, left) {
-                Run::Reply { bytes, fuel } => {
-                    caller.data_mut().nested += fuel;
-                    // each record and each byte the store handed back earns the side effect its fuel,
-                    // up to the node's ceiling (B1)
-                    door.handed.set(door.handed.get() + bytes.len() as u64);
-                    let held = caller.data().start.saturating_add(caller.data().credited);
-                    let earned = door.per_record.saturating_mul(door.records.borrow().returned().saturating_sub(before))
-                        .saturating_add(door.per_byte.saturating_mul(bytes.len() as u64))
-                        .min(door.ceiling.saturating_sub(held));
-                    if earned > 0 {
-                        let now = caller.get_fuel()?;
-                        caller.set_fuel(now + earned)?;
-                        caller.data_mut().credited += earned;
-                    }
-                    give(&mut caller, &bytes)
-                }
-                Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
-                Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's store component stopped: {e}"))),
-            }
-        });
-        if let Err(e) = wired {
-            return Run::Trap(e.to_string());
-        }
-        run_on(&linker, Ctx { door: Some(door.clone()), ..Ctx::default() }, component, request, fuel)
-    }
 }
 
 /// Run the platform component bound to the calling side effect on the bytes at `at`, under the run's
 /// fuel, and give its reply.
 fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::Error> {
     let entry = read(&*caller, at, len)?;
+    nested_run(engine, caller, entry)
+}
+
+/// Run the platform's effect component on the entry at `at`, wrapped with the entry's digest and
+/// key: `{"digest":<64 hex>,"entry":<entry>,"key":<64 hex>}`. The component keeps the digest in
+/// its log in place of the entry, and replays the receipt a key already holds (D131).
+fn nested_mutate(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::Error> {
+    let entry = read(&*caller, at, len)?;
+    let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+    let mut wrapped = format!(r#"{{"digest":"{}","entry":"#, hex(&Sha256::digest(&entry))).into_bytes();
+    wrapped.extend_from_slice(&entry);
+    wrapped.extend_from_slice(format!(r#","key":"{}"}}"#, effects.next_key()).as_bytes());
+    nested_run(engine, caller, wrapped)
+}
+
+fn nested_run(engine: &Engine, caller: &mut Caller<'_, Ctx>, entry: Vec<u8>) -> Result<Vec<u8>, wasmi::Error> {
     let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
     let left = caller.get_fuel()?.saturating_sub(caller.data().nested);
     let ctx = Ctx { effects: Some(effects.clone()), ..Ctx::default() };
@@ -329,20 +299,6 @@ fn nested_platform(engine: &Engine, caller: &mut Caller<'_, Ctx>, at: u32, len: 
         Run::OutOfFuel => Err(wasmi::Error::from(TrapCode::OutOfFuel)),
         Run::Trap(e) => Err(wasmi::Error::new(format!("the platform's {} component stopped: {e}", effects.serves))),
     }
-}
-
-/// The linker for the platform's store component: `pgc.record`, and nothing else.
-fn store_linker(engine: &Engine) -> Linker<Ctx> {
-    let mut linker = Linker::new(engine);
-    linker
-        .func_wrap("pgc", "record", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
-            let command = read(&caller, at, len)?;
-            let records = caller.data().records.clone().ok_or_else(|| wasmi::Error::new("no record store bound"))?;
-            let reply = records.borrow_mut().call(&command).map_err(|e| wasmi::Error::new(format!("the record store refused: {e}")))?;
-            give(&mut caller, &reply)
-        })
-        .expect("one primitive");
-    linker
 }
 
 /// The linker for the platform's keyed-hash component: `pgc.secret_hash`, and nothing else.
@@ -386,6 +342,8 @@ fn platform_linker(engine: &Engine) -> Linker<Ctx> {
                     return Ok(1u32);
                 }
                 Ok(match &effects.target {
+                    // a local place that already holds a line with the entry's key keeps it (D131)
+                    Target::File(path) if holds_key(path, &line) => 3,
                     Target::File(path) => if append(path, &line).is_some() { 0 } else { 1 },
                     Target::Outside(o) => o.borrow_mut().mutate(&line),
                 })
@@ -402,8 +360,44 @@ fn platform_linker(engine: &Engine) -> Linker<Ctx> {
                 give(&mut caller, &answer)
             })
         })
-        .expect("the three primitives have distinct names");
+        .and_then(|l| {
+            l.func_wrap("pgc", "log_find", |mut caller: Caller<'_, Ctx>, at: u32, len: u32| {
+                let key = read(&caller, at, len)?;
+                let effects = caller.data().effects.clone().ok_or_else(|| wasmi::Error::new("no effects bound"))?;
+                let answer = log_find(&effects.log, &String::from_utf8_lossy(&key));
+                give(&mut caller, answer.as_bytes())
+            })
+        })
+        .expect("the four primitives have distinct names");
     linker
+}
+
+/// What the log holds for `key`: `{"intent":<n>,"outcome":"<outcome>"}` when the key's latest intent
+/// has a receipt, `{"intent":<n>}` when it has none, and `{}` when no intent carries the key. An
+/// intent line ends with `"key":"<key>","record":"intent"}`, and a receipt line starts with
+/// `{"intent":<n>,`, as the platform's effect component and the runtime's reconcile write them.
+pub fn log_find(log: &PathBuf, key: &str) -> String {
+    let text = std::fs::read_to_string(log).unwrap_or_default();
+    let tail = format!(r#""key":"{key}","record":"intent"}}"#);
+    let Some(n) = text.lines().enumerate().filter(|(_, l)| l.ends_with(&tail)).map(|(i, _)| i + 1).last() else {
+        return "{}".into();
+    };
+    let head = format!(r#"{{"intent":{n},"#);
+    let outcome = text.lines().filter(|l| l.starts_with(&head) && l.ends_with(r#""record":"receipt"}"#))
+        .filter_map(|l| l.split(r#""outcome":""#).nth(1).and_then(|r| r.split('"').next())).last();
+    match outcome {
+        Some(o) => format!(r#"{{"intent":{n},"outcome":"{o}"}}"#),
+        None => format!(r#"{{"intent":{n}}}"#),
+    }
+}
+
+/// Whether the local place at `path` holds a line that ends as `line` does, with the entry's key:
+/// `,"key":"<64 hex>"}`.
+fn holds_key(path: &PathBuf, line: &[u8]) -> bool {
+    let line = String::from_utf8_lossy(line);
+    let Some(at) = line.rfind(r#","key":""#) else { return false };
+    let tail = &line[at..];
+    std::fs::read_to_string(path).unwrap_or_default().lines().any(|l| l.ends_with(tail))
 }
 
 /// Append `line` and a newline to `path`. Gives the line's number, counting from 1.
@@ -426,7 +420,7 @@ fn read(caller: &Caller<'_, Ctx>, at: u32, len: u32) -> Result<Vec<u8>, wasmi::E
 }
 
 fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8], fuel: u64) -> Run {
-    let mut store = Store::new(linker.engine(), Ctx { start: fuel, ..ctx });
+    let mut store = Store::new(linker.engine(), ctx);
     if let Err(e) = store.set_fuel(fuel) {
         return Run::Trap(e.to_string());
     }
@@ -444,7 +438,7 @@ fn run_on(linker: &Linker<Ctx>, ctx: Ctx, component: &Component, request: &[u8],
         Ok::<_, wasmi::Error>(bytes)
     })();
     let left = store.get_fuel().unwrap_or(0);
-    let given = fuel.saturating_add(store.data().credited);
+    let given = fuel;
     let used = (given - left).saturating_add(store.data().nested);
     match outcome {
         Ok(_) if used > given => Run::OutOfFuel,
@@ -484,6 +478,25 @@ impl Component {
 
 #[cfg(test)]
 mod tests {
+    /// D131: the log answers for a key with its latest intent, and that intent's receipt when it has one.
+    #[test]
+    fn the_log_answers_for_a_key_with_its_latest_intent_and_receipt() {
+        let log = std::env::temp_dir().join(format!("pgc-ri2-log-find-{}", std::process::id()));
+        let (k, other) = ("a".repeat(64), "b".repeat(64));
+        let line = |l: String| append(&log, l.as_bytes()).unwrap();
+        assert_eq!(log_find(&log, &k), "{}");
+        line(format!(r#"{{"digest":"d","key":"{k}","record":"intent"}}"#));
+        line(format!(r#"{{"intent":1,"key":"{k}","outcome":"not_mutated","record":"receipt"}}"#));
+        assert_eq!(log_find(&log, &k), r#"{"intent":1,"outcome":"not_mutated"}"#);
+        line(format!(r#"{{"digest":"d","key":"{other}","record":"intent"}}"#));
+        line(format!(r#"{{"asks":"send","digest":"d","key":"{k}","record":"intent"}}"#));
+        assert_eq!(log_find(&log, &k), r#"{"intent":4}"#, "the key's latest intent has no receipt yet");
+        line(format!(r#"{{"intent":4,"key":"{k}","outcome":"mutated","record":"receipt"}}"#));
+        assert_eq!(log_find(&log, &k), r#"{"intent":4,"outcome":"mutated"}"#);
+        assert_eq!(log_find(&log, &other), r#"{"intent":3}"#);
+        let _ = std::fs::remove_file(&log);
+    }
+
     use super::*;
 
     #[test]

@@ -18,12 +18,12 @@ name = "run-scenario"
 path = "src/run_scenario.rs"
 
 [[bin]]
-name = "stand-in"
-path = "src/stand_in.rs"
+name = "run-state-cases"
+path = "src/run_state_cases.rs"
 
 [[bin]]
-name = "check-store"
-path = "src/check_store.rs"
+name = "stand-in"
+path = "src/stand_in.rs"
 
 [dependencies]
 # Declared need: the host that loads and runs the component under fuel.

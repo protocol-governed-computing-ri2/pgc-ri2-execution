@@ -51,7 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -173,12 +173,14 @@ fn go() -> Result<bool, String> {
                 }
             }
         }
-        let request: Map = Map(request.0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_))).collect());
+        let request: Map = Map(request.0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_) | Value::Bool(_))).collect());
         let state = std::env::temp_dir().join(format!("pgc-run-{}-{number}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
         stand_in_secret(&state, &domain)?;
-        let places = Places { data: state.clone() };
+        // readiness establishes each record type in the empty store, as a release does
+        activate(&snap, &state, &HashMap::new())?;
+        let places = Places { data: state.clone(), ask: None };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -338,12 +340,31 @@ fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
             let v = from_canonical(&bytes).map_err(|r| r.0)?;
             let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
             // a carried field is the one value an entry may hold, since its event declares it and a
-            // ledger law keeps personal data out of it (paper 04, section 4); the text leaves it out
+            // ledger law keeps personal data out of it (design 3c §4); the text leaves it out
             let bare: Vec<Value> = log.iter().map(without_carried_fields).collect();
             Ok((log, String::from_utf8_lossy(&canonical(&Value::List(bare)).map_err(|r| r.0)?).into_owned()))
         }
         Err(_) => Ok((Vec::new(), String::new())),
     }
+}
+
+/// Each member the log's entries name as a request's `provider`, at any depth.
+fn members_named(log: &[Value]) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Map(m) => for (k, x) in &m.0 {
+                match (k.as_str(), x.as_str()) {
+                    ("provider", Some(p)) => out.push(p.to_string()),
+                    _ => walk(x, out),
+                }
+            },
+            Value::List(l) => l.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    log.iter().for_each(|e| walk(e, &mut out));
+    out
 }
 
 /// The records a domain's store holds, by type and identifier.
@@ -444,13 +465,14 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let _ = std::fs::remove_dir_all(&state);
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     stand_in_secret(&state, domain)?;
-    let places = Places { data: state.clone() };
+    activate(snap, &state, &HashMap::new())?;
+    let places = Places { data: state.clone(), ask: None };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(case);
     let mut reached = 0;
     let strings = |v: Option<&Value>, ids: &HashMap<String, String>| -> Map {
-        Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_))).collect())
+        Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_) | Value::Bool(_))).collect())
     };
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
         let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
@@ -508,7 +530,10 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             wrong.push(format!("the request log holds {} entries, and {reached} runs reached the domain", log.len()));
         }
         // each entry names its run's outcome and result class, so a value equal to one is vocabulary
-        let named = |v: &str| log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
+        // and a member a request names as its provider is the platform's name for that member
+        let members = members_named(&log);
+        let named = |v: &str| members.iter().any(|m| m == v)
+            || log.iter().any(|e| [e.str_at(&["outcome"]), e.str_at(&["result_class"])].contains(&Some(v)));
         for v in content.iter().filter(|v| !named(v) && holds_word(&log_text, v)) {
             wrong.push(format!("the request log holds the content {v:?}"));
         }

@@ -3,7 +3,7 @@
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
-//! **Each stored record carries its State Atom envelope** (paper 03, section 4.5), kept beside its
+//! **Each stored record carries its record envelope** (design 3b §2.3), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
 //! `state`; `written_by`, the workflow and the run, by its interaction digest; and the `snapshot` the
 //! run executed under. The runtime stamps the envelopes of a run's changes before it commits. A
@@ -12,6 +12,12 @@
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
 //! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
 //!   that file over the store. A run that never commits leaves the file as it was (SM-7a).
+//! - **A commit takes the store's lock, checks the store's revision, and writes** (decision 8,
+//!   design 3b §7.1). The lock is a file beside the store, `records.lock`, that one commit creates and
+//!   removes. Under the lock, the commit compares the store on disk with the store the run opened. A
+//!   store another run changed in between refuses the commit, and the runtime runs the workflow
+//!   again against the new revision. The check covers the whole store, so it is stricter than one
+//!   check per record the run read; partitions wait for slice 3.
 //! - **A guard beside the store names its last commit.** Before the rename, a commit writes
 //!   `records.guard`: the digest of the store before it and after it. The store opens only when its
 //!   digest is one of the two, so a store changed outside the runtime is refused. A store that does
@@ -51,8 +57,11 @@
 //!   its type declares and no record of the type requires.
 //! - **The platform writes ownership.** A new account takes the caller's name in its identity field.
 //!   A new owned record takes the caller's account in its owner field. A component never names either.
-//! - **The caller reaches only their own records.** A record another account owns reads as
-//!   `not_found`, and a list leaves it out. A link is reachable when the records at both its ends
+//!   An operation that names no account, such as a run an event starts, names the owner itself: the
+//!   account its input gives (D138).
+//! - **The caller reaches only their own records.** Under an operation that names an account, a record
+//!   another account owns reads as `not_found`, and a list leaves it out. An operation that names no
+//!   account reaches every record its authorization admits it to. A link is reachable when the records at both its ends
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
 
 use pgc_ri2_host::Records;
@@ -75,6 +84,35 @@ pub struct RecordStore {
     /// The domain's secret, for a record type identified by a keyed address (D49). The runtime sets
     /// it from the platform's secrets folder; checks and run cases use the stand-in secret.
     pub secret: Option<Vec<u8>>,
+    /// Each record an update reached since the store opened, as `(type, id)`: an update that moves
+    /// only the record's state changes no field, and still changes the record.
+    touched: Vec<(String, String)>,
+}
+
+/// What a commit that lost the revision check says.
+pub const LOST: &str = "another run committed first, so the store's revision changed";
+
+/// The store's lock: a file one commit creates, and removes when it is done. A commit that finds
+/// it waits, within a bound.
+struct Lock(PathBuf);
+
+impl Lock {
+    fn take(path: PathBuf) -> Result<Lock, String> {
+        for _ in 0..5000 {
+            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(_) => return Ok(Lock(path)),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+        Err(format!("{} stays held, so the store cannot commit", path.display()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
 }
 
 fn map(v: &Value) -> Map {
@@ -120,7 +158,7 @@ impl RecordStore {
         if !known {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
         }
-        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None })
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new() })
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
@@ -136,11 +174,43 @@ impl RecordStore {
         self.staged
     }
 
-    /// Write every staged change, whole: a new file beside the store, renamed over it.
+    /// Write every staged change, whole: a new file beside the store, renamed over it. An error
+    /// when another run committed since this store opened.
     pub fn commit(&mut self) -> Result<(), String> {
+        if self.commit_checked()? { Ok(()) } else { Err(LOST.to_string()) }
+    }
+
+    /// [`commit`](Self::commit), under the store's lock. False when the store on disk is no longer
+    /// the one this store opened: another run committed first, so this commit writes nothing.
+    pub fn commit_checked(&mut self) -> Result<bool, String> {
+        self.commit_then(|_| Ok(())).map(|(won, _)| won)
+    }
+
+    /// [`commit_checked`](Self::commit_checked), then `after` over the committed store while the
+    /// lock is still held, so what it publishes follows the store's commits in order. It gives
+    /// whether the commit won, and what `after` refused, if anything. A refusal of `after` leaves
+    /// the commit in place.
+    pub fn commit_then(&mut self, published: impl FnOnce(&RecordStore) -> Result<(), String>) -> Result<(bool, Option<String>), String> {
         if !self.staged {
-            return Ok(());
+            return Ok((true, None));
         }
+        if let Some(dir) = self.path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let _lock = Lock::take(self.path.with_extension("lock"))?;
+        let now = match std::fs::read(&self.path) {
+            Ok(bytes) => digest(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
+            Err(e) => return Err(format!("{}: {e}", self.path.display())),
+        };
+        if now != self.on_disk {
+            return Ok((false, None));
+        }
+        // each commit advances the store's sequence, which run identities derive from (H10)
+        let mut data = map(&self.data);
+        data.insert("sequence".into(), Value::Int(self.sequence() + 1));
+        data.0.sort_by(|x, y| x.0.cmp(&y.0));
+        self.data = Value::Map(data);
         let bytes = canonical_value(&self.data).map_err(|e| e.0)?;
         if let Some(dir) = self.path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -157,11 +227,77 @@ impl RecordStore {
         replace(&self.path, &bytes)?;
         self.on_disk = after;
         self.opened = self.data.clone();
+        self.touched.clear();
         self.staged = false;
-        Ok(())
+        Ok((true, published(self).err()))
     }
 
-    /// Stamp the State Atom envelope of each record the run changed (paper 03, section 4.5). `state_of`
+    /// How many commits the store holds: 0 for a new store.
+    pub fn sequence(&self) -> i64 {
+        match map(&self.data).get("sequence") { Some(Value::Int(n)) => *n, _ => 0 }
+    }
+
+    /// The file that holds the store.
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    /// One named part of the store beside its records: `types`, the record types readiness
+    /// established, or `requests`, each request identity the runtime bound.
+    pub fn part(&self, key: &str) -> Map {
+        map(&self.data).get(key).map(map).unwrap_or_default()
+    }
+
+    /// Stage one named part of the store. It commits with the store's other writes.
+    pub fn set_part(&mut self, key: &str, part: Map) {
+        let mut data = map(&self.data);
+        data.insert(key.into(), Value::Map(part));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
+    /// True when the store holds at least one record.
+    pub fn holds_records(&self) -> bool {
+        map(&self.data).get("records").map(map).unwrap_or_default().0.iter().any(|(_, t)| !map(t).0.is_empty())
+    }
+
+    /// The record envelope of the record of type `kind` with identifier `id`: its revision, state,
+    /// writer and snapshot.
+    pub fn envelope(&self, kind: &str, id: &str) -> Option<Value> {
+        map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id])).cloned()
+    }
+
+    /// Migrate every record of `kind` to its successor declaration (`UPDATE_RECORD_TYPE`): each record
+    /// takes the value `add` gives each new field, and drops each field `drop` names. The caller stamps
+    /// the envelopes. Gives how many records changed.
+    pub fn migrate(&mut self, kind: &str, add: &[(String, Value)], drop: &[String]) -> usize {
+        let mut table = self.table(kind);
+        let mut changed = 0;
+        for (_, r) in table.0.iter_mut() {
+            let mut m = map(r);
+            let before = m.0.len();
+            for (f, v) in add {
+                if m.get(f).is_none() {
+                    m.insert(f.clone(), v.clone());
+                }
+            }
+            m.0.retain(|(k, _)| !drop.contains(k));
+            m.0.sort_by(|x, y| x.0.cmp(&y.0));
+            if m.0.len() != before || !add.is_empty() {
+                changed += 1;
+            }
+            *r = Value::Map(m);
+        }
+        self.set_table(kind, table);
+        changed
+    }
+
+    /// Each record of type `kind`, by identifier.
+    pub fn records_of(&self, kind: &str) -> Map {
+        self.table(kind)
+    }
+
+    /// Stamp the record envelope of each record the run changed (design 3b §2.3). `state_of`
     /// gives the lifecycle state the run's workflow moves a type to, when it names one; otherwise a
     /// record keeps the state its envelope held. A removed record's envelope goes with it.
     pub fn stamp(&mut self, workflow: &str, run: &str, snapshot: &str, state_of: impl Fn(&str) -> Option<String>) {
@@ -201,6 +337,7 @@ impl RecordStore {
     pub fn discard(&mut self) {
         self.data = self.opened.clone();
         self.staged = false;
+        self.touched.clear();
     }
 
     /// Append one entry to the store's request log. It commits with the store's other writes.
@@ -219,7 +356,7 @@ impl RecordStore {
         map(&self.data).get("log").map(|l| l.list().to_vec()).unwrap_or_default()
     }
 
-    /// The listener's own part of the store (paper 04, section 7): `cursors`, by workflow and
+    /// The listener's own part of the store (design 3c §7): `cursors`, by workflow and
     /// partition; `deliveries`, one per attempt; `parked`, each with the events it holds; and `retry`,
     /// the events an operator released, by workflow, in order. A component never reaches it.
     pub fn listener(&self) -> Map {
@@ -253,7 +390,7 @@ impl RecordStore {
                 let change = match (b.get(&id), a.get(&id)) {
                     (None, Some(_)) => "created",
                     (Some(_), None) => "removed",
-                    (Some(x), Some(y)) if x != y => "updated",
+                    (Some(x), Some(y)) if x != y || self.touched.contains(&(kind.clone(), id.clone())) => "updated",
                     _ => continue,
                 };
                 out.push(Value::Map(Map(vec![("change".into(), Value::Str(change.into())), ("id".into(), Value::Str(id)), ("type".into(), Value::Str(kind.clone()))])));
@@ -361,8 +498,12 @@ impl RecordStore {
                 for (k, v) in change.0 {
                     record.insert(k, v);
                 }
+                if !self.touched.contains(&(kind.clone(), id.clone())) {
+                    self.touched.push((kind.clone(), id.clone()));
+                }
                 table.insert(id, Value::Map(record.clone()));
                 self.set_table(&kind, table);
+                self.staged = true;
                 Ok(reply("updated", vec![("record", Value::Map(record))]))
             }
             "erase" => {
@@ -430,6 +571,11 @@ pub struct RecordType {
     pub keyed: bool,
     /// Each field the store numbers, and the fields within whose values it numbers it (D50).
     pub numbered: Vec<(String, Vec<String>)>,
+    /// The fields that share one reservation: a value held in any of them is unavailable to every
+    /// other record, in any of them (H3).
+    pub reserves: Vec<String>,
+    /// Each field's declared type, so the store refuses a value of another type at commit (H1).
+    pub kinds: Vec<(String, String)>,
 }
 
 /// A field's value as text, so an identity may hold a whole number as well as text (D50).
@@ -478,6 +624,34 @@ impl Scope {
         Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant, returned: 0, repeat: 1, stretch: 1 })
     }
 
+    /// The fields of `kind` that are unique within the service (design 3b §7.4).
+    pub fn unique_fields(&self, kind: &str) -> Vec<String> {
+        self.types.get(kind).map(|t| t.unique.iter().filter(|(_, w)| w == "service").map(|(f, _)| f.clone()).collect()).unwrap_or_default()
+    }
+
+    /// The record of `kind`, other than `except`, whose `field` holds `value`, ignoring letter case and
+    /// the spaces at either end. A state workflow asks before it stages a create or an update, so a
+    /// value already in use ends in `duplicate`, and never in a failed commit.
+    /// True when another record holds `value` in `field`, or in any field that shares its reservation.
+    pub fn taken(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> bool {
+        let group = self.types.get(kind).map(|t| t.reserves.clone()).unwrap_or_default();
+        if group.iter().any(|f| f == field) {
+            group.iter().any(|f| self.holder(kind, f, value, except).is_some())
+        } else {
+            self.holder(kind, field, value, except).is_some()
+        }
+    }
+
+    pub fn holder(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> Option<String> {
+        let want = value.trim().to_lowercase();
+        if want.is_empty() {
+            return None;
+        }
+        self.store.table(kind).0.iter()
+            .find(|(id, r)| Some(id.as_str()) != except && map(r).get(field).and_then(Value::as_str).is_some_and(|v| v.trim().to_lowercase() == want))
+            .map(|(id, _)| id.clone())
+    }
+
     /// Check the whole store against the declared rules before it commits: each record holds its
     /// required fields, each unique field is unique within its owner or the service, no two records
     /// share an identity, each link joins two records that exist, and each link keeps its
@@ -491,6 +665,28 @@ impl Scope {
             for (id, record) in self.store.table(kind).0 {
                 if let Some(f) = t.required.iter().find(|f| record.get(f).is_none_or(|v| v.as_str() == Some(""))) {
                     return Err(format!("`{kind}` {id} holds no `{f}`, which it requires"));
+                }
+                // each value is of its field's declared type (H1)
+                for (f, ty) in &t.kinds {
+                    let fits = match (ty.as_str(), record.get(f)) {
+                        (_, None) => true,
+                        ("yes_no", Some(v)) => matches!(v, Value::Bool(_)),
+                        ("text" | "identifier" | "reference", Some(v)) => matches!(v, Value::Str(_)),
+                        ("whole_number", Some(v)) => matches!(v, Value::Int(_)),
+                        _ => true,
+                    };
+                    if !fits {
+                        return Err(format!("`{kind}` {id} holds a `{f}` that is not {ty}"));
+                    }
+                }
+                // the fields of one reservation hold no value another record holds in any of them (H3)
+                let mut mine = std::collections::HashSet::new();
+                for f in &t.reserves {
+                    if let Some(v) = record.str_at(&[f.as_str()]).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
+                        if mine.insert(v.clone()) && !seen.insert(("reservation".to_string(), String::new(), v)) {
+                            return Err(format!("two `{kind}` records share one value across {}, which share one reservation", t.reserves.join(", ")));
+                        }
+                    }
                 }
                 if let Some((a, b)) = &t.ends {
                     for end in [a, b] {
@@ -525,7 +721,14 @@ impl Scope {
                         _ => String::new(),
                     };
                     if let Some(v) = record.get(field) {
-                        if !seen.insert((field.clone(), owner, String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned())) {
+                        // text compares as a state workflow compares it: ignoring letter case and the
+                        // spaces at either end; an empty text holds no value
+                        let value = match v {
+                            Value::Str(t) if t.trim().is_empty() => continue,
+                            Value::Str(t) => t.trim().to_lowercase(),
+                            _ => String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned(),
+                        };
+                        if !seen.insert((field.clone(), owner, value)) {
                             return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
                         }
                     }
@@ -546,7 +749,7 @@ impl Scope {
         if let Some((a, b)) = &t.ends {
             return [a, b].iter().all(|end| record.str_at(&[end.as_str()]).is_some_and(|e| self.reaches(end, e)));
         }
-        if let Some(owner) = &t.owner {
+        if let Some(owner) = t.owner.as_ref().filter(|_| self.account.is_some()) {
             return record.str_at(&[owner.as_str()]).is_some() && record.str_at(&[owner.as_str()]) == self.account_id.as_deref();
         }
         match &self.account {
@@ -593,7 +796,7 @@ impl Scope {
             if let Some(f) = record.0.iter().map(|(k, _)| k).find(|k| !t.fields.contains(k)) {
                 return Err(format!("`{kind}` declares no field `{f}`"));
             }
-            let platform_writes = [t.owner.as_deref(), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
+            let platform_writes = [t.owner.as_deref().filter(|_| self.account.is_some()), self.account.as_ref().filter(|(a, _)| *a == kind).map(|(_, f)| f.as_str())];
             if let Some(f) = platform_writes.into_iter().flatten().find(|f| record.get(f).is_some()) {
                 return Err(format!("a component writes `{kind}.{f}`, which only the platform writes"));
             }
@@ -616,8 +819,12 @@ impl Scope {
             "create" => {
                 let mut record = cmd.get("record").and_then(Value::as_map).cloned().ok_or("create needs a `record` mapping")?;
                 if let Some(owner) = &t.owner {
-                    let id = self.account_id.clone().ok_or("the caller has no account, so no record can be owned")?;
-                    record.insert(owner.clone(), Value::Str(id));
+                    if self.account.is_some() {
+                        let id = self.account_id.clone().ok_or("the caller has no account, so no record can be owned")?;
+                        record.insert(owner.clone(), Value::Str(id));
+                    } else if record.get(owner).and_then(Value::as_str).is_none_or(str::is_empty) {
+                        return Err(format!("a `{kind}` names no `{owner}`, and the operation names no account to own it"));
+                    }
                 }
                 if let Some((a, field)) = self.account.clone().filter(|(a, _)| *a == kind) {
                     if let Some(id) = self.store.find(&a, &field, &self.caller)? {
@@ -646,7 +853,7 @@ impl Scope {
                 if t.keyed && cmd.get("id").is_none() {
                     let secret = self.store.secret.clone().ok_or("the domain's secret is missing, so the store cannot assign a keyed address")?;
                     let n = self.store.count(&kind);
-                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, n)));
+                    cmd.insert("id".into(), Value::Str(crate::address::keyed_address(&secret, &kind, n)));
                 }
                 cmd.insert("record".into(), Value::Map(record));
                 let out = self.store.command(&Value::Map(cmd))?;
@@ -986,6 +1193,38 @@ mod tests {
         assert!(RecordStore::open(path).is_err());
     }
 
+    // ---------- the revision check at commit ----------
+
+    #[test]
+    fn a_commit_after_another_runs_commit_writes_nothing() {
+        let path = tmp("revision");
+        let (mut first, mut second) = (RecordStore::open(path.clone()).unwrap(), RecordStore::open(path.clone()).unwrap());
+        call(&mut first, ADD_ANN);
+        call(&mut second, ADD_BOB);
+        assert!(second.commit_checked().unwrap());
+        // the first store opened before the second committed, so its commit loses
+        assert!(!first.commit_checked().unwrap());
+        assert_eq!(first.commit().unwrap_err(), LOST);
+        let held = RecordStore::open(path.clone()).unwrap();
+        assert_eq!(held.records_of("contact").0.len(), 1);
+        assert!(!path.with_extension("lock").exists());
+        // a store opened after the commit commits on the new revision
+        let mut third = RecordStore::open(path.clone()).unwrap();
+        call(&mut third, ADD_ANN);
+        assert!(third.commit_checked().unwrap());
+    }
+
+    #[test]
+    fn a_held_lock_waits_and_then_refuses() {
+        let path = tmp("lock");
+        std::fs::write(path.with_extension("lock"), b"").unwrap();
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, ADD_ANN);
+        assert!(s.commit().unwrap_err().contains("stays held"));
+        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        assert!(s.commit_checked().unwrap());
+    }
+
     // ---------- the request log ----------
 
     #[test]
@@ -1057,9 +1296,9 @@ mod tests {
         let secret = vec![3u8; 32];
         let mut s = handles("keyed", Some(secret.clone()));
         let out = sc(&mut s, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap();
-        assert!(out.contains(&crate::address::keyed_address(&secret, 1)), "{out}");
+        assert!(out.contains(&crate::address::keyed_address(&secret, "account", 1)), "{out}");
         let second = sc(&mut s, r#"{"op":"create","record":{"first_name":"Jane"},"type":"account"}"#).unwrap();
-        assert!(second.contains(&crate::address::keyed_address(&secret, 2)), "{second}");
+        assert!(second.contains(&crate::address::keyed_address(&secret, "account", 2)), "{second}");
         let mut none = handles("keyed_without", None);
         let why = sc(&mut none, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap_err();
         assert!(why.contains("secret is missing"), "{why}");

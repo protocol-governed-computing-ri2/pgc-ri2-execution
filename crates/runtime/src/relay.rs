@@ -1,5 +1,5 @@
 //! `relay <manifest snapshot> --data <dir> [--now <time>]`: the platform's relay between the members
-//! of a federation (paper 01, section 7).
+//! of a federation (design 2a §7).
 //!
 //! - **The manifest says what crosses.** The relay reads the manifest only from its sealed, accepted
 //!   snapshot, and copies only the events its subscriptions list.
@@ -46,7 +46,7 @@ fn go() -> Result<i32, String> {
         None => clock_ms(),
         Some(t) => ms_of(&t).ok_or_else(|| format!("--now {t} is no time such as 2026-12-11T09:00:00.000Z"))?,
     };
-    let copied = relay(&PathBuf::from(manifest), &Places { data: data.into() }, now)?;
+    let copied = relay(&PathBuf::from(manifest), &Places { data: data.into(), ask: None }, now)?;
     for (subscriber, id) in &copied {
         println!("relayed {id} to {subscriber}");
     }
