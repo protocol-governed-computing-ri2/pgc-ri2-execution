@@ -1,0 +1,335 @@
+//! Server-rendered pages. Navigation never signs a person into another member,
+//! reads its store or runs an operation just to construct a menu.
+use super::{
+    Answer, Edge, Map, Snapshot, Value, caller_at, encode, esc, form, namespace_of, param,
+    redirect, serve, words,
+};
+use crate::web::{self, forms, layout, tables, title};
+use pgc_ri2_runtime::Operation;
+
+fn services(edge: &Edge) -> Vec<web::Service<'_>> {
+    edge.domains
+        .iter()
+        .filter_map(|snap| {
+            let name = namespace_of(snap)?;
+            let subjects = snap.subjects(&name).unwrap_or("");
+            Some(web::Service { name, subjects })
+        })
+        .collect()
+}
+
+pub(super) fn page(
+    edge: &Edge,
+    name: &str,
+    ns: &str,
+    status: &'static str,
+    heading: &str,
+    body: &str,
+) -> Answer {
+    let page = layout::page(
+        &services(edge),
+        edge.guide.as_deref(),
+        name,
+        ns,
+        heading,
+        body,
+    );
+    Answer {
+        status,
+        headers: Vec::new(),
+        page,
+    }
+}
+
+fn views(edge: &Edge, ns: &str) -> Vec<String> {
+    let mut files: Vec<_> = std::fs::read_dir(edge.places.data.join(ns))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| e.file_name().to_str().map(String::from))
+        .filter(|f| f.ends_with(".json") && f != "records.json")
+        .map(|f| f.trim_end_matches(".json").to_string())
+        .collect();
+    files.sort();
+    files
+}
+
+fn field<'a>(pairs: &'a [(String, String)], key: &str) -> &'a str {
+    pairs.iter().find(|(k, _)| k == key).map_or("", |(_, v)| v)
+}
+
+// Rebuild a local GET destination. Never redirect to a supplied URL or replay a POST.
+fn destination(target: &str) -> String {
+    match target.split('?').next() {
+        Some("/domain") => format!("/domain?ns={}", encode(&param(target, "ns"))),
+        Some("/op") => format!("/op?name={}", encode(&param(target, "name"))),
+        Some("/view") => format!(
+            "/view?domain={}&file={}",
+            encode(&param(target, "domain")),
+            encode(&param(target, "file"))
+        ),
+        _ => "/".into(),
+    }
+}
+
+pub(super) fn route(
+    edge: &Edge,
+    name: &str,
+    method: &str,
+    target: &str,
+    body: &str,
+    given: Option<&str>,
+) -> Answer {
+    let path = target.split('?').next().unwrap_or("");
+    let missing = || {
+        page(
+            edge,
+            name,
+            "",
+            "404 Not Found",
+            "Not found",
+            "<p>No such page. <a href=\"/\">Home</a></p>",
+        )
+    };
+    let fields = if method == "POST" {
+        form(body)
+    } else {
+        Vec::new()
+    };
+    match (method, path) {
+        ("POST", "/signin") => {
+            let user = given.unwrap_or("");
+            let cookie = (!user.is_empty())
+                .then(|| format!("who={}; Path=/; SameSite=Strict; HttpOnly", encode(user)));
+            return redirect(&destination(field(&fields, "next")), cookie);
+        }
+        ("POST", "/signout") => {
+            return redirect(
+                "/",
+                Some("who=; Path=/; SameSite=Strict; HttpOnly; Max-Age=0".into()),
+            );
+        }
+        ("GET", "/") => {
+            return page(
+                edge,
+                name,
+                "",
+                "200 OK",
+                "Home",
+                &layout::home(&services(edge), name),
+            );
+        }
+        _ if name.is_empty() => {
+            let next = if method == "GET" {
+                destination(target)
+            } else {
+                "/".into()
+            };
+            let ns = param(&next, "ns");
+            return page(edge, "", &ns, "200 OK", "Sign in", &forms::sign_in(&next));
+        }
+        ("GET", "/domain" | "/op" | "/view") | ("POST", "/op" | "/view") => (),
+        ("GET" | "POST", _) => return missing(),
+        _ => {
+            return page(
+                edge,
+                name,
+                "",
+                "405 Method Not Allowed",
+                "Not allowed",
+                "<p>This server answers GET and POST.</p>",
+            );
+        }
+    }
+    let public = if method == "POST" {
+        field(&fields, "operation").to_owned()
+    } else {
+        param(target, "name")
+    };
+    let ns = param(target, if path == "/view" { "domain" } else { "ns" });
+    let Some((snap, ops)) = edge.domains.iter().find_map(|s| {
+        let ops = s.operations();
+        let found = if path == "/op" {
+            ops.iter().any(|o| o.operation == public)
+        } else {
+            ops.first().is_some_and(|o| o.namespace == ns)
+        };
+        found.then_some((s, ops))
+    }) else {
+        return missing();
+    };
+    let ns = &ops[0].namespace;
+    let caller = caller_at(edge, snap, name);
+    let allowed: Vec<_> = ops
+        .iter()
+        .filter(|o| snap.admits(&o.operation, &caller))
+        .collect();
+    let views = if allowed.iter().any(|o| o.lists) {
+        views(edge, ns)
+    } else {
+        Vec::new()
+    };
+    let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public);
+    let show = |heading: &str, contents: &str| {
+        let panel = format!(
+            r#"<div class="workspace"><aside><a class="section" href="/domain?ns={}">{}</a>{menu}</aside><article><h1>{}</h1>{contents}</article></div>"#,
+            encode(ns),
+            esc(&words(ns)),
+            esc(heading)
+        );
+        page(edge, name, ns, "200 OK", heading, &panel)
+    };
+    match path {
+        "/domain" => {
+            let body = format!(r#"<h1>{}</h1>{menu}"#, esc(&words(ns)));
+            page(edge, name, ns, "200 OK", &words(ns), &body)
+        }
+        "/view" => {
+            let file = param(target, "file");
+            if !views.contains(&file) {
+                return show(
+                    "Not available",
+                    "<p class=\"bad\">Your name may not read this view.</p>",
+                );
+            }
+            let path = edge.places.data.join(ns).join(format!("{file}.json"));
+            let Some(Value::Map(records)) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| crate::json::read(&text).ok())
+            else {
+                return show(
+                    &words(&file),
+                    r#"<p class="bad">This view could not be read.</p>"#,
+                );
+            };
+            show(
+                &words(&file),
+                &tables::view(ns, &file, field(&fields, "q"), records),
+            )
+        }
+        _ => {
+            let Some(op) = ops.iter().find(|o| o.operation == public) else {
+                return missing();
+            };
+            let admitted = allowed.iter().any(|o| o.operation == public);
+            let content = if method == "POST" {
+                // Even a direct, unauthorized POST goes to the runtime for its recorded decision.
+                run(edge, snap, &caller, op, &fields, admitted)
+            } else if admitted {
+                forms::operation(op, &[])
+            } else {
+                "<p class=\"bad\">Your name may not call this operation.</p>".into()
+            };
+            show(&title(&public), &content)
+        }
+    }
+}
+
+fn run(
+    edge: &Edge,
+    snap: &Snapshot,
+    caller: &str,
+    op: &Operation,
+    fields: &[(String, String)],
+    admitted: bool,
+) -> String {
+    let mut request = Map::default();
+    for (k, v) in fields {
+        if let Some(input) = k.strip_prefix("in.") {
+            request.insert(input.to_string(), Value::Str(v.clone()));
+        }
+    }
+    match serve(
+        snap,
+        &edge.host,
+        &edge.places,
+        &edge.evidence,
+        &op.operation,
+        caller,
+        &request,
+        edge.fuel,
+        &std::collections::HashMap::new(),
+    ) {
+        Ok((ran, record)) => {
+            let mut html = tables::outcome(&ran, &record);
+            if admitted
+                && matches!(ran.result_class.as_str(), "refused" | "invalid")
+                && !op.fields.is_empty()
+                && ran.replay_of.is_none()
+            {
+                html.push_str(&forms::operation(op, fields));
+            } else {
+                html.push_str(&format!(
+                    r#"<a class="back" href="/domain?ns={}">Back to {}</a>"#,
+                    encode(&op.namespace),
+                    esc(&words(&op.namespace))
+                ));
+            }
+            html
+        }
+        Err(e) => format!(
+            "<p role=\"alert\" class=\"bad\">The request could not run: {}</p>",
+            esc(&e)
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destination;
+    use crate::{Edge, Host, Places, handle};
+    use std::io::Cursor;
+
+    #[test]
+    fn only_internal_get_destinations_survive_sign_in() {
+        assert_eq!(destination("//other/path"), "/");
+        assert_eq!(destination("/signout"), "/");
+        assert_eq!(
+            destination("/op?name=abc.edit&ignored=x"),
+            "/op?name=abc.edit"
+        );
+        assert_eq!(
+            destination("/domain?ns=x%0D%0AOther%3A1"),
+            "/domain?ns=x%0D%0AOther%3A1"
+        );
+        assert_eq!(
+            destination("/view?domain=alpha&file=a%26b"),
+            "/view?domain=alpha&file=a%26b"
+        );
+    }
+
+    #[test]
+    fn login_keeps_the_destination_and_sign_out_clears_the_session() {
+        let edge = Edge {
+            port: 7879,
+            guide: Some("Step <one>\nStep two".into()),
+            domains: vec![],
+            host: Host::default(),
+            places: Places {
+                data: Default::default(),
+                ask: None,
+            },
+            evidence: Default::default(),
+            fuel: 0,
+            link: None,
+            manifest: None,
+        };
+        let exchange = |method: &str, path: &str, body: &str| {
+            let request = format!(
+                "{method} {path} HTTP/1.1\r\nHost: localhost:7879\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let mut io = Cursor::new(request.as_bytes().to_vec());
+            handle(&edge, &mut io).unwrap();
+            String::from_utf8(io.into_inner()[request.len()..].to_vec()).unwrap()
+        };
+        let page = exchange("GET", "/domain?ns=books", "");
+        assert!(page.contains(r#"name="next" value="/domain?ns=books""#));
+        assert!(page.contains("<li>Step &lt;one&gt;</li>"));
+        assert!(!page.contains("<script"));
+        let signed = exchange("POST", "/signin", "name=A%26B&next=%2Fdomain%3Fns%3Dbooks");
+        assert!(signed.contains("Location: /domain?ns=books\r\n"));
+        assert!(signed.contains("Set-Cookie: who=A%26B;"));
+        assert!(exchange("POST", "/signout", "").contains("Max-Age=0"));
+    }
+}
