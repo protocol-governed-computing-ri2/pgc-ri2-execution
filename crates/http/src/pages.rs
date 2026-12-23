@@ -159,14 +159,29 @@ pub(super) fn route(
         return missing();
     };
     let ns = &ops[0].namespace;
-    let caller = caller_at(edge, snap, name);
+    // a person acts under their own name first, then under each role they hold
+    let person = caller_at(edge, snap, name);
+    let held: Vec<String> = edge.roles.get(&name.trim().to_lowercase())
+        .map(|r| r.iter().filter(|w| snap.declares_actor(w)).cloned().collect())
+        .unwrap_or_default();
+    let acts_as = |operation: &str| {
+        std::iter::once(&person).chain(held.iter()).find(|c| snap.admits(operation, c)).cloned()
+    };
     let allowed: Vec<_> = ops
         .iter()
-        .filter(|o| snap.admits(&o.operation, &caller))
+        .filter(|o| acts_as(&o.operation).is_some())
         .collect();
+    // the roles that may use this service, named on an empty page
+    let members: Vec<String> = edge.domains.iter().filter_map(crate::namespace_of).collect();
+    let mut serves: Vec<String> = ops.iter().flat_map(|o| o.actors.iter())
+        .filter(|a| !members.contains(a))
+        .filter(|a| edge.roles.is_empty() || edge.roles.values().any(|r| r.contains(a)))
+        .cloned().collect();
+    serves.sort();
+    serves.dedup();
     let opens: Vec<&String> = allowed.iter().flat_map(|o| o.views.iter()).collect();
     let views: Vec<String> = views(edge, ns).into_iter().filter(|v| opens.contains(&v)).collect();
-    let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public);
+    let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public, &serves);
     let show = |heading: &str, contents: &str| {
         let panel = format!(
             r#"<div class="workspace"><aside><a class="section" href="/domain?ns={}">{}</a>{menu}</aside><article><h1>{}</h1>{contents}</article></div>"#,
@@ -208,12 +223,19 @@ pub(super) fn route(
             let Some(op) = ops.iter().find(|o| o.operation == public) else {
                 return missing();
             };
-            let admitted = allowed.iter().any(|o| o.operation == public);
+            let caller = acts_as(&public);
+            let admitted = caller.is_some();
+            let caller = caller.unwrap_or_else(|| person.clone());
+            let acting = if admitted && caller != person {
+                format!(r#"<p class="lead">Acting as {}</p>"#, esc(&caller))
+            } else {
+                String::new()
+            };
             let content = if method == "POST" {
                 // Even a direct, unauthorized POST goes to the runtime for its recorded decision.
-                run(edge, snap, &caller, op, &fields, admitted)
+                acting + &run(edge, snap, &caller, op, &fields, admitted)
             } else if admitted {
-                forms::operation(op, &[])
+                acting + &forms::operation(op, &[])
             } else {
                 "<p class=\"bad\">Your name may not call this operation.</p>".into()
             };
@@ -310,6 +332,7 @@ mod tests {
             fuel: 0,
             link: None,
             manifest: None,
+            roles: Default::default(),
         };
         let exchange = |method: &str, path: &str, body: &str| {
             let request = format!(

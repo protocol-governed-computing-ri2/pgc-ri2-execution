@@ -87,9 +87,14 @@ pub(crate) fn menu(
     ns: &str,
     selected_view: &str,
     public: &str,
+    serves: &[String],
 ) -> String {
     if ops.is_empty() {
-        return r#"<p class="empty">No actions are available for this sign-in. Choose another service or sign out to change roles.</p>"#.into();
+        if serves.is_empty() {
+            return r#"<p class="empty">No actions are available for this sign-in. Choose another service or sign out to change roles.</p>"#.into();
+        }
+        let names: Vec<String> = serves.iter().map(|s| format!("<strong>{}</strong>", esc(s))).collect();
+        return format!(r#"<p class="empty">No actions are available for this sign-in. This service serves {}. Sign out, then sign in with one of those names, or as a person who holds one of those roles.</p>"#, names.join(", "));
     }
     let mut body = String::from(r#"<nav aria-label="Available tasks">"#);
     for (read, heading) in [(false, "Actions"), (true, "Look up")] {
