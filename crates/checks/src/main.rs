@@ -514,7 +514,9 @@ fn check() -> Result<bool, String> {
     let captured = captured.into_iter().map(|detail| {
         let bytes = canonical(&map(vec![("captured_input", detail)])).map_err(|r| r.0)?;
         let id = digest(&bytes);
-        std::fs::write(a.evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+        let part = a.evidence.join(format!(".{id}.{}.part", std::process::id()));
+        std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+        std::fs::rename(&part, a.evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
         Ok(s(&id))
     }).collect::<Result<Vec<Value>, String>>()?;
     let authority = |v: &Value| s(v.str_at(&["envelope", "governance", "authority"]).unwrap_or(""));
@@ -548,7 +550,9 @@ fn check() -> Result<bool, String> {
     let bytes = canonical(&record).map_err(|r| r.0)?;
     let id = digest(&bytes);
     std::fs::create_dir_all(&a.evidence).map_err(|e| e.to_string())?;
-    std::fs::write(a.evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+    let part = a.evidence.join(format!(".{id}.{}.part", std::process::id()));
+    std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, a.evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
 
     for (check, detail) in &found.0 {
         println!("{check}: {detail}");

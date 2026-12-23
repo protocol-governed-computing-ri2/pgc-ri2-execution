@@ -2574,7 +2574,10 @@ fn publish(state: &Path, evidence: &Path, ns: &str, determinative: Value, observ
     let bytes = canonical(&record).map_err(|r| r.0)?;
     let id = digest(&bytes);
     std::fs::create_dir_all(evidence).map_err(|e| e.to_string())?;
-    std::fs::write(evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+    // write beside, then rename: a reader never sees half a record, even from runs side by side
+    let part = evidence.join(format!(".{id}.{}.part", std::process::id()));
+    std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
     // the record is written, so it becomes the head of the domain's chain (D52)
     std::fs::create_dir_all(head.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&head, &id).map_err(|e| e.to_string())?;

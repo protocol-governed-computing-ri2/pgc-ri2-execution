@@ -306,7 +306,9 @@ fn go() -> Result<bool, String> {
     ]);
     let bytes = canonical(&record).map_err(|r| r.0)?;
     let id = digest(&bytes);
-    std::fs::write(evidence.join(format!("{id}.json")), &bytes).map_err(|e| e.to_string())?;
+    let part = evidence.join(format!(".{id}.{}.part", std::process::id()));
+    std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
     println!("\n{passed} of {} cases pass their run on snapshot {}…", all.len(), &snap.identity[..12]);
     println!("record {id}");
     Ok(ok)
