@@ -231,6 +231,14 @@ catch it.
   response. A name that may list a domain's records reads its views. The server holds no code for
   any one domain, and the runtime still judges every request.
 
+The HTTP boundary keeps presentation separate from execution. In `crates/http/src`,
+`pages.rs` resolves the caller for the selected service, checks access and dispatches
+explicit requests. The `web/` module renders the directory, forms, public results and
+permitted views with shared HTML and CSS. It has no store or host access. Filtering a
+returned table never replays a workflow. The optional guide is operator-supplied plain
+text. Domain-specific guidance stays with its scenario. The guide cannot grant access,
+add operations, change defaults or prescribe workflow transitions.
+
 **It never:**
 
 - **holds content.** Every rule, workflow and binding comes from the sealed snapshot.

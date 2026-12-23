@@ -1,9 +1,9 @@
 //! The listener (design 3c §5 to §7): what a run an event starts needs, and the platform
 //! scheduler that delivers a domain's events to the operations they start.
 //!
-//! - **A standing policy authorizes each run an event starts.** The ingress's event path names a row
-//!   of its own domain's constitution, which must authorize the workflow's operation on the event. A
-//!   row with a condition holds the event to it, and the decision joins the run's rules.
+//! - **A grant admits each run an event starts.** The workflow's security binding holds one grant
+//!   per trigger. A grant with a condition holds the event to it, and the decision joins the run's
+//!   rules.
 //! - **The listener reads the domain's trail with one cursor per listening workflow and partition.**
 //!   It delivers in commit order within a partition, and partitions by the identifier of each
 //!   event's subject.
@@ -26,9 +26,9 @@
 //! - **Another member's event enters only as a relayed event** (design 2a §7). The relay
 //!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
 //!   entry of its own. A member event path takes it like any event, and the subscriber's own
-//!   constitution authorizes the run.
+//!   security binding grants the run.
 
-use crate::{canonical_value, command_path, holds, int, list, map, records, s, said, serve_with, Asker, Host, Places, Ran, Snapshot};
+use crate::{canonical_value, command_grant, holds, int, list, map, records, s, said, serve_with, Asker, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
 use pgc_ri2_host::Component;
 use pgc_ri2_snapshot_format::{digest, Map, Value};
@@ -43,8 +43,7 @@ use std::time::Instant;
 pub struct Cause {
     /// The event as the trail holds it, inside its envelope.
     pub event: Value,
-    /// The ingress's event path: the event, the standing policy that authorizes the run, and how
-    /// each input comes from what the event carries.
+    /// The ingress's event path: the event, and how each input comes from what the event carries.
     pub path: Value,
 }
 
@@ -83,53 +82,51 @@ pub(crate) fn carried(event: &Value) -> Value {
     }).collect()))
 }
 
-/// The standing policy that authorizes a run an event starts (design 3c §5). The event path
-/// names a row of its own domain's constitution, and the row must authorize the workflow's operation
-/// on the event. A row with a condition holds the event to it. The decision joins the run's rules,
-/// and a condition that does not hold refuses the run. An error is why the run stops: a policy it
-/// cannot read, or an ingress that finds the caller's account, since a run an event starts acts for
-/// no caller.
-pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, intent: &Value, ingress: &str, class_of: &dyn Fn(&str) -> String) -> Result<(), String> {
-    let by = c.path.get("authorized_by").ok_or("the event path names no standing policy")?;
-    let (cn, req) = (by.str_at(&["constitution"]).unwrap_or(""), by.str_at(&["requirement"]).unwrap_or(""));
-    let rule = format!("{cn}#{req}");
-    ran.closure.insert(cn.to_string());
-    let ing = snap.artifacts.get(ingress).ok_or_else(|| format!("the snapshot holds no {ingress}"))?;
-    if command_path(ing).and_then(|p| p.at(&["authorization", "account"])).is_some() {
-        return Err(format!("{ingress} finds the caller's account, and a run an event starts acts for no caller"));
+/// The grant that admits a run an event starts. The workflow's security binding holds one grant
+/// per trigger, and the runtime finds the one that names this event, request, reply or deadline. A
+/// grant with a condition holds the event to the condition its constitution states. The decision
+/// joins the run's rules as `<binding>#<grant>`, and a condition that does not hold refuses the run.
+/// An error is why the run stops: no binding, no grant for the trigger, or a binding that finds the
+/// caller's account, since a run an event starts acts for no caller.
+pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, security: i64, class_of: &dyn Fn(&str) -> String) -> Result<(), String> {
+    if security == 0 {
+        return Err(format!("{} has no security binding, so no grant starts it", ran.workflow));
     }
-    let constitution = snap.artifacts.get(cn).ok_or_else(|| format!("{rule}: the snapshot holds no {cn}"))?;
-    let row = constitution.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
-        .find(|r| r.str_at(&["requirement"]) == Some(req)).ok_or_else(|| format!("{rule}: {cn} has no such row"))?;
-    let op = intent.str_at(&["declaration", "intent", "operation"]);
-    let (on, authorized) = if c.by_time() {
-        let record = c.path.str_at(&["record"]).unwrap_or("");
-        (format!("the deadline of {record}"), row.str_at(&["authorizes", "on_deadline", "record"]) == object_of(snap, record)
-            && row.str_at(&["authorizes", "on_deadline", "state"]) == c.path.str_at(&["state"]))
+    let binding = snap.name(security)?.to_string();
+    let b = snap.artifact(security)?;
+    ran.closure.insert(binding.clone());
+    if command_grant(b).and_then(|g| g.at(&["authorization", "account"])).is_some() {
+        return Err(format!("{binding} finds the caller's account, and a run an event starts acts for no caller"));
+    }
+    let grants = b.at(&["declaration", "grants"]).map(Value::list).unwrap_or(&[]);
+    let field = |g: &Value, k: &str, f: &str| g.str_at(&[k, f]).map(String::from);
+    let (on, grant) = if c.by_time() {
+        let (record, state) = (c.path.str_at(&["record"]).unwrap_or(""), c.path.str_at(&["state"]).unwrap_or(""));
+        (format!("the deadline of {record} in {state}"), grants.iter().find(|g| field(g, "deadline", "record").as_deref() == Some(record) && field(g, "deadline", "state").as_deref() == Some(state)))
     } else if let Some(contract) = c.event.str_at(&["request"]) {
-        // a relayed service request: the row names the contract and the member that asks
+        // a relayed service request: the grant names the contract and the member that asks
         let from = c.event.str_at(&["from"]).unwrap_or("");
-        // the row names the request by its contract's service word, as a row names an event by its word
-        let service = snap.artifacts.get(contract).and_then(|a| a.str_at(&["declaration", "service"]));
-        (format!("{from}'s request under {contract}"), service.is_some() && row.str_at(&["authorizes", "on_request"]) == service && row.str_at(&["authorizes", "from"]) == Some(from))
+        (format!("{from}'s request under {contract}"), grants.iter().find(|g| field(g, "service", "contract").as_deref() == Some(contract) && field(g, "service", "from").as_deref() == Some(from)))
     } else if let Some(contract) = c.event.str_at(&["reply_to"]).and(c.event.str_at(&["contract"])) {
-        // a relayed reply: the row names the contract and the reply's outcome
+        // a relayed reply: the grant names the contract and the reply's outcome
         let outcome = c.event.str_at(&["outcome"]).unwrap_or("");
-        (format!("the reply {outcome} under {contract}"), row.str_at(&["authorizes", "on_reply"]) == Some(contract) && row.str_at(&["authorizes", "outcome"]) == Some(outcome))
+        (format!("the reply {outcome} under {contract}"), grants.iter().find(|g| field(g, "reply", "contract").as_deref() == Some(contract) && field(g, "reply", "outcome").as_deref() == Some(outcome)))
     } else if let Some(from) = c.path.str_at(&["from"]) {
-        // another member's event: the row names its domain and its event word (law T3)
+        // another member's event: the grant names its domain and its event word
         let word = c.path.str_at(&["on_event"]).unwrap_or("");
-        (format!("{from}'s {word}"), row.str_at(&["authorizes", "on_event"]) == Some(word) && row.str_at(&["authorizes", "from"]) == Some(from))
+        (format!("{from}'s {word}"), grants.iter().find(|g| field(g, "member_event", "from").as_deref() == Some(from) && field(g, "member_event", "event").as_deref() == Some(word)))
     } else {
         let event = c.path.str_at(&["event"]).unwrap_or("");
-        (event.to_string(), row.str_at(&["authorizes", "on_event"]) == snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "event"])))
+        (event.to_string(), grants.iter().find(|g| field(g, "event", "event").as_deref() == Some(event)))
     };
-    if op.is_none() || row.str_at(&["authorizes", "operation"]) != op || !authorized {
-        return Err(format!("{rule} does not authorize {} on {on}", op.unwrap_or("its operation")));
-    }
-    let ok = match row.str_at(&["refuses_when"]) {
+    let grant = grant.ok_or_else(|| format!("{binding} grants no run on {on}"))?;
+    let rule = format!("{binding}#{}", grant.str_at(&["grant"]).unwrap_or(""));
+    let ok = match grant.get("refuses_when") {
         None => true,
-        Some(name) => {
+        Some(w) => {
+            let (cn, name) = (w.str_at(&["constitution"]).unwrap_or(""), w.str_at(&["condition"]).unwrap_or(""));
+            ran.closure.insert(cn.to_string());
+            let constitution = snap.artifacts.get(cn).ok_or_else(|| format!("{rule}: the snapshot holds no {cn}"))?;
             let cond = constitution.at(&["declaration", "conditions"]).map(Value::list).unwrap_or(&[]).iter()
                 .find(|x| x.str_at(&["condition"]) == Some(name) && x.str_at(&["over"]) == Some("event"))
                 .ok_or_else(|| format!("{rule}: {cn} states no condition {name} over the event"))?;
@@ -603,7 +600,7 @@ pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &s
 /// event it copied, as the subscriber and the `event_id`.
 /// An interactive request (design 2a §7.4): the provider runs its service path for `contract` at
 /// once, for the member `from`, and the run gives its reply to the asking step alone. The provider's
-/// own constitution authorizes the run, as for a queued request. The run writes no reply entry, no
+/// own security binding grants the run, as for a queued request. The run writes no reply entry, no
 /// request binding and no relay envelope, and its execution record keeps its outcome and never the
 /// reply's fields. Gives the outcome and only the fields the contract's reply for it gives, or
 /// nothing when the run stops or takes longer than `reply_within`.

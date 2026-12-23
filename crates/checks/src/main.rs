@@ -436,7 +436,9 @@ fn check() -> Result<bool, String> {
             }
             let entry = from_canonical(&request).map_err(|r| r.0)?;
             let (log, place) = (lines(&first_stores.0), lines(&first_stores.1));
-            let intent_ok = log.first().and_then(|l| l.as_ref()).is_some_and(|l| l.str_at(&["record"]) == Some("intent") && l.get("entry") == Some(&entry));
+            // the intent keeps the entry's digest and key, never the entry itself (D131, SF-06)
+            let intent_ok = log.first().and_then(|l| l.as_ref()).is_some_and(|l| l.str_at(&["record"]) == Some("intent")
+                && l.get("entry").is_none() && l.str_at(&["digest"]) == Some(digest(&request).as_str()));
             let receipt = log.get(1).and_then(|l| l.as_ref()).filter(|l| l.str_at(&["record"]) == Some("receipt") && l.get("intent") == Some(&Value::Int(1)));
             if log.len() != 2 || !intent_ok || receipt.is_none() {
                 found.add("cases", format!("{name}: the log does not hold one intent for the entry and its receipt"));

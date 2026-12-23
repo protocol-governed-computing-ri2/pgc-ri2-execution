@@ -39,8 +39,12 @@ X=target/release
 $X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
 $X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
-$X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>]
+$X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>] [--guide <text file>]
 ```
+
+The optional `--guide` file supplies public instructions, one step per line.
+Every visitor can read it, including before sign-in. Use only public text.
+The renderer escapes the steps and never interprets them as commands or rules.
 
 `run`, `deliver` and `serve` also take `--federation <manifest snapshot>`. The runtime builds the
 asker from that sealed manifest. It refuses a caller release the manifest does not pin, and opens
