@@ -2721,6 +2721,21 @@ mod tests {
         Value::Str(x.to_string())
     }
 
+    /// A trigger with no grant starts nothing: an operation whose plan entry names no security
+    /// binding admits no caller, and its run stops before any step.
+    #[test]
+    fn an_operation_with_no_security_binding_starts_no_run() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-nogrant-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let snap = snap(plan(vec![step(STEP_A, vec![end(GO, DONE)])], STEP_A));
+        assert!(!snap.admits("op", "ann"));
+        let places = Places { data: state.clone(), ask: None };
+        let r = run(&snap, &Host::default(), &places, "op", "ann", &Map::default(), 1_000_000, &HashMap::new()).unwrap();
+        assert!(r.path.is_empty(), "no step runs");
+        assert!(r.failure.as_deref().is_some_and(|f| f.contains("has no security binding")), "{:?}", r.failure);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
     // ---------- record authorization (G3) ----------
 
     const CONTACT: i64 = 100_004;
