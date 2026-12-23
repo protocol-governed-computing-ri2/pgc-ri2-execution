@@ -164,11 +164,8 @@ pub(super) fn route(
         .iter()
         .filter(|o| snap.admits(&o.operation, &caller))
         .collect();
-    let views = if allowed.iter().any(|o| o.lists) {
-        views(edge, ns)
-    } else {
-        Vec::new()
-    };
+    let opens: Vec<&String> = allowed.iter().flat_map(|o| o.views.iter()).collect();
+    let views: Vec<String> = views(edge, ns).into_iter().filter(|v| opens.contains(&v)).collect();
     let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public);
     let show = |heading: &str, contents: &str| {
         let panel = format!(

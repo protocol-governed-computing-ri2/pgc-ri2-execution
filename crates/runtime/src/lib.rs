@@ -148,8 +148,10 @@ pub struct Operation {
     pub namespace: String,
     /// Each entry its intent declares, typed, so a page can draw the right control for it.
     pub fields: Vec<Field>,
-    /// True when it reads a bounded selection of records, such as a list.
-    pub lists: bool,
+    /// The views it may open (P-5): the subdomain of each record type it lists, a bounded selection
+    /// of records. An operation that finds the caller's account opens none, since a view holds
+    /// every record of its subdomain.
+    pub views: Vec<String>,
 }
 
 /// One entry an operation takes, as its intent declares it.
@@ -711,8 +713,16 @@ impl Snapshot {
                     when_empty: d.and_then(|d| d.get("when_empty")).cloned(),
                 }
             }).collect();
-            let lists = list(w, "steps").iter().any(|s| int(s.at(&["handler", "at_most"])) > 0 && int(s.at(&["handler", "answers"])) == 0);
-            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, outcomes, asks, namespace, fields, lists });
+            let mut views: Vec<String> = if account { Vec::new() } else {
+                list(w, "steps").iter()
+                    .filter(|s| int(s.at(&["handler", "at_most"])) > 0 && int(s.at(&["handler", "answers"])) == 0)
+                    .filter_map(|s| self.name(int(s.at(&["handler", "record_type"]))).ok())
+                    .filter_map(|t| self.view_of(t))
+                    .collect()
+            };
+            views.sort();
+            views.dedup();
+            out.push(Operation { operation: operation.to_string(), inputs, actors, account, reads_only, outcomes, asks, namespace, fields, views });
         }
         out
     }
@@ -720,6 +730,12 @@ impl Snapshot {
     /// True when the command grant of the operation published as `public` admits a caller of this
     /// name. An operation with no security binding admits nobody. A page offers a person only the operations their name may call; the runtime still
     /// judges every request.
+    /// The view that holds a record type's records: its subdomain's name (P-5).
+    pub fn view_of(&self, object_type: &str) -> Option<String> {
+        let sub = self.artifacts.get(object_type)?.str_at(&["declaration", "subdomain"])?;
+        self.artifacts.get(sub)?.str_at(&["declaration", "subdomain"]).map(String::from)
+    }
+
     /// True when an actor of the snapshot declares the name, as a member of staff signs in with
     /// the name their role declares (D138).
     pub fn declares_actor(&self, name: &str) -> bool {
@@ -1317,21 +1333,25 @@ pub fn activate(snap: &Snapshot, state: &Path, expected: &HashMap<String, i64>) 
     Ok(calls)
 }
 
-/// The views people read beside the store (P-5): for each subdomain that owns a record type with a
-/// `key`, `<state>/<namespace>/<subdomain>.json`, each such type's records by the key's value in
-/// lower case. The runtime rewrites each view after a commit. The record store stays the truth.
+/// The views people read beside the store (P-5): for each subdomain that owns a record type,
+/// `<state>/<namespace>/<subdomain>.json`, each type's records by its `key`'s value in lower case,
+/// or by the record's identifier for a type with no `key`. The runtime rewrites each view after a
+/// commit. The record store stays the truth.
 fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &Path) -> Result<(), String> {
     let prefix = format!("{ns}::");
     let mut views: std::collections::BTreeMap<String, Vec<(String, Value)>> = Default::default();
     for (id, a) in snap.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("object_type")) {
-        let Some(key) = a.str_at(&["declaration", "key"]) else { continue };
+        let key = a.str_at(&["declaration", "key"]);
         let object = a.str_at(&["declaration", "object"]).ok_or_else(|| format!("{id} names no object"))?;
         let sub = a.str_at(&["declaration", "subdomain"]).ok_or_else(|| format!("{id} names no subdomain"))?;
         let file = snap.artifacts.get(sub).and_then(|d| d.str_at(&["declaration", "subdomain"])).ok_or_else(|| format!("the snapshot holds no subdomain {sub}"))?;
         let mut by_key = Vec::new();
         for (rid, record) in store.records_of(object).0 {
-            let k = record.str_at(&[key]).ok_or_else(|| format!("`{object}` {rid} holds no `{key}`, its key"))?;
-            by_key.push((k.trim().to_lowercase(), record));
+            let k = match key {
+                Some(key) => record.str_at(&[key]).ok_or_else(|| format!("`{object}` {rid} holds no `{key}`, its key"))?.trim().to_lowercase(),
+                None => rid.clone(),
+            };
+            by_key.push((k, record));
         }
         by_key.sort_by(|x, y| x.0.cmp(&y.0));
         views.entry(file.to_string()).or_default().push((object.to_string(), Value::Map(Map(by_key))));
