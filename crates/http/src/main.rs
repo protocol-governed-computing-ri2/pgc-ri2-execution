@@ -12,7 +12,7 @@
 //!   login (C7-2). A browser cookie keeps it. An optional guide shows operator-supplied text.
 //! - **The splash page** lists each domain the server serves, with the first sentence its profile
 //!   states, and anyone may read it.
-//! - **A domain's page** lists each of its operations whose own authorization admits that name.
+//! - **A domain's page** lists each of its operations whose command grant admits that name.
 //! - **An operation's form** draws a control per entry the intent declares: a yes or no entry is a
 //!   Yes/No choice set to its declared default, a required entry is marked, and each carries the
 //!   ingress's description.
