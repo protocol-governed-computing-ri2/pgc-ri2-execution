@@ -1,12 +1,13 @@
 use super::*;
 
-pub(crate) fn sign_in(next: &str) -> String {
+pub(crate) fn sign_in(next: &str, outbox: bool) -> String {
+    let drive = if outbox { r#" On this test drive the link waits in the <a href="/outbox">outbox</a>."# } else { "" };
     format!(
         r#"<form class="panel entry" method="post" action="/signin">
     <input type="hidden" name="next" value="{}">
-    <label>Sign-in name<input name="name" required autocomplete="username" autocapitalize="none" spellcheck="false"></label>
-    <p class="hint">Enter the name or role you use for this service. This local session takes the name on trust.</p>
-    <button>Sign in</button></form>"#,
+    <label>Email address<input name="name" type="email" required autocomplete="email" autocapitalize="none" spellcheck="false"></label>
+    <p class="hint">We email you a link. Open it to sign in.{drive}</p>
+    <button>Send me a link</button></form>"#,
         esc(next)
     )
 }

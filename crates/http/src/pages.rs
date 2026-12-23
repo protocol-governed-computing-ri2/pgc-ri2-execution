@@ -98,15 +98,49 @@ pub(super) fn route(
     };
     match (method, path) {
         ("POST", "/signin") => {
+            let Some(door) = edge.door.as_ref() else {
+                return page(edge, "", "", "403 Forbidden", "Sign in", "<p class=\"bad\">This server signs no one in.</p>");
+            };
             let user = given.unwrap_or("");
-            let cookie = (!user.is_empty())
-                .then(|| format!("who={}; Path=/; SameSite=Strict; HttpOnly", encode(user)));
-            return redirect(&destination(field(&fields, "next")), cookie);
+            let next = destination(field(&fields, "next"));
+            if !crate::signin::is_address(user) {
+                let form = forms::sign_in(&next, door.outbox.is_some());
+                return page(edge, "", "", "200 OK", "Sign in", &format!("<p class=\"bad\">Give your email address.</p>{form}"));
+            }
+            let outbox = if door.outbox.is_some() {
+                "<p>On this test drive the link waits in the <a href=\"/outbox\">outbox</a>.</p>"
+            } else {
+                ""
+            };
+            return match door.send_link(user, &next) {
+                Ok(()) => page(edge, "", "", "200 OK", "Check your mail", &format!(
+                    "<p class=\"lead\">We sent a sign-in link to {}.</p><p>Open it to sign in. It works once, within 15 minutes.</p>{outbox}",
+                    esc(user))),
+                Err(e) => page(edge, "", "", "502 Bad Gateway", "Sign in", &format!("<p class=\"bad\">{}</p>", esc(&e))),
+            };
+        }
+        ("GET", "/signin") => {
+            let opened = match edge.door.as_ref() {
+                Some(door) => door.redeem(&param(target, "token")),
+                None => Ok(None),
+            };
+            return match opened {
+                Ok(Some((session, _, next))) => redirect(
+                    &destination(&next),
+                    Some(format!("session={session}; Path=/; SameSite=Lax; HttpOnly")),
+                ),
+                Ok(None) => page(edge, "", "", "200 OK", "Sign in", "<p class=\"bad\">This link has expired or was used already. Sign in again for a new one.</p>"),
+                Err(e) => page(edge, "", "", "500 Internal Server Error", "Sign in", &format!("<p class=\"bad\">{}</p>", esc(&e))),
+            };
+        }
+        ("GET", "/outbox") if edge.door.as_ref().is_some_and(|d| d.outbox.is_some()) => {
+            let file = edge.door.as_ref().and_then(|d| d.outbox.clone()).unwrap_or_default();
+            return page(edge, name, "", "200 OK", "Outbox", &outbox(&file));
         }
         ("POST", "/signout") => {
             return redirect(
                 "/",
-                Some("who=; Path=/; SameSite=Strict; HttpOnly; Max-Age=0".into()),
+                Some("session=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0".into()),
             );
         }
         ("GET", "/") => {
@@ -116,7 +150,7 @@ pub(super) fn route(
                 "",
                 "200 OK",
                 "Home",
-                &layout::home(&services(edge), name),
+                &layout::home(&services(edge), name, edge.door.is_some(), edge.door.as_ref().is_some_and(|d| d.outbox.is_some())),
             );
         }
         _ if name.is_empty() => {
@@ -126,7 +160,7 @@ pub(super) fn route(
                 "/".into()
             };
             let ns = param(&next, "ns");
-            return page(edge, "", &ns, "200 OK", "Sign in", &forms::sign_in(&next));
+            return page(edge, "", &ns, "200 OK", "Sign in", &forms::sign_in(&next, edge.door.as_ref().is_some_and(|d| d.outbox.is_some())));
         }
         ("GET", "/domain" | "/op" | "/view") | ("POST", "/op" | "/view") => (),
         ("GET" | "POST", _) => return missing(),
@@ -299,6 +333,25 @@ fn run(
     }
 }
 
+/// The test drive's outbox: each sign-in letter the stand-in sent, newest first, with its link.
+fn outbox(file: &std::path::Path) -> String {
+    let letters = std::fs::read_to_string(file).ok().and_then(|t| crate::json::read(&t).ok());
+    let rows: Vec<String> = letters.as_ref().map(Value::list).unwrap_or(&[]).iter().rev()
+        .filter(|l| l.str_at(&["subject"]) == Some("Your sign-in link"))
+        .map(|l| {
+            let text = l.str_at(&["text"]).unwrap_or("");
+            let link = text.split_whitespace().find(|w| w.starts_with("http://")).unwrap_or("");
+            format!("<tr><td>{}</td><td>{}</td><td><a href=\"{}\">Open the link</a></td></tr>",
+                esc(l.str_at(&["to"]).unwrap_or("")), esc(l.str_at(&["date"]).unwrap_or("")), esc(link))
+        })
+        .collect();
+    if rows.is_empty() {
+        return "<p>No sign-in link has gone out yet.</p>".into();
+    }
+    format!("<p class=\"hint\">This test drive shows the mail its stand-in sent. A real platform has no outbox.</p>\
+        <table><thead><tr><th>To</th><th>Sent</th><th>Link</th></tr></thead><tbody>{}</tbody></table>", rows.join(""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::destination;
@@ -338,6 +391,7 @@ mod tests {
             fuel: 0,
             link: None,
             manifest: None,
+            door: None,
         };
         let exchange = |method: &str, path: &str, body: &str| {
             let request = format!(
@@ -352,9 +406,11 @@ mod tests {
         assert!(page.contains(r#"name="next" value="/domain?ns=books""#));
         assert!(page.contains("<li>Step &lt;one&gt;</li>"));
         assert!(!page.contains("<script"));
-        let signed = exchange("POST", "/signin", "name=A%26B&next=%2Fdomain%3Fns%3Dbooks");
-        assert!(signed.contains("Location: /domain?ns=books\r\n"));
-        assert!(signed.contains("Set-Cookie: who=A%26B;"));
+        // a server with no sign-in door signs no one in, and a forged session names no one
+        let signed = exchange("POST", "/signin", "name=a%40b.org&next=%2Fdomain%3Fns%3Dbooks");
+        assert!(signed.contains("signs no one in"));
+        assert!(!signed.contains("Set-Cookie"));
+        assert!(exchange("GET", "/signin?token=00", "").contains("expired or was used"));
         assert!(exchange("POST", "/signout", "").contains("Max-Age=0"));
     }
 }

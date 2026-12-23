@@ -60,7 +60,7 @@ pub(crate) fn page(
     )
 }
 
-pub(crate) fn home(services: &[Service], name: &str) -> String {
+pub(crate) fn home(services: &[Service], name: &str, signs_in: bool, outbox: bool) -> String {
     let mut entries = String::new();
     for Service { name: ns, subjects } in services {
         let intro = subjects.find(". ").map_or(*subjects, |i| &subjects[..=i]);
@@ -71,8 +71,8 @@ pub(crate) fn home(services: &[Service], name: &str) -> String {
             esc(intro)
         ));
     }
-    let welcome = if name.is_empty() {
-        format!("<section><h1>Sign in</h1>{}</section>", forms::sign_in("/"))
+    let welcome = if name.is_empty() && signs_in {
+        format!("<section><h1>Sign in</h1>{}</section>", forms::sign_in("/", outbox))
     } else {
         String::new()
     };

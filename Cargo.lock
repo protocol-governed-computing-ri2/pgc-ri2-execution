@@ -253,6 +253,7 @@ name = "pgc-ri2-http"
 version = "0.1.0"
 dependencies = [
  "pgc-ri2-host",
+ "pgc-ri2-mail",
  "pgc-ri2-runtime",
  "pgc-ri2-snapshot-format",
 ]
