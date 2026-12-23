@@ -29,6 +29,7 @@ pub(super) fn page(
     let page = layout::page(
         &services(edge),
         edge.guide.as_deref(),
+        !crate::people::owned(edge, name).is_empty(),
         name,
         ns,
         heading,
@@ -136,6 +137,13 @@ pub(super) fn route(
         ("GET", "/outbox") if edge.door.as_ref().is_some_and(|d| d.outbox.is_some()) => {
             let file = edge.door.as_ref().and_then(|d| d.outbox.clone()).unwrap_or_default();
             return page(edge, name, "", "200 OK", "Outbox", &outbox(&file));
+        }
+        ("GET", "/people") if !name.is_empty() => {
+            return page(edge, name, "", "200 OK", "People and roles", &crate::people::grid(edge, name, ""));
+        }
+        ("POST", "/people") if !name.is_empty() => {
+            let said = crate::people::change(edge, name, &fields);
+            return page(edge, name, "", "200 OK", "People and roles", &crate::people::grid(edge, name, &said));
         }
         ("POST", "/signout") => {
             return redirect(

@@ -27,6 +27,9 @@ pub(crate) struct Door {
     pending: RefCell<HashMap<String, (String, String, Instant)>>,
     /// Each open session: its identifier, and the address it proved.
     sessions: RefCell<HashMap<String, String>>,
+    /// Each address that signed in since the server started, or that an owner added on the People
+    /// and roles page: the rows of that page.
+    known: RefCell<std::collections::BTreeSet<String>>,
 }
 
 impl Door {
@@ -38,6 +41,7 @@ impl Door {
             outbox,
             pending: RefCell::new(HashMap::new()),
             sessions: RefCell::new(HashMap::new()),
+            known: RefCell::new(std::collections::BTreeSet::new()),
         })
     }
 
@@ -65,12 +69,22 @@ impl Door {
         }
         let session = random()?;
         self.sessions.borrow_mut().insert(session.clone(), address.clone());
+        self.know(&address);
         Ok(Some((session, address, next)))
     }
 
     /// The address a session proves, when the session is open.
     pub(crate) fn who(&self, session: &str) -> Option<String> {
         self.sessions.borrow().get(session).cloned()
+    }
+
+    /// Add an address to the rows of the People and roles page.
+    pub(crate) fn know(&self, address: &str) {
+        self.known.borrow_mut().insert(address.to_string());
+    }
+
+    pub(crate) fn known(&self) -> Vec<String> {
+        self.known.borrow().iter().cloned().collect()
     }
 
     pub(crate) fn end(&self, session: &str) {

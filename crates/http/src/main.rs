@@ -74,6 +74,7 @@ use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 #[path = "../../checks/src/json.rs"]
 mod json;
 mod pages;
+mod people;
 mod signin;
 mod web;
 

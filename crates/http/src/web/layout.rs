@@ -11,6 +11,7 @@ fn current(active: bool) -> &'static str {
 pub(crate) fn page(
     services: &[Service],
     guide: Option<&str>,
+    owns: bool,
     name: &str,
     ns: &str,
     heading: &str,
@@ -28,6 +29,10 @@ pub(crate) fn page(
             encode(domain),
             esc(&words(domain))
         ));
+    }
+    // a domain's owner manages its role holdings on one page
+    if owns {
+        nav.push_str(&format!(r#"<a{} href="/people">People and roles</a>"#, current(heading == "People and roles")));
     }
     let identity = if name.is_empty() {
         "Local session".to_string()
