@@ -51,6 +51,7 @@ pub mod address;
 pub mod listener;
 pub mod outside;
 pub mod records;
+pub mod roles;
 
 pub use listener::{answer, asker, deliver, federated, deliver_again, inbox, manifest_of, outbox, raise_due, relay, relay_with, release, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
@@ -200,6 +201,28 @@ pub struct Step {
     pub continuation: String,
 }
 
+/// The mark between a principal's name and the role they act in, inside one caller: no name holds it.
+pub const ROLE_MARK: char = '\u{1f}';
+
+/// A caller who acts in a role: the principal's name, then the role's declared name.
+pub fn acting_as(principal: &str, role: &str) -> String {
+    format!("{principal}{ROLE_MARK}{role}")
+}
+
+/// A caller's principal, and the role they chose, when they chose one.
+pub fn split_caller(caller: &str) -> (&str, Option<&str>) {
+    match caller.split_once(ROLE_MARK) {
+        Some((name, role)) => (name, Some(role)),
+        None => (caller, None),
+    }
+}
+
+/// The key of a holding in a store's `roles` part: the domain's own reference for the principal,
+/// then the role. The store holds no name.
+pub fn holding_key(data: &Path, ns: &str, principal: &str, role: &str) -> Result<String, String> {
+    Ok(format!("{}#{role}", reference(data, ns, "principal", principal)?))
+}
+
 /// What a run gave.
 pub struct Ran {
     pub operation: String,
@@ -233,6 +256,10 @@ pub struct Ran {
     pub effect_key: String,
     /// The run's identity, once its commit holds (H10). Its execution record names it.
     pub run: Option<String>,
+    /// For a run a command started under a typed grant: who acted, as the domain's own reference for
+    /// them, and the role they acted in (doc/PRINCIPALS_AND_ROLES.md).
+    pub principal: Option<String>,
+    pub role: Option<String>,
 }
 
 fn int(v: Option<&Value>) -> i64 {
@@ -738,6 +765,35 @@ impl Snapshot {
 
     /// True when an actor of the snapshot declares the name, as a member of staff signs in with
     /// the name their role declares (D138).
+    /// The actor a grant names by its word, with its kind and the name a caller declares for it, when
+    /// it declares a kind (B-4): `person`, `role` or `member`.
+    pub fn actor_kind(&self, word: &str) -> Option<(String, String)> {
+        self.artifacts.values()
+            .filter(|a| a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "actor"]) == Some(word))
+            .find_map(|a| Some((a.str_at(&["declaration", "kind"])?.to_string(), a.str_at(&["declaration", "declared_as"]).unwrap_or(word).to_string())))
+    }
+
+    /// Each role a domain declares, by the name a caller declares for it, with the roles it is kept
+    /// apart from.
+    pub fn roles(&self, ns: &str) -> Vec<(String, Vec<String>)> {
+        let prefix = format!("{ns}::");
+        let word_to_name = |w: &str| self.artifacts.iter()
+            .filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "actor"]) == Some(w))
+            .find_map(|(_, a)| a.str_at(&["declaration", "declared_as"]).map(String::from)).unwrap_or_else(|| w.to_string());
+        self.artifacts.iter()
+            .filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "kind"]) == Some("role"))
+            .map(|(_, a)| (a.str_at(&["declaration", "declared_as"]).unwrap_or("").to_string(),
+                a.at(&["declaration", "apart_from"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(word_to_name).collect()))
+            .collect()
+    }
+
+    /// The principal who owns a domain, as its authority names them (B-2), when it names one.
+    pub fn owner(&self, ns: &str) -> Option<String> {
+        let prefix = format!("{ns}::");
+        self.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("domain_authority"))
+            .find_map(|(_, a)| a.str_at(&["declaration", "owner"]).map(String::from))
+    }
+
     pub fn declares_actor(&self, name: &str) -> bool {
         self.artifacts.values().any(|a| a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "declared_as"]) == Some(name))
     }
@@ -1463,7 +1519,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str
         }
         None => None,
     };
-    records::Scope::new(store, snap.record_types(ns)?, account, caller, snap.grant(workflow)?)
+    records::Scope::new(store, snap.record_types(ns)?, account, split_caller(caller).0, snap.grant(workflow)?)
 }
 
 /// True when the caller's account owns every record the command grant's `on_record` names. An unknown
@@ -1845,9 +1901,10 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
     let guard = handler.get("guard").map(Value::list).unwrap_or(&[]).to_vec();
     let guard_holds = |sc: &records::Scope, id: &str, record: &Value| -> bool {
         guard.is_empty() || guard.iter().any(|alt| {
-            let caller_is = alt.str_at(&["caller_is"]).is_none_or(|c| c == caller);
+            let (name, role) = split_caller(caller);
+            let caller_is = alt.str_at(&["caller_is"]).is_none_or(|c| c == role.unwrap_or(name));
             let field = match alt.get("field") {
-                Some(f) => snap.name(int(Some(f))).ok().is_some_and(|f| record.str_at(&[f]) == Some(norm(f, caller).as_str())),
+                Some(f) => snap.name(int(Some(f))).ok().is_some_and(|f| record.str_at(&[f]) == Some(norm(f, split_caller(caller).0).as_str())),
                 None => true,
             };
             let in_state = match alt.get("in_state") {
@@ -1862,7 +1919,8 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
         if guard.iter().any(|alt| alt.get("field").is_some() || alt.get("in_state").is_some()) {
             return Err(format!("{workflow} guards a {verb} with a record test, which only a step on one record may hold"));
         }
-        Ok(guard.is_empty() || guard.iter().any(|alt| alt.str_at(&["caller_is"]) == Some(caller)))
+        let (name, role) = split_caller(caller);
+        Ok(guard.is_empty() || guard.iter().any(|alt| alt.str_at(&["caller_is"]) == Some(role.unwrap_or(name))))
     };
     // a value already held in its field, or anywhere in its reservation, ends in `duplicate` (H3)
     let duplicate = |sc: &records::Scope, except: Option<&str>| -> Option<String> {
@@ -2024,7 +2082,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
-        effect_key, run: None };
+        effect_key, run: None, principal: None, role: None };
     // an input found by a field holds the identity of the one record whose field holds the value
     // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
     // keeps the value as sent: the digests and the captured inputs above read it before this
@@ -2108,7 +2166,51 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         ran.closure.insert(binding.clone());
         let decl = snap.artifact(auth)?;
         let when = command_grant(decl).and_then(|c| c.str_at(&["authorization", "when"])).ok_or_else(|| format!("{binding} holds no command grant"))?;
-        let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
+        // a grant whose actors declare a kind admits by role first: the run acts in one of them, and a
+        // `role` needs a holding in the domain's store (doc/PRINCIPALS_AND_ROLES.md §8)
+        let (name, chosen) = split_caller(caller);
+        let typed: Vec<(String, String)> = command_grant(decl).and_then(|c| c.get("actors")).map(Value::list).unwrap_or(&[]).iter()
+            .filter_map(|w| w.as_str().and_then(|w| snap.actor_kind(w))).collect();
+        let actor = if typed.is_empty() {
+            V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]))
+        } else {
+            let role_rule = format!("{binding}#role");
+            let acting = match chosen {
+                Some(r) => typed.iter().find(|(_, d)| d == r),
+                None => typed.iter().find(|(k, d)| (k == "member" && d == name) || (k == "person" && !name.is_empty() && !snap.declares_actor(name))),
+            };
+            let held = match acting {
+                Some((k, d)) if k == "role" => {
+                    let key = holding_key(&places_at.data, &ns, name, d)?;
+                    let roles = match slot.borrow().as_ref() {
+                        Some(sc) => sc.borrow().store.part("roles"),
+                        None => {
+                            let path = places_at.data.join(&ns).join("records.json");
+                            if path.exists() { records::RecordStore::open(path)?.part("roles") } else { Map::default() }
+                        }
+                    };
+                    roles.get(&key).is_some()
+                }
+                Some(_) => true,
+                None => false,
+            };
+            ran.rules.push((role_rule.clone(), held));
+            if !held {
+                ran.outcome = "refused".into();
+                ran.result_class = class_of("refused");
+                ran.refused_by = Some(role_rule);
+                ran.says = Some(match (acting, chosen) {
+                    (Some((_, d)), _) => format!("You do not hold the role {d}."),
+                    (None, Some(r)) => format!("This operation admits no one acting as {r}."),
+                    (None, None) => "This operation admits no one acting as themselves.".to_string(),
+                });
+                return Ok(ran);
+            }
+            let role = acting.map(|(_, d)| d.clone()).unwrap_or_default();
+            ran.principal = Some(reference(&places_at.data, &ns, "principal", name)?);
+            ran.role = Some(role.clone());
+            V::Map(Rc::new(vec![("name".into(), V::Str(name.into())), ("role".into(), V::Str(role.as_str().into()))]))
+        };
         let ok = match holds(when, vec![("actor".into(), actor)]) {
             Ok(ok) => ok,
             Err(e) => return Ok(stop(ran, None, format!("{rule} faulted: {e}"))),
@@ -2549,6 +2651,9 @@ fn determinative(snap: &Snapshot, ran: &Ran, caller: &str, cause: Option<&Cause>
         .chain(cause.map(|c| ("cause", s(c.event.str_at(&["event_id"]).unwrap_or("")))))
         // a run whose commit holds names its run identity, so a restart finds the record it owes
         .chain(ran.run.as_ref().map(|r| ("run", s(r))))
+        // who acted, by the domain's own reference for them, and the role they acted in
+        .chain(ran.principal.as_ref().map(|p| ("principal", s(p))))
+        .chain(ran.role.as_ref().map(|r| ("role", s(r))))
         // a retry under a bound request identity names the run whose outcome it returns
         .chain(ran.replay_of.as_ref().map(|r| ("replay_of", s(r))))
         .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect()))
@@ -3220,7 +3325,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None }
     }
 
     #[test]

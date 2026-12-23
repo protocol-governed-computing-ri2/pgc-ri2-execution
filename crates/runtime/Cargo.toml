@@ -34,3 +34,7 @@ pgc-ri2-mail = { path = "../mail" }
 pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
 # Declared need: the condition language a domain's rules and an ingress's authorization are written in.
 pgc-ri2-conditions = { path = "../../../pgc-ri2-snapshot/crates/conditions" }
+
+[[bin]]
+name = "roles"
+path = "src/roles_cli.rs"
