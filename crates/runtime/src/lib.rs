@@ -812,8 +812,23 @@ impl Snapshot {
         if auth == 0 {
             return false;
         }
-        let Some(when) = self.artifact(auth).ok().and_then(command_grant).and_then(|c| c.str_at(&["authorization", "when"])) else { return false };
-        let actor = V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]));
+        let Some(grant) = self.artifact(auth).ok().and_then(command_grant) else { return false };
+        let Some(when) = grant.str_at(&["authorization", "when"]) else { return false };
+        // a grant whose actors declare a kind admits by role first, as a run does; the caller who
+        // names a role holds it, since a page offers only the roles a person holds
+        let typed: Vec<(String, String)> = grant.get("actors").map(Value::list).unwrap_or(&[]).iter()
+            .filter_map(|w| w.as_str().and_then(|w| self.actor_kind(w))).collect();
+        let actor = if typed.is_empty() {
+            V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]))
+        } else {
+            let (name, chosen) = split_caller(caller);
+            let acting = match chosen {
+                Some(r) => typed.iter().find(|(_, d)| d == r),
+                None => typed.iter().find(|(k, d)| (k == "member" && d == name) || (k == "person" && !name.is_empty() && !self.declares_actor(name))),
+            };
+            let Some((_, role)) = acting else { return false };
+            V::Map(Rc::new(vec![("name".into(), V::Str(name.into())), ("role".into(), V::Str(role.as_str().into()))]))
+        };
         holds(when, vec![("actor".into(), actor)]).unwrap_or(false)
     }
 
@@ -2199,10 +2214,11 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 ran.outcome = "refused".into();
                 ran.result_class = class_of("refused");
                 ran.refused_by = Some(role_rule);
-                ran.says = Some(match (acting, chosen) {
-                    (Some((_, d)), _) => format!("You do not hold the role {d}."),
-                    (None, Some(r)) => format!("This operation admits no one acting as {r}."),
-                    (None, None) => "This operation admits no one acting as themselves.".to_string(),
+                // a caller who fits none of the grant's actors meets the grant's own refusal; a
+                // caller in a role the grant admits, and who holds none, hears which role they lack
+                ran.says = Some(match acting {
+                    Some((_, d)) => format!("You do not hold the role {d}."),
+                    None => command_grant(decl).and_then(|c| c.str_at(&["authorization", "refuses_with"])).ok_or_else(|| format!("{binding}'s command grant says no refusal"))?.to_string(),
                 });
                 return Ok(ran);
             }

@@ -159,13 +159,17 @@ pub(super) fn route(
         return missing();
     };
     let ns = &ops[0].namespace;
-    // a person acts under their own name first, then under each role they hold
+    // a person acts under their own name first, then in each role the domain's store says they
+    // hold (doc/PRINCIPALS_AND_ROLES.md §8); a role run names the person by their sign-in name
     let person = caller_at(edge, snap, name);
-    let held: Vec<String> = edge.roles.get(&name.trim().to_lowercase())
-        .map(|r| r.iter().filter(|w| snap.declares_actor(w)).cloned().collect())
-        .unwrap_or_default();
+    let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
+        Vec::new()
+    } else {
+        pgc_ri2_runtime::roles::held(snap, &edge.places.data, ns, name.trim()).unwrap_or_default()
+    };
+    let acting: Vec<String> = held.iter().map(|r| pgc_ri2_runtime::acting_as(name.trim(), r)).collect();
     let acts_as = |operation: &str| {
-        std::iter::once(&person).chain(held.iter()).find(|c| snap.admits(operation, c)).cloned()
+        std::iter::once(&person).chain(acting.iter()).find(|c| snap.admits(operation, c)).cloned()
     };
     let allowed: Vec<_> = ops
         .iter()
@@ -173,9 +177,10 @@ pub(super) fn route(
         .collect();
     // the roles that may use this service, named on an empty page
     let members: Vec<String> = edge.domains.iter().filter_map(crate::namespace_of).collect();
+    let declared: Vec<String> = snap.roles(ns).into_iter().map(|(r, _)| r).collect();
     let mut serves: Vec<String> = ops.iter().flat_map(|o| o.actors.iter())
         .filter(|a| !members.contains(a))
-        .filter(|a| edge.roles.is_empty() || edge.roles.values().any(|r| r.contains(a)))
+        .filter(|a| declared.is_empty() || declared.contains(a))
         .cloned().collect();
     serves.sort();
     serves.dedup();
@@ -227,7 +232,8 @@ pub(super) fn route(
             let admitted = caller.is_some();
             let caller = caller.unwrap_or_else(|| person.clone());
             let acting = if admitted && caller != person {
-                format!(r#"<p class="lead">Acting as {}</p>"#, esc(&caller))
+                let (_, role) = pgc_ri2_runtime::split_caller(&caller);
+                format!(r#"<p class="lead">Acting as {}</p>"#, esc(role.unwrap_or(&caller)))
             } else {
                 String::new()
             };
@@ -332,7 +338,6 @@ mod tests {
             fuel: 0,
             link: None,
             manifest: None,
-            roles: Default::default(),
         };
         let exchange = |method: &str, path: &str, body: &str| {
             let request = format!(

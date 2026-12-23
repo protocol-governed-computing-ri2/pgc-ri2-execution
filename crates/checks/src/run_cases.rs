@@ -51,7 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
-use pgc_ri2_runtime::{activate, captured_input, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{acting_as, activate, captured_input, roles, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -180,6 +180,11 @@ fn go() -> Result<bool, String> {
         stand_in_secret(&state, &domain)?;
         // readiness establishes each record type in the empty store, as a release does
         activate(&snap, &state, &HashMap::new())?;
+        let lost = set_holdings(&snap, &state, &evidence, &domain, case).map_err(|e| format!("case {number}: {e}"))?;
+        for (p, r) in &lost {
+            let owner = snap.owner(&domain).unwrap_or_default();
+            roles::revoke(&snap, &state, &evidence, &domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
+        }
         let places = Places { data: state.clone(), ask: None };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
@@ -193,7 +198,8 @@ fn go() -> Result<bool, String> {
             None => None,
         };
         reconcile(&snap, &state)?;
-        let caller = case.str_at(&["caller"]).unwrap_or("");
+        let caller = caller_of(case);
+        let caller = caller.as_str();
         let public = case.str_at(&["public_name"]).unwrap_or("");
         let result = serve(&snap, &host, &places, &evidence, public, caller, &request, fuel, &overrides);
         let lines = kept(&state);
@@ -370,6 +376,32 @@ fn members_named(log: &[Value]) -> Vec<String> {
 }
 
 /// The records a domain's store holds, by type and identifier.
+/// The owner assigns each role the case's callers hold when it starts, and each role the case says
+/// they lost (doc/PRINCIPALS_AND_ROLES.md §8). Gives the roles lost, for the owner to revoke before
+/// the case's request.
+fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, case: &Value) -> Result<Vec<(String, String)>, String> {
+    let holding = |h: &Value| (h.str_at(&["principal"]).unwrap_or("").to_string(), h.str_at(&["role"]).unwrap_or("").to_string());
+    let revoked: Vec<(String, String)> = case.get("revoked").map(Value::list).unwrap_or(&[]).iter().map(holding).collect();
+    let holds: Vec<(String, String)> = case.get("holds").map(Value::list).unwrap_or(&[]).iter().map(holding).collect();
+    if holds.is_empty() && revoked.is_empty() {
+        return Ok(revoked);
+    }
+    let owner = snap.owner(domain).ok_or_else(|| format!("{domain} names no owner, and its case holds a role"))?;
+    for (p, r) in holds.iter().chain(revoked.iter()) {
+        roles::assign(snap, state, evidence, domain, &owner, p, r)?;
+    }
+    Ok(revoked)
+}
+
+/// The caller a case or an earlier request sends: its person, acting in the role it names.
+fn caller_of(v: &Value) -> String {
+    let name = v.str_at(&["caller"]).unwrap_or("");
+    match v.str_at(&["acting_as"]) {
+        Some(role) => acting_as(name, role),
+        None => name.to_string(),
+    }
+}
+
 fn records(state: &Path, domain: &str) -> Result<Map, String> {
     match std::fs::read(state.join(domain).join("records.json")) {
         Ok(bytes) => Ok(from_canonical(&bytes).map_err(|r| r.0)?.get("records").and_then(Value::as_map).cloned().unwrap_or_default()),
@@ -416,8 +448,9 @@ fn holds_word(text: &str, value: &str) -> bool {
 fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
-    // every record names its run's outcome and result class, so a value equal to one is vocabulary
-    let named = |v: &str| v == ran.outcome || v == ran.result_class;
+    // every record names its run's outcome, its result class and the role it acted in, each a word
+    // the domain declares, so a value equal to one is vocabulary
+    let named = |v: &str| v == ran.outcome || v == ran.result_class || ran.role.as_deref() == Some(v);
     let mut wrong: Vec<String> = values.iter().filter(|v| !named(v) && holds_word(&text, v)).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
     let parsed = from_canonical(&bytes).map_err(|r| r.0)?;
     let captured: Vec<&str> = parsed.at(&["determinative", "captured_inputs"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
@@ -468,6 +501,8 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     std::fs::create_dir_all(&state).map_err(|e| e.to_string())?;
     stand_in_secret(&state, domain)?;
     activate(snap, &state, &HashMap::new())?;
+    let revoked = set_holdings(snap, &state, evidence, domain, case).map_err(|e| format!("case {number}: {e}"))?;
+    let owner = snap.owner(domain).unwrap_or_default();
     let places = Places { data: state.clone(), ask: None };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
@@ -477,7 +512,8 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
         Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_) | Value::Bool(_))).collect())
     };
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
-        let (caller, public) = (g.str_at(&["caller"]).unwrap_or(""), g.str_at(&["public_name"]).unwrap_or(""));
+        let (caller, public) = (caller_of(g), g.str_at(&["public_name"]).unwrap_or(""));
+        let caller = caller.as_str();
         let sent = strings(g.get("request"), &ids);
         let ((ran, given_record), delivered) = serve_all(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
         wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
@@ -500,8 +536,13 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             }
         }
     }
+    // the owner revokes each role the case says its caller lost before its request
+    for (p, r) in &revoked {
+        roles::revoke(snap, &state, evidence, domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
+    }
     let before = records(&state, domain)?;
-    let (caller, public) = (case.str_at(&["caller"]).unwrap_or(""), case.str_at(&["public_name"]).unwrap_or(""));
+    let (caller, public) = (caller_of(case), case.str_at(&["public_name"]).unwrap_or(""));
+    let caller = caller.as_str();
     let sent = strings(case.get("request"), &ids);
     // the case checks its own run; the earlier requests above let the scheduler deliver, so the
     // state the case starts from holds what their events started. A case that names `delivers` also

@@ -1,4 +1,4 @@
-//! `serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--roles <roles.json>] [--federation <manifest snapshot>]`:
+//! `serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--federation <manifest snapshot>]`:
 //! the system's web interface for people, over HTTP (C7-1).
 //!
 //! **One server, one front door, separate domains.** The server takes the sealed release of each
@@ -35,6 +35,11 @@
 //! service does not know reaches the member with no name. A name an actor of the member declares
 //! reaches it unchanged.
 //!
+//! **A person acts in each role they hold.** For a domain that declares roles, the server reads the
+//! roles the signed-in person holds from the domain's store, as the owner assigned them with
+//! `roles assign`. It offers each operation the person may call as themselves or in one of those
+//! roles. A run in a role names the person by their sign-in name, and the page says which role acted.
+//!
 //! **A link joins the members of a federation across processes** (D135, SF-13). With `--peers
 //! <member>=<port>,...`, the server serves one member from its own data folder, and each peer is a
 //! server on another port of this host. A peer posts to `/federation/inbox` an item of its outbox: an
@@ -68,7 +73,7 @@ mod json;
 mod pages;
 mod web;
 
-const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--roles <roles.json>] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
 
 struct Edge {
     port: u16,
@@ -83,10 +88,6 @@ struct Edge {
     link: Option<Rc<Link>>,
     /// The sealed federation manifest's declaration, when the server runs under one.
     manifest: Option<Value>,
-    /// For a test drive: each person's email address, in lower case, and the role words they hold.
-    /// A person then acts in each role without signing in again. It stands in for the role
-    /// holdings each domain will keep (doc/PRINCIPALS_AND_ROLES.md).
-    roles: HashMap<String, Vec<String>>,
 }
 
 /// What a route answers: its status, any extra header, and the page.
@@ -131,7 +132,7 @@ fn go() -> Result<(), String> {
         return Err(USAGE.into());
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers", "guide", "roles"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers", "guide"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
@@ -172,8 +173,7 @@ fn go() -> Result<(), String> {
         (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
         (None, None) => {}
     }
-    let roles = flags.get("roles").map(|f| read_roles(f)).transpose()?.unwrap_or_default();
-    let edge = Edge { port, guide, domains, host: Host::default(), places, evidence, fuel, link, manifest, roles };
+    let edge = Edge { port, guide, domains, host: Host::default(), places, evidence, fuel, link, manifest };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
     if edge.link.is_none() && edge.manifest.is_none() {
@@ -481,21 +481,6 @@ fn caller_at(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
         Some((_, gives)) => gives.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
         None => String::new(),
     }
-}
-
-/// The roles file: a JSON object from each email address to the role words that person holds.
-fn read_roles(file: &str) -> Result<HashMap<String, Vec<String>>, String> {
-    let text = std::fs::read_to_string(file).map_err(|e| format!("cannot read roles {file}: {e}"))?;
-    let Value::Map(people) = json::read(&text).map_err(|e| format!("roles {file}: {e}"))? else {
-        return Err(format!("roles {file}: give an object from each email address to its role words"));
-    };
-    let mut out = HashMap::new();
-    for (who, words) in people.0 {
-        let Value::List(words) = words else { return Err(format!("roles {file}: {who} needs a list of role words")) };
-        let words = words.iter().map(|w| w.as_str().map(String::from).ok_or_else(|| format!("roles {file}: {who} holds a role that is no word"))).collect::<Result<Vec<_>, _>>()?;
-        out.insert(who.trim().to_lowercase(), words);
-    }
-    Ok(out)
 }
 
 /// One server under a manifest runs every member it serves: it relays what the manifest permits,
