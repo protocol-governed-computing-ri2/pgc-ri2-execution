@@ -1136,6 +1136,23 @@ fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &st
 
 /// Each record type the snapshot seals in namespace `ns`: its name in the store, the artifact that
 /// declares it, and the digest of that declaration.
+/// What the store indexes for a record type: its owner field, each field it keeps unique and
+/// within what, and the fields that share one reservation.
+fn index_rules(t: Option<&records::RecordType>) -> Value {
+    let Some(t) = t else { return Value::Map(Map::default()) };
+    let mut out = Vec::new();
+    if let Some(o) = &t.owner {
+        out.push(("owner", s(o)));
+    }
+    if !t.reserves.is_empty() {
+        out.push(("reserves", Value::List(t.reserves.iter().map(|f| s(f)).collect())));
+    }
+    if !t.unique.is_empty() {
+        out.push(("unique", Value::List(t.unique.iter().map(|(f, w)| map(vec![("field", s(f)), ("within", s(w))])).collect())));
+    }
+    map(out)
+}
+
 /// The word of the subdomain a record type belongs to, such as `identity`: the store names the
 /// type's database after it.
 fn subdomain_word(snap: &Snapshot, type_id: &str) -> Result<String, String> {
@@ -1259,11 +1276,14 @@ fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> R
     let chain = chain_of(snap);
     let succeeds = |t: &Value| t.str_at(&["established_by"]).is_some_and(|e| chain.iter().any(|c| c == e));
     let (mut calls, mut migrations) = (Vec::new(), Vec::new());
+    let declared_types = snap.record_types(ns)?;
     for (name, id, declared) in &sealed {
-        // the store keeps each type's records in its subdomain's database
+        // the store keeps each type's records in its subdomain's database, with an index row for each
+        // value the type keeps unique
         let subdomain = subdomain_word(snap, id)?;
+        let indexes = index_rules(declared_types.get(name));
         let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
-            ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision)), ("subdomain", s(&subdomain))]);
+            ("fields", Value::List(field_shapes(snap, id))), ("indexes", indexes.clone()), ("revision", Value::Int(revision)), ("subdomain", s(&subdomain))]);
         match types.get(name).cloned() {
             Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.to_string(), name.clone(), "ready".into())),
             Some(t) if !succeeds(&t) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it, {}",

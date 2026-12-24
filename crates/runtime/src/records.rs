@@ -1210,9 +1210,16 @@ mod sql {
     const BY_TYPE: [&str; 2] = ["envelopes", "records"];
     const TRAIL: &str = "log";
 
+    /// The layout these tables follow. A database of another layout holds a store from an earlier
+    /// runtime, and the runtime refuses it.
+    const LAYOUT: i64 = 4;
+
     const OBJECTS: &str = "
-        CREATE TABLE IF NOT EXISTS {s}.objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (part, type, id));
-        CREATE TABLE IF NOT EXISTS {s}.object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));";
+        CREATE TABLE IF NOT EXISTS {s}.objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, owner TEXT, PRIMARY KEY (part, type, id));
+        CREATE INDEX IF NOT EXISTS {s}.objects_by_owner ON objects (type, owner);
+        CREATE TABLE IF NOT EXISTS {s}.object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));
+        CREATE TABLE IF NOT EXISTS {s}.unique_values (type TEXT NOT NULL, field TEXT NOT NULL, within TEXT NOT NULL, value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (type, field, within, value));
+        PRAGMA {s}.user_version = 4;";
     const DOMAIN_TABLES: &str = "
         CREATE TABLE IF NOT EXISTS main.trail (position INTEGER PRIMARY KEY, entry TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS main.parts (key TEXT PRIMARY KEY, value TEXT);
@@ -1269,6 +1276,15 @@ mod sql {
         Ok((conn, db))
     }
 
+    /// The layout of an open database: an error for one an earlier runtime wrote.
+    fn layout(conn: &Connection, db: &Path) -> Result<(), String> {
+        let v: i64 = conn.query_row("PRAGMA main.user_version", [], |r| r.get(0)).map_err(|e| err(db, e))?;
+        if v != LAYOUT {
+            return Err(format!("{} holds a store from an earlier runtime, of layout {v}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean", db.display()));
+        }
+        Ok(())
+    }
+
     /// Make the tables, where they do not exist yet.
     pub fn tables(tx: &Transaction, db: &Path, data: &Value) -> Result<(), String> {
         tx.execute_batch(DOMAIN_TABLES).map_err(|e| err(db, e))?;
@@ -1296,10 +1312,10 @@ mod sql {
     pub fn save(tx: &Transaction, db: &Path, data: &Value, before: &str, after: &str) -> Result<(), String> {
         let e = |x| err(db, x);
         let routes = routes(data)?;
-        tx.execute_batch("DELETE FROM main.objects; DELETE FROM main.object_types; DELETE FROM main.trail; DELETE FROM main.parts;").map_err(e)?;
+        tx.execute_batch("DELETE FROM main.objects; DELETE FROM main.object_types; DELETE FROM main.unique_values; DELETE FROM main.trail; DELETE FROM main.parts;").map_err(e)?;
         for word in subdomains(data)? {
             let s = schema(&word);
-            tx.execute_batch(&format!("DELETE FROM {s}.objects; DELETE FROM {s}.object_types;")).map_err(e)?;
+            tx.execute_batch(&format!("DELETE FROM {s}.objects; DELETE FROM {s}.object_types; DELETE FROM {s}.unique_values;")).map_err(e)?;
         }
         let top = data.as_map().ok_or("the store is not a mapping")?;
         for (key, part) in &top.0 {
@@ -1308,8 +1324,14 @@ mod sql {
                 for (kind, ids) in &part.as_map().unwrap().0 {
                     let s = schema_of(&routes, kind);
                     tx.execute(&format!("INSERT INTO {s}.object_types (part, type) VALUES (?1, ?2)"), params![key, kind]).map_err(e)?;
+                    let rules = data.at(&["types", kind.as_str(), "indexes"]).cloned().unwrap_or(Value::Map(Map::default()));
+                    let owner_field = rules.str_at(&["owner"]).filter(|_| key == "records");
                     for (id, v) in &ids.as_map().unwrap().0 {
-                        tx.execute(&format!("INSERT INTO {s}.objects (part, type, id, value) VALUES (?1, ?2, ?3, ?4)"), params![key, kind, id, text(v)?]).map_err(e)?;
+                        let owner = owner_field.and_then(|f| v.str_at(&[f]));
+                        tx.execute(&format!("INSERT INTO {s}.objects (part, type, id, value, owner) VALUES (?1, ?2, ?3, ?4, ?5)"), params![key, kind, id, text(v)?, owner]).map_err(e)?;
+                        if key == "records" {
+                            index(tx, db, &s, kind, id, v, &rules)?;
+                        }
                     }
                 }
                 tx.execute("INSERT INTO main.parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
@@ -1329,6 +1351,48 @@ mod sql {
         Ok(())
     }
 
+    /// The value a unique field holds, as the rules compare it: text ignoring letter case and the
+    /// spaces at either end, and none for an empty text.
+    fn compared(v: &Value) -> Result<Option<String>, String> {
+        Ok(match v {
+            Value::Str(t) if t.trim().is_empty() => None,
+            Value::Str(t) => Some(t.trim().to_lowercase()),
+            other => Some(text(other)?),
+        })
+    }
+
+    /// The index rows of one record: one per unique field it holds, within its owner or the service,
+    /// and one per value its reservation fields hold. Their keys make the database refuse a commit
+    /// in which two records share a value the rules keep unique.
+    fn index(tx: &Transaction, db: &Path, s: &str, kind: &str, id: &str, record: &Value, rules: &Value) -> Result<(), String> {
+        let mut rows: Vec<(String, String, String)> = Vec::new();
+        for u in rules.get("unique").map(Value::list).unwrap_or(&[]) {
+            let (Some(field), Some(within)) = (u.str_at(&["field"]), u.str_at(&["within"])) else { continue };
+            let Some(value) = record.get(field).map(compared).transpose()?.flatten() else { continue };
+            let scope = match (within, rules.str_at(&["owner"])) {
+                ("owner", Some(o)) => record.str_at(&[o]).unwrap_or("").to_string(),
+                _ => String::new(),
+            };
+            rows.push((field.to_string(), scope, value));
+        }
+        let mut reserved = BTreeSet::new();
+        for f in rules.get("reserves").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+            if let Some(value) = record.get(f).map(compared).transpose()?.flatten() {
+                if reserved.insert(value.clone()) {
+                    rows.push(("reservation".into(), String::new(), value));
+                }
+            }
+        }
+        for (field, within, value) in rows {
+            tx.execute(&format!("INSERT INTO {s}.unique_values (type, field, within, value, id) VALUES (?1, ?2, ?3, ?4, ?5)"), params![kind, field, within, value, id])
+                .map_err(|x| match x.sqlite_error_code() {
+                    Some(rusqlite::ErrorCode::ConstraintViolation) => format!("{}: two `{kind}` records share one `{field}`, which the database keeps unique", db.display()),
+                    _ => err(db, x),
+                })?;
+        }
+        Ok(())
+    }
+
     /// The store the databases beside `path` hold, and the digest their last commit recorded. It
     /// reads the subdomains from the store's types, attaches their databases, and reads everything
     /// in one transaction. When a commit changed the subdomains in between, it reads again.
@@ -1336,6 +1400,7 @@ mod sql {
         let db = path.with_file_name(DOMAIN);
         for _ in 0..3 {
             let mut conn = connect(&db)?;
+            layout(&conn, &db)?;
             let types: Option<Option<String>> = conn.query_row("SELECT value FROM parts WHERE key = 'types'", [], |r| r.get(0)).optional().map_err(|e| err(&db, e))?;
             let known = match types.flatten() {
                 Some(s) => subdomains(&Value::Map(Map(vec![("types".into(), value(&db, &s)?)])))?,
@@ -1665,6 +1730,32 @@ mod tests {
         sc(&mut s, r#"{"id":"1/1","op":"create","record":{"contact":"1","group":"1"},"type":"group_membership"}"#).unwrap();
         sc(&mut s, r#"{"id":"1","op":"remove","type":"group"}"#).unwrap();
         assert!(s.check().unwrap_err().contains("names a `group` that does not exist"));
+    }
+
+    #[test]
+    fn the_database_refuses_two_records_that_share_a_unique_value() {
+        let path = tmp("unique");
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        let rules = Value::Map(Map(vec![
+            ("indexes".into(), Value::Map(Map(vec![
+                ("owner".into(), Value::Str("account".into())),
+                ("unique".into(), Value::List(vec![Value::Map(Map(vec![("field".into(), Value::Str("name".into())), ("within".into(), Value::Str("service".into()))]))])),
+            ]))),
+            ("subdomain".into(), Value::Str("people".into())),
+        ]));
+        s.set_part("types", Map(vec![("contact".into(), rules)]));
+        call(&mut s, ADD_ANN);
+        s.commit().unwrap();
+        // the owner column holds each record's owner, for its index
+        let people = rusqlite::Connection::open(path.with_file_name("people.db")).unwrap();
+        let owner: String = people.query_row("SELECT owner FROM objects WHERE part = 'records' AND type = 'contact'", [], |r| r.get(0)).unwrap();
+        assert_eq!(owner, "1");
+        drop(people);
+        // a second Ann, past every check a run makes, still breaks the database's key
+        call(&mut s, r#"{"op":"create","record":{"account":"2","name":" ANN "},"type":"contact"}"#);
+        assert!(s.commit().unwrap_err().contains("share one `name`"));
+        let mut reopened = RecordStore::open(path).unwrap();
+        assert!(call(&mut reopened, r#"{"id":"2","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"not_found""#));
     }
 
     #[test]
