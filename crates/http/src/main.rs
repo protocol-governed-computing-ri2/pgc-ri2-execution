@@ -495,16 +495,7 @@ fn federation(edge: &Edge, link: &Link, path: &str, head: &str, body: &str) -> A
 /// and a person the service does not know under no name. A name the member's actors declare reaches
 /// it as given.
 fn caller_at(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
-    let (Some(ns), Some(contract)) = (namespace_of(snap), snap.signs_in_through()) else { return signed_in.to_string() };
-    let declared = snap.declares_actor(signed_in);
-    if declared || signed_in.is_empty() {
-        return signed_in.to_string();
-    }
-    let takes = Map(vec![("name".to_string(), Value::Str(signed_in.to_string()))]);
-    match edge.places.ask.as_ref().and_then(|ask| ask(&ns, &contract, &takes)) {
-        Some((_, gives)) => gives.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
-        None => String::new(),
-    }
+    pgc_ri2_runtime::person_at(snap, &edge.places, signed_in)
 }
 
 /// One server under a manifest runs every member it serves: it relays what the manifest permits,

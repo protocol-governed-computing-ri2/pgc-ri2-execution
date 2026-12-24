@@ -168,6 +168,24 @@ pub struct Field {
 }
 
 /// Where a run keeps its data. Components come only from the snapshot's component leaves.
+/// The name a member knows a signed-in person by (D138). A member whose person actor declares
+/// `signs_in_through`, another member's service, asks that service with the person's sign-in name,
+/// under the manifest's permit, and knows the person only by the reference its reply gives. A name
+/// an actor of the member declares reaches it unchanged, and a person the service does not know
+/// reaches it with no name.
+pub fn person_at(snap: &Snapshot, places: &Places, signed_in: &str) -> String {
+    let ns = snap.operations().first().map(|o| o.namespace.clone());
+    let (Some(ns), Some(contract)) = (ns, snap.signs_in_through()) else { return signed_in.to_string() };
+    if snap.declares_actor(signed_in) || signed_in.is_empty() {
+        return signed_in.to_string();
+    }
+    let takes = Map(vec![("name".to_string(), Value::Str(signed_in.to_string()))]);
+    match places.ask.as_ref().and_then(|ask| ask(&ns, &contract, &takes)) {
+        Some((_, gives)) => gives.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
+        None => String::new(),
+    }
+}
+
 pub struct Places {
     pub data: PathBuf,
     /// How an ask step reaches another member's interactive service (design 2a §7.4). None reaches

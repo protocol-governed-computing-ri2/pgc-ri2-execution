@@ -38,9 +38,12 @@ cargo test
 X=target/release
 $X/check-component <snapshot> <workflow> <capability> <component.wasm> <run_cases.json> --fuel <n> --evidence <dir>
 $X/run-cases <snapshot> <run_cases.json> --evidence <dir> --fuel <n>
-$X/run <snapshot> <operation> --caller "<name>" --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
+$X/run <snapshot> <operation> (--caller "<name>" | --signed-in <address>) [--role <role>] --data <dir> --evidence <dir> --fuel <n> <input>=<value>...
 $X/serve <snapshot>... --data <dir> --evidence <dir> --fuel <n> [--port <n>] [--guide <text file>]
 ```
+
+`--signed-in` runs the request for the person who signed in with that address, found the same way
+the web interface finds them.
 
 The optional `--guide` file supplies public instructions, one step per line.
 Every visitor can read it, including before sign-in. Use only public text.
