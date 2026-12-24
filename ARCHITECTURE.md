@@ -197,7 +197,9 @@ catch it.
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end. A
   case that names `delivers` also checks the runs its own events start. `run-scenario` replays a
   domain's scenario, counts the runs the scheduler starts, and lets time pass in a step that names
-  `time`;
+  `time`. `run-federation-scenario` replays a federation's scenario across its members in one
+  process: it opens each member's release once, by the seal the manifest pins, and after each step
+  relays and delivers until nothing more crosses;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
 - **the listener** (`crates/runtime/src/listener.rs`): after each request, the platform scheduler
   delivers the domain's events to the operations whose ingress listens for them. A standing policy,
