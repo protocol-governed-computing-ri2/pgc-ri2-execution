@@ -2151,7 +2151,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let stale = places_at.data.join(&ns).join("views.stale");
     if stale.exists() {
         let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
-        if write_views(snap, &ns, &store, &places_at.data).is_ok() {
+        if store.rewrite_export().is_ok() && write_views(snap, &ns, &store, &places_at.data).is_ok() {
             let _ = std::fs::remove_file(&stale);
         }
     }

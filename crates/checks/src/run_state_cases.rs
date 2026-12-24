@@ -11,7 +11,8 @@
 //!   other; `count`, how many records the response gives; `ids_in_order: true`, when those records are
 //!   identifiers 1, 2, 3 and on; and `revision`, the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
-//!   beside the store, and take it away, so a write there fails;
+//!   beside the store, and take it away, so a write there fails. A database, which a folder would
+//!   replace, turns read-only instead, so a run still reads it and its commit fails;
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
@@ -162,6 +163,12 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
         }
         if let Some(name) = step.str_at(&["block"]) {
             let at = cx.data.join(ns).join(name);
+            if name.ends_with(".db") {
+                let mut mode = std::fs::metadata(&at).map_err(|e| format!("{}: {e}", at.display()))?.permissions();
+                mode.set_readonly(true);
+                std::fs::set_permissions(&at, mode).map_err(|e| e.to_string())?;
+                continue;
+            }
             if at.is_file() {
                 std::fs::remove_file(&at).map_err(|e| e.to_string())?;
             }
@@ -169,7 +176,15 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
             continue;
         }
         if let Some(name) = step.str_at(&["unblock"]) {
-            std::fs::remove_dir_all(cx.data.join(ns).join(name)).map_err(|e| e.to_string())?;
+            let at = cx.data.join(ns).join(name);
+            if name.ends_with(".db") {
+                let mut mode = std::fs::metadata(&at).map_err(|e| e.to_string())?.permissions();
+                #[allow(clippy::permissions_set_readonly_false)]
+                mode.set_readonly(false);
+                std::fs::set_permissions(&at, mode).map_err(|e| e.to_string())?;
+                continue;
+            }
+            std::fs::remove_dir_all(&at).map_err(|e| e.to_string())?;
             continue;
         }
         if let (Some(Value::Int(times)), Some(each)) = (step.get("repeat"), step.get("step")) {

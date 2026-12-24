@@ -34,6 +34,9 @@ pgc-ri2-mail = { path = "../mail" }
 pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
 # Declared need: the condition language a domain's rules and an ingress's authorization are written in.
 pgc-ri2-conditions = { path = "../../../pgc-ri2-snapshot/crates/conditions" }
+# Declared need: each store is a SQLite database (slice 3 decision 4). `bundled` builds one pinned
+# SQLite from source, so every machine runs the same engine.
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [[bin]]
 name = "roles"

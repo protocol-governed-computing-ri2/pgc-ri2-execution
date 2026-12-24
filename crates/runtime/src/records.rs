@@ -1,7 +1,13 @@
-//! A domain's record store (M6, plan §2 B). One file per domain holds every record the domain keeps,
-//! by type and identifier, as canonical JSON:
+//! A domain's record store (M6, plan §2 B). One SQLite database per domain, `records.db`, holds
+//! every record the domain keeps, by type and identifier, with each value in canonical JSON. Read
+//! back whole, the store has this shape:
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
+//!
+//! After each commit the runtime writes that canonical form beside the database, as `records.json`.
+//! The export is what readers open until each of them reads the database, and it holds the bytes
+//! the store held before SQLite. The database stays the truth: like a view, an export that fails to
+//! write leaves the commit in place, and the next commit writes it again.
 //!
 //! **Each stored record carries its record envelope** (design 3b §2.3), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
@@ -10,18 +16,19 @@
 //! component reaches only `records`, so it never sees an envelope.
 //!
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
-//! - **A commit is whole or absent.** It writes the new form to a file beside the store, then renames
-//!   that file over the store. A run that never commits leaves the file as it was (SM-7a).
+//! - **A commit is whole or absent.** It writes the store in one SQLite transaction. A run that never
+//!   commits leaves the database as it was (SM-7a).
 //! - **A commit takes the store's lock, checks the store's revision, and writes** (decision 8,
 //!   design 3b §7.1). The lock is a file beside the store, `records.lock`, that one commit creates and
-//!   removes. Under the lock, the commit compares the store on disk with the store the run opened. A
-//!   store another run changed in between refuses the commit, and the runtime runs the workflow
-//!   again against the new revision. The check covers the whole store, so it is stricter than one
-//!   check per record the run read; partitions wait for slice 3.
-//! - **A guard beside the store names its last commit.** Before the rename, a commit writes
-//!   `records.guard`: the digest of the store before it and after it. The store opens only when its
-//!   digest is one of the two, so a store changed outside the runtime is refused. A store that does
-//!   not exist yet must have no guard.
+//!   removes, so the export and the views follow the commits in order. Under the lock, the commit
+//!   compares the store's last commit with the store the run opened. A store another run changed in
+//!   between refuses the commit, and the runtime runs the workflow again against the new revision.
+//!   The check covers the whole store, so it is stricter than one check per record the run read.
+//! - **The last commit names the store's digest.** Each commit records, in the table `commits`, the
+//!   digest of the store's canonical form before it and after it. The store opens only when the
+//!   digest of what its tables hold is the one its last commit recorded, so a store changed outside
+//!   the runtime is refused. A folder that holds `records.json` and no database holds a store from
+//!   before SQLite, and the runtime refuses it.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
 //!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17). A type
@@ -137,36 +144,45 @@ fn by_id(a: &str, b: &str) -> std::cmp::Ordering {
 
 impl RecordStore {
     /// Open a domain's store. A store that does not exist yet starts empty. An error when the store
-    /// differs from both digests its guard names.
+    /// differs from the digest its last commit recorded, or when its folder still holds a store from
+    /// before SQLite.
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
-        let (data, on_disk) = match std::fs::read(&path) {
-            Ok(bytes) => (from_canonical(&bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?, digest(&bytes)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                (Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))])), "none".to_string())
+        let db = path.with_extension("db");
+        if !db.exists() {
+            if path.exists() {
+                return Err(format!("{} holds a store from before SQLite, and no {}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean",
+                    path.display(), db.display()));
             }
-            Err(e) => return Err(format!("{}: {e}", path.display())),
-        };
-        let guard = path.with_extension("guard");
-        let known = match std::fs::read(&guard) {
-            Ok(bytes) => {
-                let g = from_canonical(&bytes).map_err(|e| format!("{}: {}", guard.display(), e.0))?;
-                [g.str_at(&["before"]), g.str_at(&["after"])].contains(&Some(on_disk.as_str()))
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => on_disk == "none",
-            Err(e) => return Err(format!("{}: {e}", guard.display())),
-        };
-        if !known {
-            return Err(format!("{} differs from its last commit, so something outside the runtime changed it", path.display()));
+            let empty = Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))]));
+            return Ok(RecordStore { path, opened: empty.clone(), data: empty, on_disk: "none".into(), staged: false, secret: None, touched: Vec::new() });
+        }
+        let mut conn = sql::connect(&db)?;
+        let tx = conn.transaction().map_err(|e| sql::err(&db, e))?;
+        let data = sql::load(&tx, &db)?;
+        let last = sql::last_commit(&tx, &db)?;
+        tx.commit().map_err(|e| sql::err(&db, e))?;
+        let on_disk = digest(&canonical_value(&data).map_err(|e| e.0)?);
+        if last.as_deref() != Some(on_disk.as_str()) {
+            return Err(format!("{} differs from its last commit, so something outside the runtime changed it", db.display()));
         }
         Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new() })
     }
 
-    /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the store and
-    /// a guard that names it, as a commit would.
+    /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the
+    /// database, its first commit and the export, as a commit would.
     pub fn begin(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-        let guard = Value::Map(Map(vec![("after".into(), Value::Str(digest(bytes))), ("before".into(), Value::Str("none".into()))]));
-        std::fs::write(path.with_extension("guard"), canonical_value(&guard).map_err(|e| e.0)?).map_err(|e| e.to_string())?;
-        std::fs::write(path, bytes).map_err(|e| e.to_string())
+        let data = from_canonical(bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?;
+        let db = path.with_extension("db");
+        let _ = std::fs::remove_file(&db);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
+        let mut conn = sql::connect(&db)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql::err(&db, e))?;
+        sql::tables(&tx, &db)?;
+        sql::save(&tx, &db, &data, "none", &digest(bytes))?;
+        tx.commit().map_err(|e| sql::err(&db, e))?;
+        export(path, bytes)
     }
 
     /// True when a command changed the copy in memory since the last commit.
@@ -174,14 +190,14 @@ impl RecordStore {
         self.staged
     }
 
-    /// Write every staged change, whole: a new file beside the store, renamed over it. An error
-    /// when another run committed since this store opened.
+    /// Write every staged change, whole, in one transaction. An error when another run committed
+    /// since this store opened.
     pub fn commit(&mut self) -> Result<(), String> {
         if self.commit_checked()? { Ok(()) } else { Err(LOST.to_string()) }
     }
 
-    /// [`commit`](Self::commit), under the store's lock. False when the store on disk is no longer
-    /// the one this store opened: another run committed first, so this commit writes nothing.
+    /// [`commit`](Self::commit), under the store's lock. False when the store is no longer the one
+    /// this store opened: another run committed first, so this commit writes nothing.
     pub fn commit_checked(&mut self) -> Result<bool, String> {
         self.commit_then(|_| Ok(())).map(|(won, _)| won)
     }
@@ -198,11 +214,11 @@ impl RecordStore {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let _lock = Lock::take(self.path.with_extension("lock"))?;
-        let now = match std::fs::read(&self.path) {
-            Ok(bytes) => digest(&bytes),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => "none".to_string(),
-            Err(e) => return Err(format!("{}: {e}", self.path.display())),
-        };
+        let db = self.path.with_extension("db");
+        let mut conn = sql::connect(&db)?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql::err(&db, e))?;
+        sql::tables(&tx, &db)?;
+        let now = sql::last_commit(&tx, &db)?.unwrap_or_else(|| "none".to_string());
         if now != self.on_disk {
             return Ok((false, None));
         }
@@ -212,24 +228,22 @@ impl RecordStore {
         data.0.sort_by(|x, y| x.0.cmp(&y.0));
         self.data = Value::Map(data);
         let bytes = canonical_value(&self.data).map_err(|e| e.0)?;
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let after = digest(&bytes);
-        let guard = Value::Map(Map(vec![("after".into(), Value::Str(after.clone())), ("before".into(), Value::Str(self.on_disk.clone()))]));
-        let replace = |path: &PathBuf, bytes: &[u8]| -> Result<(), String> {
-            let next = path.with_extension("next");
-            std::fs::write(&next, bytes).map_err(|e| e.to_string())?;
-            std::fs::File::open(&next).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
-            std::fs::rename(&next, path).map_err(|e| e.to_string())
-        };
-        replace(&self.path.with_extension("guard"), &canonical_value(&guard).map_err(|e| e.0)?)?;
-        replace(&self.path, &bytes)?;
+        sql::save(&tx, &db, &self.data, &self.on_disk, &after)?;
+        tx.commit().map_err(|e| sql::err(&db, e))?;
+        // the export is a view: one that fails to write leaves the commit, and the next commit writes it
+        let unexported = export(&self.path, &bytes).err();
         self.on_disk = after;
         self.opened = self.data.clone();
         self.touched.clear();
         self.staged = false;
-        Ok((true, published(self).err()))
+        let refused = [unexported, published(self).err()].into_iter().flatten().collect::<Vec<_>>();
+        Ok((true, if refused.is_empty() { None } else { Some(refused.join("; ")) }))
+    }
+
+    /// Write the export again from the committed store, after a commit that could not write it.
+    pub fn rewrite_export(&self) -> Result<(), String> {
+        export(&self.path, &canonical_value(&self.opened).map_err(|e| e.0)?)
     }
 
     /// How many commits the store holds: 0 for a new store.
@@ -924,6 +938,131 @@ impl Records for RecordStore {
     }
 }
 
+/// Write the store's export, `records.json`: the canonical form of the store, which readers and
+/// views read until every reader opens the database. A new file beside it, renamed over it.
+fn export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let next = path.with_extension("next");
+    std::fs::write(&next, bytes).map_err(|e| e.to_string())?;
+    std::fs::File::open(&next).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
+    std::fs::rename(&next, path).map_err(|e| e.to_string())
+}
+
+/// The store's tables in its SQLite database. Each value stays in canonical form, so the store
+/// read back from the tables has the bytes it was written with.
+mod sql {
+    use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
+    use rusqlite::{params, Connection, OptionalExtension, Transaction};
+    use std::path::Path;
+
+    /// The parts kept row by row: records and envelopes by type and identifier, and the trail by
+    /// position. Every other part of the store is one row of `parts`.
+    const BY_TYPE: [&str; 2] = ["envelopes", "records"];
+    const TRAIL: &str = "log";
+
+    const SCHEMA: &str = "
+        CREATE TABLE IF NOT EXISTS objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (part, type, id));
+        CREATE TABLE IF NOT EXISTS object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));
+        CREATE TABLE IF NOT EXISTS trail (position INTEGER PRIMARY KEY, entry TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS parts (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS commits (sequence INTEGER PRIMARY KEY, before TEXT NOT NULL, after TEXT NOT NULL);";
+
+    pub fn err(db: &Path, e: rusqlite::Error) -> String {
+        format!("{}: {e}", db.display())
+    }
+
+    /// Open the database, waiting a bounded time for another connection's lock. Opening writes
+    /// nothing: [`tables`] makes the tables, for a commit.
+    pub fn connect(db: &Path) -> Result<Connection, String> {
+        let conn = Connection::open(db).map_err(|e| err(db, e))?;
+        conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| err(db, e))?;
+        Ok(conn)
+    }
+
+    /// Make the store's tables, where they do not exist yet.
+    pub fn tables(tx: &Transaction, db: &Path) -> Result<(), String> {
+        tx.execute_batch(SCHEMA).map_err(|e| err(db, e))
+    }
+
+    fn text(v: &Value) -> Result<String, String> {
+        String::from_utf8(canonical_value(v).map_err(|e| e.0)?).map_err(|e| e.to_string())
+    }
+
+    fn value(db: &Path, s: &str) -> Result<Value, String> {
+        from_canonical(s.as_bytes()).map_err(|e| format!("{}: {}", db.display(), e.0))
+    }
+
+    /// The digest the last commit recorded, or none for a database that holds no commit.
+    pub fn last_commit(tx: &Transaction, db: &Path) -> Result<Option<String>, String> {
+        tx.query_row("SELECT after FROM commits ORDER BY sequence DESC LIMIT 1", [], |r| r.get(0)).optional().map_err(|e| err(db, e))
+    }
+
+    /// Replace the store's rows with `data`, and record the commit from `before` to `after`.
+    pub fn save(tx: &Transaction, db: &Path, data: &Value, before: &str, after: &str) -> Result<(), String> {
+        let e = |x| err(db, x);
+        tx.execute_batch("DELETE FROM objects; DELETE FROM object_types; DELETE FROM trail; DELETE FROM parts;").map_err(e)?;
+        let top = data.as_map().ok_or("the store is not a mapping")?;
+        for (key, part) in &top.0 {
+            let rows = BY_TYPE.contains(&key.as_str()) && part.as_map().is_some_and(|m| m.0.iter().all(|(_, t)| t.as_map().is_some()));
+            if rows {
+                for (kind, ids) in &part.as_map().unwrap().0 {
+                    tx.execute("INSERT INTO object_types (part, type) VALUES (?1, ?2)", params![key, kind]).map_err(e)?;
+                    for (id, v) in &ids.as_map().unwrap().0 {
+                        tx.execute("INSERT INTO objects (part, type, id, value) VALUES (?1, ?2, ?3, ?4)", params![key, kind, id, text(v)?]).map_err(e)?;
+                    }
+                }
+                tx.execute("INSERT INTO parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
+            } else if key == TRAIL && matches!(part, Value::List(_)) {
+                if let Value::List(entries) = part {
+                    for (n, entry) in entries.iter().enumerate() {
+                        tx.execute("INSERT INTO trail (position, entry) VALUES (?1, ?2)", params![n as i64, text(entry)?]).map_err(e)?;
+                    }
+                }
+                tx.execute("INSERT INTO parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
+            } else {
+                tx.execute("INSERT INTO parts (key, value) VALUES (?1, ?2)", params![key, text(part)?]).map_err(e)?;
+            }
+        }
+        let sequence: i64 = tx.query_row("SELECT COALESCE(MAX(sequence), 0) + 1 FROM commits", [], |r| r.get(0)).map_err(e)?;
+        tx.execute("INSERT INTO commits (sequence, before, after) VALUES (?1, ?2, ?3)", params![sequence, before, after]).map_err(e)?;
+        Ok(())
+    }
+
+    /// The store the rows hold, in the shape it was saved from.
+    pub fn load(tx: &Transaction, db: &Path) -> Result<Value, String> {
+        let e = |x| err(db, x);
+        let mut top = Map::default();
+        let mut stmt = tx.prepare("SELECT key, value FROM parts ORDER BY key").map_err(e)?;
+        let parts: Vec<(String, Option<String>)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+        for (key, v) in parts {
+            let part = match v {
+                Some(s) => value(db, &s)?,
+                None if key == TRAIL => {
+                    let mut stmt = tx.prepare("SELECT entry FROM trail ORDER BY position").map_err(e)?;
+                    let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+                    Value::List(rows.iter().map(|s| value(db, s)).collect::<Result<_, _>>()?)
+                }
+                None => {
+                    let mut by_type = Map::default();
+                    let mut stmt = tx.prepare("SELECT type FROM object_types WHERE part = ?1 ORDER BY type").map_err(e)?;
+                    let kinds: Vec<String> = stmt.query_map(params![key], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+                    for kind in kinds {
+                        let mut stmt = tx.prepare("SELECT id, value FROM objects WHERE part = ?1 AND type = ?2 ORDER BY id").map_err(e)?;
+                        let rows: Vec<(String, String)> = stmt.query_map(params![key, kind], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+                        let mut ids = Map::default();
+                        for (id, s) in rows {
+                            ids.0.push((id, value(db, &s)?));
+                        }
+                        by_type.0.push((kind, Value::Map(ids)));
+                    }
+                    Value::Map(by_type)
+                }
+            };
+            top.0.push((key, part));
+        }
+        Ok(Value::Map(top))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1186,11 +1325,13 @@ mod tests {
     fn a_store_changed_outside_the_runtime_is_refused() {
         let path = two_people("guard");
         assert!(RecordStore::open(path.clone()).is_ok());
-        let edited = String::from_utf8(std::fs::read(&path).unwrap()).unwrap().replace("Carol", "Mallory");
-        std::fs::write(&path, edited).unwrap();
+        let db = rusqlite::Connection::open(path.with_extension("db")).unwrap();
+        db.execute("UPDATE objects SET value = replace(value, 'Carol', 'Mallory')", []).unwrap();
+        drop(db);
         assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
-        std::fs::remove_file(&path).unwrap();
-        assert!(RecordStore::open(path).is_err());
+        // a folder that keeps the export and lost its database holds no store the runtime trusts
+        std::fs::remove_file(path.with_extension("db")).unwrap();
+        assert!(RecordStore::open(path).err().unwrap().contains("from before SQLite"));
     }
 
     // ---------- the revision check at commit ----------
