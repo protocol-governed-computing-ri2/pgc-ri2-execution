@@ -1134,6 +1134,16 @@ fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &st
 
 /// Each record type the snapshot seals in namespace `ns`: its name in the store, the artifact that
 /// declares it, and the digest of that declaration.
+/// The word of the subdomain a record type belongs to, such as `identity`: the store names the
+/// type's database after it.
+fn subdomain_word(snap: &Snapshot, type_id: &str) -> Result<String, String> {
+    let sd = snap.artifacts.get(type_id).and_then(|a| a.str_at(&["declaration", "subdomain"]))
+        .ok_or_else(|| format!("{type_id} names no subdomain"))?;
+    let word = snap.artifacts.get(sd).and_then(|a| a.str_at(&["declaration", "subdomain"]))
+        .ok_or_else(|| format!("{sd}, the subdomain of {type_id}, names no subdomain word"))?;
+    Ok(word.to_string())
+}
+
 fn sealed_types(snap: &Snapshot, ns: &str) -> Result<Vec<(String, String, String)>, String> {
     let prefix = format!("{ns}::");
     let mut out = Vec::new();
@@ -1248,8 +1258,10 @@ fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> R
     let succeeds = |t: &Value| t.str_at(&["established_by"]).is_some_and(|e| chain.iter().any(|c| c == e));
     let (mut calls, mut migrations) = (Vec::new(), Vec::new());
     for (name, id, declared) in &sealed {
+        // the store keeps each type's records in its subdomain's database
+        let subdomain = subdomain_word(snap, id)?;
         let entry = |revision: i64| map(vec![("declared_by", s(id)), ("digest", s(declared)), ("established_by", s(&snap.identity)),
-            ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision))]);
+            ("fields", Value::List(field_shapes(snap, id))), ("revision", Value::Int(revision)), ("subdomain", s(&subdomain))]);
         match types.get(name).cloned() {
             Some(t) if t.str_at(&["digest"]) == Some(declared.as_str()) => calls.push((ns.to_string(), name.clone(), "ready".into())),
             Some(t) if !succeeds(&t) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: snapshot {} does not succeed the release that established it, {}",
@@ -2762,6 +2774,30 @@ fn chain_holds(state: &Path, evidence: &Path, ns: &str, run: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// A hand-built snapshot's record types, each placed in a subdomain, as every sealed record type
+    /// is: a type that names none belongs to its namespace's subdomain `test`.
+    fn with_subdomains(mut artifacts: HashMap<String, Value>) -> HashMap<String, Value> {
+        let mut spaces = std::collections::BTreeSet::new();
+        for (id, a) in artifacts.iter_mut() {
+            if !matches!(a.str_at(&["envelope", "kind"]), Some("object_type") | Some("link_type")) || a.str_at(&["declaration", "subdomain"]).is_some() {
+                continue;
+            }
+            let ns = id.split_once("::").map(|(n, _)| n.to_string()).unwrap_or_default();
+            if let Value::Map(top) = a {
+                if let Some((_, Value::Map(decl))) = top.0.iter_mut().find(|(k, _)| k == "declaration") {
+                    decl.insert("subdomain".into(), Value::Str(format!("{ns}::DPSD_TEST")));
+                    spaces.insert(ns);
+                }
+            }
+        }
+        for ns in spaces {
+            artifacts.entry(format!("{ns}::DPSD_TEST")).or_insert_with(|| Value::Map(Map(vec![
+                ("declaration".into(), Value::Map(Map(vec![("subdomain".into(), Value::Str("test".into()))]))),
+                ("envelope".into(), Value::Map(Map(vec![("kind".into(), Value::Str("subdomain".into()))]))),
+            ])));
+        }
+        artifacts
+    }
     use super::*;
     use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
 
@@ -2809,7 +2845,7 @@ mod tests {
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
-        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words }
+        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: with_subdomains(artifacts), plan, names, words }
     }
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
@@ -2928,7 +2964,7 @@ mod tests {
         let wf = map(vec![("workflow", Value::Int(WF)), ("inputs", Value::List(vec![Value::Int(CONTACT)])),
             ("first", Value::Int(SA)), ("steps", Value::List(vec![step(STEP_A, vec![end(DONE, GO)])])), ("classes", Value::List(vec![]))]);
         let plan = map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))]);
-        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words };
+        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: with_subdomains(artifacts), plan, names, words };
         (snap, Places { data: state.to_path_buf(), ask: None })
     }
 
@@ -2946,7 +2982,7 @@ mod tests {
         pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
         store.commit().unwrap();
         let with_field = |required: bool| map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
-            ("object", s("contact")), ("object_owner", s("account")),
+            ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")),
             ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(required)), ("type", s("text"))])])),
         ]))]);
         // a new required field needs a declared migration
@@ -2999,7 +3035,7 @@ mod tests {
         let before = std::fs::read(&path).unwrap();
         let mut new = guarded(&state).0;
         new.artifacts.insert("d::DPOT_CONTACT".into(), map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
-            ("object", s("contact")), ("object_owner", s("account")),
+            ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")),
             ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(false)), ("type", s("text"))])])),
         ]))]));
         let report = readiness(&new, &state).unwrap();
@@ -3039,7 +3075,7 @@ mod tests {
         let word_of = words.iter().enumerate().map(|(k, n)| (n.to_string(), WORDS + k as i64)).collect();
         let mut all: HashMap<String, Value> = ids.iter().map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
         all.extend(artifacts.into_iter().map(|(k, v)| (k.to_string(), v)));
-        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: all, plan: plan(&w), names, words: word_of }
+        Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: with_subdomains(all), plan: plan(&w), names, words: word_of }
     }
 
     fn artifact(kind: &str, decl: Vec<(&str, Value)>) -> Value {
@@ -3226,7 +3262,7 @@ mod tests {
                 ("security", Value::Int(8)), ("actors", Value::List(vec![]))])])),
             ("workflows", Value::List(vec![map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![w("body"), w("label")])), ("first", w("note_one")),
                 ("steps", Value::List(steps)), ("classes", classes)])]))]);
-        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts, plan, names, words: word_of };
+        let snap = Snapshot { identity: "x".into(), dir: PathBuf::new(), claimed: "platform::PPNP_X".into(), artifacts: with_subdomains(artifacts), plan, names, words: word_of };
         activate_now(&snap, &state).unwrap();
         let places = Places { data: state.clone(), ask: None };
         let ask = |label: &str| {

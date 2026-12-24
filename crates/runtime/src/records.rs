@@ -1,6 +1,7 @@
-//! A domain's record store (M6, plan §2 B). One SQLite database per domain, `records.db`, holds
-//! every record the domain keeps, by type and identifier, with each value in canonical JSON. Read
-//! back whole, the store has this shape:
+//! A domain's record store (M6, plan §2 B). SQLite databases beside `records.json` hold every
+//! record the domain keeps, by type and identifier, with each value in canonical JSON: one database
+//! per subdomain, `<subdomain>.db`, for its record types' records, and `domain.db` for the rest (see
+//! [`sql`]). Read back whole, the store has this shape:
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
@@ -27,8 +28,8 @@
 //! - **The last commit names the store's digest.** Each commit records, in the table `commits`, the
 //!   digest of the store's canonical form before it and after it. The store opens only when the
 //!   digest of what its tables hold is the one its last commit recorded, so a store changed outside
-//!   the runtime is refused. A folder that holds `records.json` and no database holds a store from
-//!   before SQLite, and the runtime refuses it.
+//!   the runtime is refused. A folder that holds `records.json` or `records.db` and no `domain.db`
+//!   holds a store from before the subdomain databases, and the runtime refuses it.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
 //!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17). A type
@@ -147,20 +148,16 @@ impl RecordStore {
     /// differs from the digest its last commit recorded, or when its folder still holds a store from
     /// before SQLite.
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
-        let db = path.with_extension("db");
+        let db = path.with_file_name(sql::DOMAIN);
         if !db.exists() {
-            if path.exists() {
-                return Err(format!("{} holds a store from before SQLite, and no {}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean",
-                    path.display(), db.display()));
+            if path.exists() || path.with_extension("db").exists() {
+                return Err(format!("{} holds a store from before the subdomain databases, and no {}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean",
+                    path.parent().unwrap_or(&path).display(), db.display()));
             }
             let empty = Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))]));
             return Ok(RecordStore { path, opened: empty.clone(), data: empty, on_disk: "none".into(), staged: false, secret: None, touched: Vec::new() });
         }
-        let mut conn = sql::connect(&db)?;
-        let tx = conn.transaction().map_err(|e| sql::err(&db, e))?;
-        let data = sql::load(&tx, &db)?;
-        let last = sql::last_commit(&tx, &db)?;
-        tx.commit().map_err(|e| sql::err(&db, e))?;
+        let (data, last) = sql::read(&path)?;
         let on_disk = digest(&canonical_value(&data).map_err(|e| e.0)?);
         if last.as_deref() != Some(on_disk.as_str()) {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", db.display()));
@@ -172,14 +169,16 @@ impl RecordStore {
     /// database, its first commit and the export, as a commit would.
     pub fn begin(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let data = from_canonical(bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?;
-        let db = path.with_extension("db");
-        let _ = std::fs::remove_file(&db);
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
-        let mut conn = sql::connect(&db)?;
+        let _ = std::fs::remove_file(path.with_file_name(sql::DOMAIN));
+        for word in sql::subdomains(&data)? {
+            let _ = std::fs::remove_file(path.with_file_name(format!("{word}.db")));
+        }
+        let (mut conn, db) = sql::attach_all(path, &data)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql::err(&db, e))?;
-        sql::tables(&tx, &db)?;
+        sql::tables(&tx, &db, &data)?;
         sql::save(&tx, &db, &data, "none", &digest(bytes))?;
         tx.commit().map_err(|e| sql::err(&db, e))?;
         export(path, bytes)
@@ -214,10 +213,10 @@ impl RecordStore {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         let _lock = Lock::take(self.path.with_extension("lock"))?;
-        let db = self.path.with_extension("db");
-        let mut conn = sql::connect(&db)?;
+        // the domain's database, with each subdomain's attached, so one transaction writes them all
+        let (mut conn, db) = sql::attach_all(&self.path, &self.data)?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql::err(&db, e))?;
-        sql::tables(&tx, &db)?;
+        sql::tables(&tx, &db, &self.data)?;
         let now = sql::last_commit(&tx, &db)?.unwrap_or_else(|| "none".to_string());
         if now != self.on_disk {
             return Ok((false, None));
@@ -947,40 +946,93 @@ fn export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&next, path).map_err(|e| e.to_string())
 }
 
-/// The store's tables in its SQLite database. Each value stays in canonical form, so the store
+/// The store's tables in its SQLite databases. Each value stays in canonical form, so the store
 /// read back from the tables has the bytes it was written with.
+///
+/// The domain's database, `domain.db`, holds the trail, the commits and every part of the store but
+/// its records. Each subdomain's database, `<subdomain>.db`, holds the records and envelopes of the
+/// types readiness placed in that subdomain. A commit attaches every subdomain's database to the
+/// domain's, so one transaction writes them all, or none. A type that readiness never placed, as in
+/// a check that builds a store by hand, keeps its records in the domain's database.
 mod sql {
     use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
     use rusqlite::{params, Connection, OptionalExtension, Transaction};
+    use std::collections::BTreeSet;
     use std::path::Path;
 
+    pub const DOMAIN: &str = "domain.db";
     /// The parts kept row by row: records and envelopes by type and identifier, and the trail by
     /// position. Every other part of the store is one row of `parts`.
     const BY_TYPE: [&str; 2] = ["envelopes", "records"];
     const TRAIL: &str = "log";
 
-    const SCHEMA: &str = "
-        CREATE TABLE IF NOT EXISTS objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (part, type, id));
-        CREATE TABLE IF NOT EXISTS object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));
-        CREATE TABLE IF NOT EXISTS trail (position INTEGER PRIMARY KEY, entry TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS parts (key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS commits (sequence INTEGER PRIMARY KEY, before TEXT NOT NULL, after TEXT NOT NULL);";
+    const OBJECTS: &str = "
+        CREATE TABLE IF NOT EXISTS {s}.objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (part, type, id));
+        CREATE TABLE IF NOT EXISTS {s}.object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));";
+    const DOMAIN_TABLES: &str = "
+        CREATE TABLE IF NOT EXISTS main.trail (position INTEGER PRIMARY KEY, entry TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS main.parts (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS main.commits (sequence INTEGER PRIMARY KEY, before TEXT NOT NULL, after TEXT NOT NULL);";
 
     pub fn err(db: &Path, e: rusqlite::Error) -> String {
         format!("{}: {e}", db.display())
     }
 
-    /// Open the database, waiting a bounded time for another connection's lock. Opening writes
-    /// nothing: [`tables`] makes the tables, for a commit.
-    pub fn connect(db: &Path) -> Result<Connection, String> {
+    /// Open a database, waiting a bounded time for another connection's lock. Opening writes nothing.
+    fn connect(db: &Path) -> Result<Connection, String> {
         let conn = Connection::open(db).map_err(|e| err(db, e))?;
         conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| err(db, e))?;
         Ok(conn)
     }
 
-    /// Make the store's tables, where they do not exist yet.
-    pub fn tables(tx: &Transaction, db: &Path) -> Result<(), String> {
-        tx.execute_batch(SCHEMA).map_err(|e| err(db, e))
+    /// The schema a subdomain's database is attached as.
+    fn schema(word: &str) -> String {
+        format!("sub_{word}")
+    }
+
+    /// The subdomain readiness placed each type in, from the store's `types` part.
+    fn routes(data: &Value) -> Result<Vec<(String, String)>, String> {
+        let types = data.get("types").and_then(Value::as_map).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for (kind, t) in &types.0 {
+            if let Some(word) = t.str_at(&["subdomain"]) {
+                if word == "domain" || word.is_empty() || !word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
+                    return Err(format!("the record type `{kind}` names the subdomain `{word}`, which cannot name a database"));
+                }
+                out.push((kind.clone(), word.to_string()));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Each subdomain the store's types name, once.
+    pub fn subdomains(data: &Value) -> Result<BTreeSet<String>, String> {
+        Ok(routes(data)?.into_iter().map(|(_, w)| w).collect())
+    }
+
+    fn schema_of(routes: &[(String, String)], kind: &str) -> String {
+        routes.iter().find(|(k, _)| k == kind).map(|(_, w)| schema(w)).unwrap_or_else(|| "main".into())
+    }
+
+    /// The domain's database with each subdomain's attached, for a commit that writes `data`.
+    pub fn attach_all(path: &Path, data: &Value) -> Result<(Connection, std::path::PathBuf), String> {
+        let db = path.with_file_name(DOMAIN);
+        let conn = connect(&db)?;
+        for word in subdomains(data)? {
+            let file = path.with_file_name(format!("{word}.db"));
+            conn.execute("ATTACH DATABASE ?1 AS ?2", params![file.to_string_lossy(), schema(&word)]).map_err(|e| err(&file, e))?;
+        }
+        Ok((conn, db))
+    }
+
+    /// Make the tables, where they do not exist yet.
+    pub fn tables(tx: &Transaction, db: &Path, data: &Value) -> Result<(), String> {
+        tx.execute_batch(DOMAIN_TABLES).map_err(|e| err(db, e))?;
+        tx.execute_batch(&OBJECTS.replace("{s}", "main")).map_err(|e| err(db, e))?;
+        for word in subdomains(data)? {
+            tx.execute_batch(&OBJECTS.replace("{s}", &schema(&word))).map_err(|e| err(db, e))?;
+        }
+        Ok(())
     }
 
     fn text(v: &Value) -> Result<String, String> {
@@ -993,68 +1045,113 @@ mod sql {
 
     /// The digest the last commit recorded, or none for a database that holds no commit.
     pub fn last_commit(tx: &Transaction, db: &Path) -> Result<Option<String>, String> {
-        tx.query_row("SELECT after FROM commits ORDER BY sequence DESC LIMIT 1", [], |r| r.get(0)).optional().map_err(|e| err(db, e))
+        tx.query_row("SELECT after FROM main.commits ORDER BY sequence DESC LIMIT 1", [], |r| r.get(0)).optional().map_err(|e| err(db, e))
     }
 
     /// Replace the store's rows with `data`, and record the commit from `before` to `after`.
     pub fn save(tx: &Transaction, db: &Path, data: &Value, before: &str, after: &str) -> Result<(), String> {
         let e = |x| err(db, x);
-        tx.execute_batch("DELETE FROM objects; DELETE FROM object_types; DELETE FROM trail; DELETE FROM parts;").map_err(e)?;
+        let routes = routes(data)?;
+        tx.execute_batch("DELETE FROM main.objects; DELETE FROM main.object_types; DELETE FROM main.trail; DELETE FROM main.parts;").map_err(e)?;
+        for word in subdomains(data)? {
+            let s = schema(&word);
+            tx.execute_batch(&format!("DELETE FROM {s}.objects; DELETE FROM {s}.object_types;")).map_err(e)?;
+        }
         let top = data.as_map().ok_or("the store is not a mapping")?;
         for (key, part) in &top.0 {
             let rows = BY_TYPE.contains(&key.as_str()) && part.as_map().is_some_and(|m| m.0.iter().all(|(_, t)| t.as_map().is_some()));
             if rows {
                 for (kind, ids) in &part.as_map().unwrap().0 {
-                    tx.execute("INSERT INTO object_types (part, type) VALUES (?1, ?2)", params![key, kind]).map_err(e)?;
+                    let s = schema_of(&routes, kind);
+                    tx.execute(&format!("INSERT INTO {s}.object_types (part, type) VALUES (?1, ?2)"), params![key, kind]).map_err(e)?;
                     for (id, v) in &ids.as_map().unwrap().0 {
-                        tx.execute("INSERT INTO objects (part, type, id, value) VALUES (?1, ?2, ?3, ?4)", params![key, kind, id, text(v)?]).map_err(e)?;
+                        tx.execute(&format!("INSERT INTO {s}.objects (part, type, id, value) VALUES (?1, ?2, ?3, ?4)"), params![key, kind, id, text(v)?]).map_err(e)?;
                     }
                 }
-                tx.execute("INSERT INTO parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
+                tx.execute("INSERT INTO main.parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
             } else if key == TRAIL && matches!(part, Value::List(_)) {
                 if let Value::List(entries) = part {
                     for (n, entry) in entries.iter().enumerate() {
-                        tx.execute("INSERT INTO trail (position, entry) VALUES (?1, ?2)", params![n as i64, text(entry)?]).map_err(e)?;
+                        tx.execute("INSERT INTO main.trail (position, entry) VALUES (?1, ?2)", params![n as i64, text(entry)?]).map_err(e)?;
                     }
                 }
-                tx.execute("INSERT INTO parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
+                tx.execute("INSERT INTO main.parts (key, value) VALUES (?1, NULL)", params![key]).map_err(e)?;
             } else {
-                tx.execute("INSERT INTO parts (key, value) VALUES (?1, ?2)", params![key, text(part)?]).map_err(e)?;
+                tx.execute("INSERT INTO main.parts (key, value) VALUES (?1, ?2)", params![key, text(part)?]).map_err(e)?;
             }
         }
-        let sequence: i64 = tx.query_row("SELECT COALESCE(MAX(sequence), 0) + 1 FROM commits", [], |r| r.get(0)).map_err(e)?;
-        tx.execute("INSERT INTO commits (sequence, before, after) VALUES (?1, ?2, ?3)", params![sequence, before, after]).map_err(e)?;
+        let sequence: i64 = tx.query_row("SELECT COALESCE(MAX(sequence), 0) + 1 FROM main.commits", [], |r| r.get(0)).map_err(e)?;
+        tx.execute("INSERT INTO main.commits (sequence, before, after) VALUES (?1, ?2, ?3)", params![sequence, before, after]).map_err(e)?;
         Ok(())
     }
 
+    /// The store the databases beside `path` hold, and the digest their last commit recorded. It
+    /// reads the subdomains from the store's types, attaches their databases, and reads everything
+    /// in one transaction. When a commit changed the subdomains in between, it reads again.
+    pub fn read(path: &Path) -> Result<(Value, Option<String>), String> {
+        let db = path.with_file_name(DOMAIN);
+        for _ in 0..3 {
+            let mut conn = connect(&db)?;
+            let types: Option<Option<String>> = conn.query_row("SELECT value FROM parts WHERE key = 'types'", [], |r| r.get(0)).optional().map_err(|e| err(&db, e))?;
+            let known = match types.flatten() {
+                Some(s) => subdomains(&Value::Map(Map(vec![("types".into(), value(&db, &s)?)])))?,
+                None => BTreeSet::new(),
+            };
+            for word in &known {
+                let file = path.with_file_name(format!("{word}.db"));
+                if file.exists() {
+                    conn.execute("ATTACH DATABASE ?1 AS ?2", params![file.to_string_lossy(), schema(word)]).map_err(|e| err(&file, e))?;
+                }
+            }
+            let tx = conn.transaction().map_err(|e| err(&db, e))?;
+            let data = load(&tx, &db)?;
+            let last = last_commit(&tx, &db)?;
+            tx.commit().map_err(|e| err(&db, e))?;
+            if subdomains(&data)? == known {
+                return Ok((data, last));
+            }
+        }
+        Err(format!("{}: the store's subdomains kept changing while it was read", db.display()))
+    }
+
+    fn attached(tx: &Transaction, db: &Path) -> Result<Vec<String>, String> {
+        let mut stmt = tx.prepare("SELECT name FROM pragma_database_list WHERE name LIKE 'sub_%' ORDER BY name").map_err(|e| err(db, e))?;
+        let names = stmt.query_map([], |r| r.get(0)).map_err(|e| err(db, e))?.collect::<Result<Vec<String>, _>>().map_err(|e| err(db, e))?;
+        Ok(names)
+    }
+
     /// The store the rows hold, in the shape it was saved from.
-    pub fn load(tx: &Transaction, db: &Path) -> Result<Value, String> {
+    fn load(tx: &Transaction, db: &Path) -> Result<Value, String> {
         let e = |x| err(db, x);
+        let schemas: Vec<String> = std::iter::once("main".to_string()).chain(attached(tx, db)?).collect();
         let mut top = Map::default();
-        let mut stmt = tx.prepare("SELECT key, value FROM parts ORDER BY key").map_err(e)?;
+        let mut stmt = tx.prepare("SELECT key, value FROM main.parts ORDER BY key").map_err(e)?;
         let parts: Vec<(String, Option<String>)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
         for (key, v) in parts {
             let part = match v {
                 Some(s) => value(db, &s)?,
                 None if key == TRAIL => {
-                    let mut stmt = tx.prepare("SELECT entry FROM trail ORDER BY position").map_err(e)?;
+                    let mut stmt = tx.prepare("SELECT entry FROM main.trail ORDER BY position").map_err(e)?;
                     let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
                     Value::List(rows.iter().map(|s| value(db, s)).collect::<Result<_, _>>()?)
                 }
                 None => {
-                    let mut by_type = Map::default();
-                    let mut stmt = tx.prepare("SELECT type FROM object_types WHERE part = ?1 ORDER BY type").map_err(e)?;
-                    let kinds: Vec<String> = stmt.query_map(params![key], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-                    for kind in kinds {
-                        let mut stmt = tx.prepare("SELECT id, value FROM objects WHERE part = ?1 AND type = ?2 ORDER BY id").map_err(e)?;
-                        let rows: Vec<(String, String)> = stmt.query_map(params![key, kind], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-                        let mut ids = Map::default();
-                        for (id, s) in rows {
-                            ids.0.push((id, value(db, &s)?));
+                    let mut by_type: Vec<(String, Value)> = Vec::new();
+                    for s in &schemas {
+                        let mut stmt = tx.prepare(&format!("SELECT type FROM {s}.object_types WHERE part = ?1")).map_err(e)?;
+                        let kinds: Vec<String> = stmt.query_map(params![key], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+                        for kind in kinds {
+                            let mut stmt = tx.prepare(&format!("SELECT id, value FROM {s}.objects WHERE part = ?1 AND type = ?2 ORDER BY id")).map_err(e)?;
+                            let rows: Vec<(String, String)> = stmt.query_map(params![key, kind], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
+                            let mut ids = Map::default();
+                            for (id, s) in rows {
+                                ids.0.push((id, value(db, &s)?));
+                            }
+                            by_type.push((kind, Value::Map(ids)));
                         }
-                        by_type.0.push((kind, Value::Map(ids)));
                     }
-                    Value::Map(by_type)
+                    by_type.sort_by(|a, b| a.0.cmp(&b.0));
+                    Value::Map(Map(by_type))
                 }
             };
             top.0.push((key, part));
@@ -1322,16 +1419,37 @@ mod tests {
     }
 
     #[test]
+    fn each_subdomain_keeps_its_records_in_its_own_database() {
+        let path = tmp("subdomains");
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        let placed = |word: &str| Value::Map(Map(vec![("subdomain".into(), Value::Str(word.into()))]));
+        s.set_part("types", Map(vec![("contact".into(), placed("people"))]));
+        call(&mut s, ADD_ANN);
+        s.commit().unwrap();
+        // the contact sits in the subdomain's database, and the domain's database keeps none of it
+        let people = rusqlite::Connection::open(path.with_file_name("people.db")).unwrap();
+        let held: i64 = people.query_row("SELECT COUNT(*) FROM objects WHERE type = 'contact'", [], |r| r.get(0)).unwrap();
+        assert!(held > 0);
+        let domain = rusqlite::Connection::open(path.with_file_name("domain.db")).unwrap();
+        let left: i64 = domain.query_row("SELECT COUNT(*) FROM objects WHERE type = 'contact'", [], |r| r.get(0)).unwrap();
+        assert_eq!(left, 0);
+        // read back whole, the store is the one the export holds
+        let mut reopened = RecordStore::open(path.clone()).unwrap();
+        assert!(call(&mut reopened, r#"{"id":"1","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"found""#));
+        assert_eq!(canonical_value(&reopened.data).unwrap(), std::fs::read(&path).unwrap());
+    }
+
+    #[test]
     fn a_store_changed_outside_the_runtime_is_refused() {
         let path = two_people("guard");
         assert!(RecordStore::open(path.clone()).is_ok());
-        let db = rusqlite::Connection::open(path.with_extension("db")).unwrap();
+        let db = rusqlite::Connection::open(path.with_file_name("domain.db")).unwrap();
         db.execute("UPDATE objects SET value = replace(value, 'Carol', 'Mallory')", []).unwrap();
         drop(db);
         assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
         // a folder that keeps the export and lost its database holds no store the runtime trusts
-        std::fs::remove_file(path.with_extension("db")).unwrap();
-        assert!(RecordStore::open(path).err().unwrap().contains("from before SQLite"));
+        std::fs::remove_file(path.with_file_name("domain.db")).unwrap();
+        assert!(RecordStore::open(path).err().unwrap().contains("from before the subdomain databases"));
     }
 
     // ---------- the revision check at commit ----------
