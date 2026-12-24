@@ -274,6 +274,8 @@ pub struct Ran {
     /// The place whose database the run's commit wrote, and whose chain holds its execution record:
     /// its workflow's subdomain, or [`records::DOMAIN`].
     pub place: String,
+    /// The execution record the run's commit published under its place's lock, if it did.
+    pub published: Option<String>,
     /// The run's effect key (D131), from its cause or request identity. A run that runs again after
     /// a stop gives each side effect the key it had, so the platform's door replays its receipt.
     pub effect_key: String,
@@ -1084,8 +1086,9 @@ fn from_states(a: &Value) -> Option<Vec<String>> {
 /// A conformance case's stop point (SF-02, SF-03, SF-19). With `PGC_STOP_AT=<point>@<operation>`,
 /// the process exits at once when a run of that operation reaches the point, as a crash would:
 /// `before_effect`, before the step's side effect and its intent; `after_effect`, after the
-/// side effect's receipt and before the commit; `after_commit`, after the commit and before the
-/// execution record and any delivery. Only the conformance cases set it.
+/// side effect's receipt and before the commit; `after_commit`, after the commit and its views and
+/// before the execution record and any delivery. The operating system lets the place's lock go with
+/// the process. Only the conformance cases set it.
 fn stop_point(point: &str, public: &str) {
     if std::env::var("PGC_STOP_AT").is_ok_and(|v| v == format!("{point}@{public}")) {
         eprintln!("stopped at {point} of {public}");
@@ -1707,16 +1710,17 @@ fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &s
 /// events the run announced, if any, and the request's digest. It holds no content.
 #[allow(clippy::too_many_arguments)]
 pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<Ran, String> {
-    run_with(snap, host, places_at, public, caller, request, fuel, overrides, None, None, None)
+    run_with(snap, host, places_at, public, caller, request, fuel, overrides, None, None, None, None)
 }
 
 /// [`run`], for a request or for an event. A run an event starts commits its delivery record and
 /// its cursor with its records and its log entry, whatever its outcome (design 3c §7.3).
 #[allow(clippy::too_many_arguments)]
 fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
-    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>) -> Result<Ran, String> {
+    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>) -> Result<Ran, String> {
+    let started = Instant::now();
     for n in 1..=ATTEMPTS {
-        let (mut ran, lost) = attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id)?;
+        let (mut ran, lost) = attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, evidence, started)?;
         ran.attempts = n;
         if !lost {
             return Ok(ran);
@@ -1756,7 +1760,7 @@ const ATTEMPTS: usize = 3;
 /// wrote nothing and runs again.
 #[allow(clippy::too_many_arguments)]
 fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
-    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>) -> Result<(Ran, bool), String> {
+    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>, started: Instant) -> Result<(Ran, bool), String> {
     let slot = RefCell::new(None);
     let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot, cause, id)?;
     // a retry under a bound request identity, or a reuse of one, runs no step and changes nothing
@@ -1896,12 +1900,37 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             between();
         }
     }
-    // the views follow the commit under the store's lock. A view that does not write leaves the
-    // commit and its outcome in place: a marker asks the next run to write it again (H9)
+    // a commit first publishes what the place's last commit still owes (SF-19)
+    if let Some(evidence) = evidence {
+        let (state, evidence, space) = (places_at.data.clone(), evidence.to_path_buf(), ns.clone());
+        sc.store.on_owed(Rc::new(move |place: &str, owed: &Map| publish_owed(&state, &evidence, &space, place, owed).map(|_| ())));
+    }
+    // the views and then the execution record follow the commit under the place's lock, so the
+    // place's chain follows its commits in order. A view that does not write leaves the commit and
+    // its outcome in place: a marker asks the next run to write it again (H9)
     let stale = places_at.data.join(&ns).join("views.stale");
-    match sc.store.commit_then(|committed| write_views(snap, &ns, committed, &places_at.data)) {
+    let (mut published, mut unpublished) = (None, None);
+    let committed = sc.store.commit_then(|committed| {
+        let views = write_views(snap, &ns, committed, &places_at.data);
+        stop_point("after_commit", public);
+        if let Some(evidence) = evidence {
+            let record = determinative(snap, &ran, caller, cause).and_then(|det| publish(&places_at.data, evidence, &ns, &ran.place, det, vec![
+                ("occurred_at", s(&now_ms())),
+                ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
+            ]));
+            match record {
+                Ok(id) => published = Some(id),
+                Err(e) => unpublished = Some(e),
+            }
+        }
+        views
+    });
+    if let Some(e) = unpublished {
+        return Err(format!("the run committed, and its execution record did not publish: {e}"));
+    }
+    ran.published = published;
+    match committed {
         Ok((true, refused)) => {
-            stop_point("after_commit", public);
             if wrote && refused.is_some() {
                 let _ = std::fs::write(&stale, b"");
             } else if wrote {
@@ -2163,7 +2192,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
-        effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into() };
+        effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None };
     // an input found by a field holds the identity of the one record whose field holds the value
     // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
     // keeps the value as sent: the digests and the captured inputs above read it before this
@@ -2667,13 +2696,17 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
     // the run's record must have a place before the run commits anything (H9)
     std::fs::create_dir_all(evidence).map_err(|e| format!("the evidence folder {}: {e}", evidence.display()))?;
     debug_line(snap, &places_at.data, &format!("{} run_start {public}", now_ms()))?;
-    let ran = run_with(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id);
+    let ran = run_with(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, Some(evidence));
     match &ran {
         Ok(r) => debug_line(snap, &places_at.data, &format!("{} run_end {public} {} {}{}", now_ms(), r.outcome, r.result_class,
             r.failure.as_ref().map(|f| format!(" error {f}")).unwrap_or_default()))?,
         Err(e) => debug_line(snap, &places_at.data, &format!("{} run_end {public} error {e}", now_ms()))?,
     }
     let ran = ran?;
+    // a run that committed published its record under its place's lock; any other publishes it now
+    if let Some(id) = ran.published.clone() {
+        return Ok((ran, id));
+    }
     let determinative = determinative(snap, &ran, caller, cause)?;
     let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
     let id = publish(&places_at.data, evidence, &ns, &ran.place, determinative, vec![
@@ -2745,6 +2778,11 @@ fn determinative(snap: &Snapshot, ran: &Ran, caller: &str, cause: Option<&Cause>
 /// Write one execution record into `evidence`, after its place's chain head, and make it the head
 /// (D52). `observed` holds the record's observational readings beyond the fixed ones.
 fn publish(state: &Path, evidence: &Path, ns: &str, place: &str, determinative: Value, observed: Vec<(&str, Value)>) -> Result<String, String> {
+    records::locked(chain_head(state, ns, place).with_extension("lock"), || publish_held(state, evidence, ns, place, determinative, observed))
+}
+
+/// [`publish`], for a caller that holds the chain head's lock already.
+fn publish_held(state: &Path, evidence: &Path, ns: &str, place: &str, determinative: Value, observed: Vec<(&str, Value)>) -> Result<String, String> {
     // each execution record names the domain's record before it, so a removed record shows (D52).
     // The platform keeps the head of the chain beside the secrets, apart from the domain's places
     let head = chain_head(state, ns, place);
@@ -2772,11 +2810,27 @@ fn publish(state: &Path, evidence: &Path, ns: &str, place: &str, determinative: 
     Ok(id)
 }
 
+/// Publish each execution record a place's last commit owes and its chain does not hold, marked
+/// `restored`, under the chain head's lock, and give their identities (SF-19).
+fn publish_owed(state: &Path, evidence: &Path, ns: &str, place: &str, owed: &Map) -> Result<Vec<String>, String> {
+    records::locked(chain_head(state, ns, place).with_extension("lock"), || {
+        let mut done = Vec::new();
+        for (run, det) in owed.0.iter() {
+            if !chain_holds(state, evidence, ns, place, run) {
+                done.push(publish_held(state, evidence, ns, place, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
+            }
+        }
+        Ok(done)
+    })
+}
+
 /// Publish each execution record a database's last commit owes and its place's chain does not
 /// hold, and give their identities (SF-19). The commit of every run that writes carries its record's
-/// determinative part as its place's `owed` part. A process that stops after the commit leaves the
-/// record unpublished, so each start publishes it, marked `restored`, before any run. The chain holds
-/// the record when a walk back from its head meets the run's identity before any other run's.
+/// determinative part as its place's `owed` part, and publishes the record under the place's lock
+/// right after it commits. A process that stops in between leaves the record unpublished, so the next
+/// commit to the place publishes it first, and so does each start, before any run. Each takes the
+/// place's lock, so no record is published twice. The chain holds the record when a walk back from its
+/// head meets the run's identity before any other run's.
 pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     for ns in namespaces_with_records(snap) {
@@ -2784,12 +2838,12 @@ pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<Str
         if !path.exists() {
             continue;
         }
-        for (place, owed) in records::RecordStore::open(path)?.owed() {
-            for (run, det) in owed.0.iter() {
-                if !chain_holds(state, evidence, &ns, &place, run) {
-                    done.push(publish(state, evidence, &ns, &place, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
-                }
-            }
+        for (place, _) in records::RecordStore::open(path.clone())?.owed() {
+            // under the place's lock, the store's `owed` is the last commit's, and no run publishes it meanwhile
+            done.extend(records::locked(records::lock_of(&path, &place), || {
+                let owed = records::RecordStore::open(path.clone())?.owed().into_iter().find(|(p, _)| *p == place).map(|(_, o)| o).unwrap_or_default();
+                publish_owed(state, evidence, &ns, &place, &owed)
+            })?);
         }
     }
     Ok(done)
@@ -3433,7 +3487,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into() }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None }
     }
 
     #[test]

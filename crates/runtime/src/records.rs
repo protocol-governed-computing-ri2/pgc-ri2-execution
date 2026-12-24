@@ -131,6 +131,8 @@ pub struct RecordStore {
     rules: Option<std::rc::Rc<dyn Fn(&Value) -> Result<(), String>>>,
     /// The subdomain whose parts the store reads and writes, or none for the domain's own.
     focus: Option<String>,
+    /// What publishes the records a place's last commit owes, before a commit replaces its `owed`.
+    owes: Option<Owes>,
 }
 
 /// What a run read in one database: single records, whole record types, entries of a keyed part,
@@ -308,28 +310,43 @@ fn digest_of(v: &Value) -> Result<String, String> {
 /// What a commit that lost the revision check says.
 pub const LOST: &str = "another run committed first, so the store's revision changed";
 
-/// The store's lock: a file one commit creates, and removes when it is done. A commit that finds
-/// it waits, within a bound.
-struct Lock(PathBuf);
+/// A lock on a file beside the store, such as a database's `<subdomain>.lock` or a chain head's
+/// lock. The operating system holds it for this process and lets it go when the process ends, even
+/// in a crash, so no lock outlives its holder. A taker that finds it held waits, within a bound.
+struct Lock(#[allow(dead_code)] std::fs::File);
 
 impl Lock {
     fn take(path: PathBuf) -> Result<Lock, String> {
-        for _ in 0..5000 {
-            match std::fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-                Ok(_) => return Ok(Lock(path)),
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Err(e) => return Err(format!("{}: {e}", path.display())),
+        let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        for _ in 0..10_000 {
+            match file.try_lock() {
+                Ok(()) => return Ok(Lock(file)),
+                Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
             }
         }
         Err(format!("{} stays held, so the store cannot commit", path.display()))
     }
 }
 
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
-    }
+/// The lock file of the database at `place`, beside the store at `path`.
+pub fn lock_of(path: &std::path::Path, place: &str) -> PathBuf {
+    sql::file(path, place).with_extension("lock")
 }
+
+/// Run `f` while holding the lock `lock`, which a commit to the same database or a publish to the
+/// same chain also takes.
+pub fn locked<T>(lock: PathBuf, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    if let Some(dir) = lock.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    let _held = Lock::take(lock)?;
+    f()
+}
+
+/// What publishes the execution records a place's last commit owes: the runtime gives it to a store
+/// that commits runs.
+pub type Owes = std::rc::Rc<dyn Fn(&str, &Map) -> Result<(), String>>;
 
 fn map(v: &Value) -> Map {
     v.as_map().cloned().unwrap_or_default()
@@ -358,7 +375,7 @@ impl RecordStore {
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
         let db = path.with_file_name(sql::DOMAIN_DB);
         let fresh = |path: PathBuf, data: Value, on_disk| RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new(),
-            reads: Default::default(), rules: None, focus: None };
+            reads: Default::default(), rules: None, focus: None, owes: None };
         if !db.exists() {
             // a subdomain's database with no domain database beside it holds records the store lost track of
             let orphans = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
@@ -457,8 +474,9 @@ impl RecordStore {
             }
         }
         if written.is_empty() {
+            // nothing changed, so nothing follows the commit
             self.finish();
-            return Ok((true, published(self).err()));
+            return Ok((true, None));
         }
         let routes = routes(&self.data)?;
         let read = self.reads.borrow().places(&routes);
@@ -467,7 +485,7 @@ impl RecordStore {
         // is only read by runs, so its lock waits only for the platform's writes there
         let mut locked = Vec::new();
         for place in written.iter().chain(read.iter().filter(|p| *p != DOMAIN)).collect::<BTreeSet<_>>() {
-            locked.push(Lock::take(sql::file(&self.path, place).with_extension("lock"))?);
+            locked.push(Lock::take(lock_of(&self.path, place))?);
         }
         let checked: Vec<String> = written.iter().cloned()
             .chain(read.iter().filter(|p| !written.contains(*p) && sql::file(&self.path, p).exists()).cloned()).collect();
@@ -504,6 +522,17 @@ impl RecordStore {
                 return Ok((false, None));
             }
         }
+        // a commit that replaces a place's `owed` first publishes what the last commit there still
+        // owes, so a process that stopped between its commit and its record loses none (SF-19)
+        if let Some(owes) = self.owes.clone() {
+            for place in &written {
+                let was = moved.get(place).map(|(v, _)| v.clone()).or_else(|| opened.get(place).cloned()).unwrap_or_else(empty_place);
+                let owed = was.get("owed").cloned();
+                if owed.is_some() && owed.as_ref() != mine[place].get("owed") {
+                    owes(place, &owed.as_ref().map(map).unwrap_or_default())?;
+                }
+            }
+        }
         let types = join(&mine).get("types").cloned().unwrap_or(Value::Map(Map::default()));
         let mut after = BTreeMap::new();
         for place in &written {
@@ -530,6 +559,11 @@ impl RecordStore {
         let refused = published(self).err();
         drop(locked);
         Ok((true, refused))
+    }
+
+    /// Give the store what publishes the records a place's last commit owes.
+    pub fn on_owed(&mut self, owes: Owes) {
+        self.owes = Some(owes);
     }
 
     /// Forget what the run read and changed, once its changes are committed.
@@ -2115,6 +2149,27 @@ mod tests {
         assert!(RecordStore::open(path).err().unwrap().contains("removed the domain's database"));
     }
 
+    /// A commit that replaces a place's `owed` first hands what the last commit there owes to the
+    /// runtime, which publishes it when the chain lacks it (SF-19).
+    #[test]
+    fn a_commit_first_publishes_what_the_last_commit_owes() {
+        let path = tmp("owes");
+        let owing = |run: &str| Map(vec![(run.into(), Value::Map(Map::default()))]);
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        s.set_part("owed", owing("r1"));
+        s.commit().unwrap();
+        let handed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = handed.clone();
+        let mut next = RecordStore::open(path.clone()).unwrap();
+        next.on_owed(std::rc::Rc::new(move |place: &str, owed: &Map| {
+            seen.borrow_mut().push(format!("{place}:{}", owed.keys().collect::<Vec<_>>().join(",")));
+            Ok(())
+        }));
+        next.set_part("owed", owing("r2"));
+        next.commit().unwrap();
+        assert_eq!(*handed.borrow(), vec!["domain:r1".to_string()]);
+    }
+
     // ---------- the revision check at commit ----------
 
     #[test]
@@ -2129,7 +2184,10 @@ mod tests {
         assert_eq!(first.commit().unwrap_err(), LOST);
         let held = RecordStore::open(path.clone()).unwrap();
         assert_eq!(held.records_of("contact").0.len(), 1);
-        assert!(!path.with_extension("lock").exists());
+        // the lost commit let its lock go
+        let free = std::fs::File::open(lock_of(&path, DOMAIN)).unwrap();
+        assert!(free.try_lock().is_ok());
+        drop(free);
         // a store opened after the commit commits on the new revision
         let mut third = RecordStore::open(path.clone()).unwrap();
         call(&mut third, ADD_ANN);
@@ -2139,11 +2197,15 @@ mod tests {
     #[test]
     fn a_held_lock_waits_and_then_refuses() {
         let path = tmp("lock");
-        std::fs::write(path.with_extension("lock"), b"").unwrap();
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        // another holder of the domain database's lock, as another process would hold it
+        let holder = std::fs::File::create(lock_of(&path, DOMAIN)).unwrap();
+        holder.lock().unwrap();
         let mut s = RecordStore::open(path.clone()).unwrap();
         call(&mut s, ADD_ANN);
         assert!(s.commit().unwrap_err().contains("stays held"));
-        std::fs::remove_file(path.with_extension("lock")).unwrap();
+        // the lock goes with its holder, and the lock file stays behind for the next taker
+        drop(holder);
         assert!(s.commit_checked().unwrap());
     }
 
