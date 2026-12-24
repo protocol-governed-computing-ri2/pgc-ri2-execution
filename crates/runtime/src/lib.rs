@@ -282,7 +282,7 @@ pub struct Ran {
     /// The run's identity, once its commit holds (H10). Its execution record names it.
     pub run: Option<String>,
     /// For a run a command started under a typed grant: who acted, as the domain's own reference for
-    /// them, and the role they acted in (doc/PRINCIPALS_AND_ROLES.md).
+    /// them, and the role they acted in (design 2c §9).
     pub principal: Option<String>,
     pub role: Option<String>,
 }
@@ -2313,7 +2313,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         let decl = snap.artifact(auth)?;
         let when = command_grant(decl).and_then(|c| c.str_at(&["authorization", "when"])).ok_or_else(|| format!("{binding} holds no command grant"))?;
         // a grant whose actors declare a kind admits by role first: the run acts in one of them, and a
-        // `role` needs a holding in the domain's store (doc/PRINCIPALS_AND_ROLES.md §8)
+        // `role` needs a holding in the domain's store (design 2c §9.3)
         let (name, chosen) = split_caller(caller);
         let typed: Vec<(String, String)> = command_grant(decl).and_then(|c| c.get("actors")).map(Value::list).unwrap_or(&[]).iter()
             .filter_map(|w| w.as_str().and_then(|w| snap.actor_kind(w))).collect();

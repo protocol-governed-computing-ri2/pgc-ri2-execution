@@ -202,7 +202,7 @@ pub(super) fn route(
     };
     let ns = &ops[0].namespace;
     // a person acts under their own name first, then in each role the domain's store says they
-    // hold (doc/PRINCIPALS_AND_ROLES.md §8); a role run names the person by their sign-in name
+    // hold (design 2c §9.3); a role run names the person by their sign-in name
     let person = caller_at(edge, snap, name);
     let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
         Vec::new()

@@ -377,7 +377,7 @@ fn members_named(log: &[Value]) -> Vec<String> {
 
 /// The records a domain's store holds, by type and identifier.
 /// The owner assigns each role the case's callers hold when it starts, and each role the case says
-/// they lost (doc/PRINCIPALS_AND_ROLES.md §8). Gives the roles lost, for the owner to revoke before
+/// they lost (design 2c §9.3). Gives the roles lost, for the owner to revoke before
 /// the case's request.
 fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, case: &Value) -> Result<Vec<(String, String)>, String> {
     let holding = |h: &Value| (h.str_at(&["principal"]).unwrap_or("").to_string(), h.str_at(&["role"]).unwrap_or("").to_string());

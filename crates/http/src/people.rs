@@ -1,4 +1,4 @@
-//! The People and roles page (doc/PRINCIPALS_AND_ROLES.md, decision 5). A domain's owner sees one
+//! The People and roles page (design 2c §9.5). A domain's owner sees one
 //! grid per domain they own: a row per person and a column per role the domain declares. Each cell
 //! says whether the person holds the role, and its button assigns or revokes it, as `roles assign`
 //! and `roles revoke` do: the platform checks the owner, the role and every separation, and writes a
