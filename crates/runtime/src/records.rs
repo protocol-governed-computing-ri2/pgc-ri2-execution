@@ -133,6 +133,9 @@ pub struct RecordStore {
     focus: Option<String>,
     /// What publishes the records a place's last commit owes, before a commit replaces its `owed`.
     owes: Option<Owes>,
+    /// The places the last commit wrote, so what follows the commit, such as the views, follows only
+    /// those.
+    written: BTreeSet<String>,
 }
 
 /// What a run read in one database: single records, whole record types, entries of a keyed part,
@@ -312,20 +315,51 @@ pub const LOST: &str = "another run committed first, so the store's revision cha
 
 /// A lock on a file beside the store, such as a database's `<subdomain>.lock` or a chain head's
 /// lock. The operating system holds it for this process and lets it go when the process ends, even
-/// in a crash, so no lock outlives its holder. A taker that finds it held waits, within a bound.
-struct Lock(#[allow(dead_code)] std::fs::File);
+/// in a crash, so no lock outlives its holder. A taker that finds it held waits, within a bound. A
+/// thread that holds a lock already takes it again at once, as a run's last attempt does when its
+/// commit takes the lock the attempt holds.
+struct Lock {
+    path: PathBuf,
+    #[allow(dead_code)]
+    file: Option<std::fs::File>,
+}
+
+thread_local! {
+    /// The locks this thread holds, with how many times it took each.
+    static HELD: std::cell::RefCell<HashMap<PathBuf, usize>> = std::cell::RefCell::new(HashMap::new());
+}
 
 impl Lock {
     fn take(path: PathBuf) -> Result<Lock, String> {
+        if HELD.with(|h| h.borrow_mut().get_mut(&path).map(|n| *n += 1).is_some()) {
+            return Ok(Lock { path, file: None });
+        }
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         for _ in 0..10_000 {
             match file.try_lock() {
-                Ok(()) => return Ok(Lock(file)),
+                Ok(()) => {
+                    HELD.with(|h| h.borrow_mut().insert(path.clone(), 1));
+                    return Ok(Lock { path, file: Some(file) });
+                }
                 Err(std::fs::TryLockError::WouldBlock) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 Err(std::fs::TryLockError::Error(e)) => return Err(format!("{}: {e}", path.display())),
             }
         }
         Err(format!("{} stays held, so the store cannot commit", path.display()))
+    }
+}
+
+impl Drop for Lock {
+    fn drop(&mut self) {
+        HELD.with(|h| {
+            let mut h = h.borrow_mut();
+            if let Some(n) = h.get_mut(&self.path) {
+                *n -= 1;
+                if *n == 0 {
+                    h.remove(&self.path);
+                }
+            }
+        });
     }
 }
 
@@ -375,7 +409,7 @@ impl RecordStore {
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
         let db = path.with_file_name(sql::DOMAIN_DB);
         let fresh = |path: PathBuf, data: Value, on_disk| RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new(),
-            reads: Default::default(), rules: None, focus: None, owes: None };
+            reads: Default::default(), rules: None, focus: None, owes: None, written: BTreeSet::new() };
         if !db.exists() {
             // a subdomain's database with no domain database beside it holds records the store lost track of
             let orphans = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
@@ -553,12 +587,18 @@ impl RecordStore {
             self.on_disk.insert(place, last);
         }
         self.on_disk.extend(after);
+        self.written = written;
         self.data = join(&mine);
         self.opened = self.data.clone();
         self.finish();
         let refused = published(self).err();
         drop(locked);
         Ok((true, refused))
+    }
+
+    /// The places the last commit wrote.
+    pub fn written(&self) -> &BTreeSet<String> {
+        &self.written
     }
 
     /// Give the store what publishes the records a place's last commit owes.

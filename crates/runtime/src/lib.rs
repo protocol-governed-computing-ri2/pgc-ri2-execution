@@ -1130,6 +1130,18 @@ pub fn chain_head(state: &Path, ns: &str, place: &str) -> PathBuf {
     state.join("platform").join("heads").join(name)
 }
 
+/// The lock of the database a run of `public` commits to: its workflow's subdomain's, or the
+/// domain's for a workflow whose subdomain keeps no record type. None for a domain with no store yet.
+fn run_lock(snap: &Snapshot, places_at: &Places, public: &str) -> Option<PathBuf> {
+    let op = snap.words.get(public)?;
+    let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("operation")) == *op)?.clone();
+    let workflow = snap.name(int(entry.get("workflow"))).ok()?.to_string();
+    let ns = workflow.split("::").next()?.to_string();
+    let path = places_at.data.join(&ns).join("domain.db");
+    let store = records::RecordStore::open(path.clone()).ok().filter(|_| path.exists())?;
+    Some(records::lock_of(&path, &store.place_of(workflow_word(snap, &workflow).as_deref())))
+}
+
 /// The word of the subdomain a workflow belongs to, when it names one.
 pub fn workflow_word(snap: &Snapshot, workflow: &str) -> Option<String> {
     let sd = snap.artifacts.get(workflow)?.str_at(&["declaration", "subdomain"])?;
@@ -1476,6 +1488,17 @@ pub fn activate(snap: &Snapshot, state: &Path, expected: &HashMap<String, i64>) 
 /// or by the record's identifier for a type with no `key`. The runtime rewrites each view after a
 /// commit. The record store stays the truth.
 fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &Path) -> Result<(), String> {
+    write_views_of(snap, ns, store, state, None)
+}
+
+/// [`write_views`] after a commit: only the views of the subdomains whose databases it wrote, so a
+/// commit in one subdomain never writes another's view from a copy older than that subdomain's last
+/// commit.
+fn write_committed_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &Path) -> Result<(), String> {
+    write_views_of(snap, ns, store, state, Some(store.written()))
+}
+
+fn write_views_of(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &Path, only: Option<&BTreeSet<String>>) -> Result<(), String> {
     let prefix = format!("{ns}::");
     let mut views: std::collections::BTreeMap<String, Vec<(String, Value)>> = Default::default();
     for (id, a) in snap.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("object_type")) {
@@ -1483,6 +1506,9 @@ fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &
         let object = a.str_at(&["declaration", "object"]).ok_or_else(|| format!("{id} names no object"))?;
         let sub = a.str_at(&["declaration", "subdomain"]).ok_or_else(|| format!("{id} names no subdomain"))?;
         let file = snap.artifacts.get(sub).and_then(|d| d.str_at(&["declaration", "subdomain"])).ok_or_else(|| format!("the snapshot holds no subdomain {sub}"))?;
+        if only.is_some_and(|w| !w.contains(&store.place_of(Some(file)))) {
+            continue;
+        }
         let mut by_key = Vec::new();
         for (rid, record) in store.records_of(object).0 {
             let k = match key {
@@ -1500,7 +1526,8 @@ fn write_views(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &
         pretty(&Value::Map(Map(types)), 0, &mut text);
         text.push('\n');
         let path = state.join(ns).join(format!("{file}.json"));
-        let next = path.with_extension(format!("next.{}", std::process::id()));
+        // write beside, then rename: two runs side by side never share a half-written view
+        let next = path.with_extension(format!("next.{}.{:?}", std::process::id(), std::thread::current().id()).replace(['(', ')'], ""));
         std::fs::write(&next, text).map_err(|e| format!("{}: {e}", next.display()))?;
         std::fs::rename(&next, &path).map_err(|e| format!("{}: {e}", path.display()))?;
     }
@@ -1720,12 +1747,20 @@ fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, call
     cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>) -> Result<Ran, String> {
     let started = Instant::now();
     for n in 1..=ATTEMPTS {
-        let (mut ran, lost) = attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, evidence, started)?;
+        // the last attempt holds its subdomain's lock from its start through its commit, so no other
+        // commit slips in between and it cannot lose; the attempts before it hold nothing while they run
+        let once = || attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, evidence, started);
+        let (mut ran, lost) = match (n == ATTEMPTS).then(|| run_lock(snap, places_at, public)).flatten() {
+            Some(lock) => records::locked(lock, once)?,
+            None => once()?,
+        };
         ran.attempts = n;
         if !lost {
             return Ok(ran);
         }
         if n == ATTEMPTS {
+            // the run committed nothing, so its record names no run
+            ran.run = None;
             return Ok(stop(ran, None, format!("each of {ATTEMPTS} attempts lost the revision check at commit: {}", records::LOST)));
         }
     }
@@ -1911,7 +1946,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     let stale = places_at.data.join(&ns).join("views.stale");
     let (mut published, mut unpublished) = (None, None);
     let committed = sc.store.commit_then(|committed| {
-        let views = write_views(snap, &ns, committed, &places_at.data);
+        let views = write_committed_views(snap, &ns, committed, &places_at.data);
         stop_point("after_commit", public);
         if let Some(evidence) = evidence {
             let record = determinative(snap, &ran, caller, cause).and_then(|det| publish(&places_at.data, evidence, &ns, &ran.place, det, vec![
