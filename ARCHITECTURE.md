@@ -107,7 +107,10 @@ assigns the same ones.
 
 **A domain side effect reaches its records only through that store component.** The host links one
 function into it, `pgc.store_records`, which runs the store component under the same fuel. The runtime
-gives every run one scope over the domain's store, `data/<domain>/records.json`:
+gives every run one scope over the domain's store, the SQLite databases in `data/<domain>/`: one per
+subdomain, `<subdomain>.db`, for its record types' records, and `domain.db` for the rest. People read
+the views beside them, open any database with `sqlite3`, and print a whole store with
+`pgc-ri2-transformation/tools/evidence/show_store.py`:
 
 - **The caller's name finds the account.** A caller with no account is refused, unless the
   ingress admits one because the operation creates the account.
@@ -131,9 +134,16 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   the runtime stamps each changed record's envelope, beside its fields: its `revision`, its lifecycle
   `state`, `written_by`, the workflow and the run, and the `snapshot` the run executed under. A
   component reaches only the fields, so it never sees an envelope.
-- **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
-  store's digest before and after it. A store whose digest is neither stops the run before any step,
-  so a store changed outside the runtime never runs.
+- **The store opens only as its last commit left it.** Each commit records the store's digest before
+  and after it, in `domain.db`. A store whose tables no longer give that digest stops the run before
+  any step, so a store changed outside the runtime never runs. Each subdomain's database keeps an
+  index row for each value the rules keep unique, so the database itself refuses a commit that breaks
+  one.
+- **A commit after another run's checks only what its run read or changed** (design 3b §7.1): each
+  record, each type it read whole, each record whose field holds a value it looked up, each counter
+  and request binding, and each other part. When none moved, its changes go on top of the other
+  run's, and the merged store keeps every declared rule. Otherwise the run runs again, three attempts
+  in all.
 
 **The runtime keeps a domain's request log (C-5, platform C13),** when the domain profile names a
 `request_log`. At the end of every run that reached the domain, it appends one entry to the log in

@@ -48,7 +48,7 @@ fn views(edge: &Edge, ns: &str) -> Vec<String> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(String::from))
-        .filter(|f| f.ends_with(".json") && f != "records.json")
+        .filter(|f| f.ends_with(".json"))
         .map(|f| f.trim_end_matches(".json").to_string())
         .collect();
     files.sort();

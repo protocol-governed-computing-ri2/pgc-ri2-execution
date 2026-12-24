@@ -1,14 +1,12 @@
-//! A domain's record store (M6, plan §2 B). SQLite databases beside `records.json` hold every
+//! A domain's record store (M6, plan §2 B). SQLite databases in the domain's folder hold every
 //! record the domain keeps, by type and identifier, with each value in canonical JSON: one database
 //! per subdomain, `<subdomain>.db`, for its record types' records, and `domain.db` for the rest (see
-//! [`sql`]). Read back whole, the store has this shape:
+//! [`sql`]). A store is named by its `domain.db`. Read back whole, the store has this shape:
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"listener":{...},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}}}`
 //!
-//! After each commit the runtime writes that canonical form beside the database, as `records.json`.
-//! The export is what readers open until each of them reads the database, and it holds the bytes
-//! the store held before SQLite. The database stays the truth: like a view, an export that fails to
-//! write leaves the commit in place, and the next commit writes it again.
+//! People read the views beside the databases, and open any database with `sqlite3`;
+//! `tools/evidence/show_store.py` prints a whole store.
 //!
 //! **Each stored record carries its record envelope** (design 3b §2.3), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
@@ -171,7 +169,14 @@ impl RecordStore {
     pub fn open(path: PathBuf) -> Result<RecordStore, String> {
         let db = path.with_file_name(sql::DOMAIN);
         if !db.exists() {
-            if path.exists() || path.with_extension("db").exists() {
+            // a subdomain's database with no domain database beside it holds records the store lost track of
+            let orphans = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
+                .any(|e| e.file_name().to_str().is_some_and(|f| f.ends_with(".db") && f != "records.db"));
+            if orphans {
+                return Err(format!("{} holds a subdomain's database and no {}, so something outside the runtime removed the domain's database",
+                    path.parent().unwrap_or(&path).display(), sql::DOMAIN));
+            }
+            if path.with_file_name("records.json").exists() || path.with_file_name("records.db").exists() {
                 return Err(format!("{} holds a store from before the subdomain databases, and no {}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean",
                     path.parent().unwrap_or(&path).display(), db.display()));
             }
@@ -187,7 +192,7 @@ impl RecordStore {
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the
-    /// database, its first commit and the export, as a commit would.
+    /// databases and their first commit, as a commit would.
     pub fn begin(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
         let data = from_canonical(bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?;
         if let Some(dir) = path.parent() {
@@ -201,8 +206,7 @@ impl RecordStore {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| sql::err(&db, e))?;
         sql::tables(&tx, &db, &data)?;
         sql::save(&tx, &db, &data, "none", &digest(bytes))?;
-        tx.commit().map_err(|e| sql::err(&db, e))?;
-        export(path, bytes)
+        tx.commit().map_err(|e| sql::err(&db, e))
     }
 
     /// True when a command changed the copy in memory since the last commit.
@@ -258,20 +262,17 @@ impl RecordStore {
         let after = digest(&bytes);
         sql::save(&tx, &db, &self.data, &self.on_disk, &after)?;
         tx.commit().map_err(|e| sql::err(&db, e))?;
-        // the export is a view: one that fails to write leaves the commit, and the next commit writes it
-        let unexported = export(&self.path, &bytes).err();
         self.on_disk = after;
         self.opened = self.data.clone();
         self.touched.clear();
         self.staged = false;
         *self.reads.borrow_mut() = Reads::default();
-        let refused = [unexported, published(self).err()].into_iter().flatten().collect::<Vec<_>>();
-        Ok((true, if refused.is_empty() { None } else { Some(refused.join("; ")) }))
+        Ok((true, published(self).err()))
     }
 
-    /// Write the export again from the committed store, after a commit that could not write it.
-    pub fn rewrite_export(&self) -> Result<(), String> {
-        export(&self.path, &canonical_value(&self.opened).map_err(|e| e.0)?)
+    /// The whole store, as the shape above gives it, for a check or a report that reads it.
+    pub fn whole(&self) -> &Value {
+        &self.data
     }
 
     /// How many commits the store holds: 0 for a new store.
@@ -1181,15 +1182,6 @@ fn merge(opened: &Value, mine: &Value, current: &Value, reads: &Reads) -> Option
     Some(Value::Map(out))
 }
 
-/// Write the store's export, `records.json`: the canonical form of the store, which readers and
-/// views read until every reader opens the database. A new file beside it, renamed over it.
-fn export(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-    let next = path.with_extension("next");
-    std::fs::write(&next, bytes).map_err(|e| e.to_string())?;
-    std::fs::File::open(&next).and_then(|f| f.sync_all()).map_err(|e| e.to_string())?;
-    std::fs::rename(&next, path).map_err(|e| e.to_string())
-}
-
 /// The store's tables in its SQLite databases. Each value stays in canonical form, so the store
 /// read back from the tables has the bytes it was written with.
 ///
@@ -1482,7 +1474,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("pgc-ri2-records-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        dir.join("records.json")
+        dir.join("domain.db")
     }
 
     fn call(store: &mut RecordStore, cmd: &str) -> String {
@@ -1539,7 +1531,7 @@ mod tests {
             let mut s = RecordStore::open(path.clone()).unwrap();
             let replies: Vec<String> = script.iter().map(|c| call(&mut s, c)).collect();
             s.commit().unwrap();
-            results.push((replies, std::fs::read(&path).unwrap()));
+            results.push((replies, canonical_value(&RecordStore::open(path.clone()).unwrap().data).unwrap()));
         }
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0].0[3], r#"{"outcome":"created","outputs":{"id":"3"}}"#, "a removed identifier is never reused");
@@ -1776,7 +1768,6 @@ mod tests {
         // read back whole, the store is the one the export holds
         let mut reopened = RecordStore::open(path.clone()).unwrap();
         assert!(call(&mut reopened, r#"{"id":"1","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"found""#));
-        assert_eq!(canonical_value(&reopened.data).unwrap(), std::fs::read(&path).unwrap());
     }
 
     #[test]
@@ -1787,9 +1778,14 @@ mod tests {
         db.execute("UPDATE objects SET value = replace(value, 'Carol', 'Mallory')", []).unwrap();
         drop(db);
         assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
-        // a folder that keeps the export and lost its database holds no store the runtime trusts
+        // a folder from before the subdomain databases holds no store the runtime trusts
         std::fs::remove_file(path.with_file_name("domain.db")).unwrap();
-        assert!(RecordStore::open(path).err().unwrap().contains("from before the subdomain databases"));
+        std::fs::write(path.with_file_name("records.json"), b"{}").unwrap();
+        assert!(RecordStore::open(path.clone()).err().unwrap().contains("from before the subdomain databases"));
+        // nor does one whose domain database went while a subdomain's stayed
+        std::fs::remove_file(path.with_file_name("records.json")).unwrap();
+        std::fs::write(path.with_file_name("people.db"), b"").unwrap();
+        assert!(RecordStore::open(path).err().unwrap().contains("removed the domain's database"));
     }
 
     // ---------- the revision check at commit ----------

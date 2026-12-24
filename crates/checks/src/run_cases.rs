@@ -5,7 +5,7 @@
 //! A case passes when the run ends in the case's outcome and result class, a rule refuses it
 //! exactly when the case says one stops it (`stops_at`), some step gives what the case gives, and
 //! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
-//! trail entry. The record store, `records.json` with its guard, holds a domain's records and its request
+//! trail entry. The record store, a domain's SQLite databases, holds a domain's records and its request
 //! log, and is no bound place.
 //! The interaction boundary judges what a case shows. A planted-defect case runs the planted component
 //! in place of the component its file names.
@@ -51,6 +51,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
+use pgc_ri2_runtime::records::RecordStore;
 use pgc_ri2_runtime::{acting_as, activate, captured_input, roles, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
@@ -343,9 +344,9 @@ fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
 
 /// The entries of a domain's request log.
 fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
-    match std::fs::read(state.join(domain).join("records.json")) {
-        Ok(bytes) => {
-            let v = from_canonical(&bytes).map_err(|r| r.0)?;
+    match RecordStore::open(state.join(domain).join("domain.db")) {
+        Ok(store) => {
+            let v = store.whole().clone();
             let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
             // a carried field is the one value an entry may hold, since its event declares it and a
             // ledger law keeps personal data out of it (design 3c §4); the text leaves it out
@@ -403,10 +404,7 @@ fn caller_of(v: &Value) -> String {
 }
 
 fn records(state: &Path, domain: &str) -> Result<Map, String> {
-    match std::fs::read(state.join(domain).join("records.json")) {
-        Ok(bytes) => Ok(from_canonical(&bytes).map_err(|r| r.0)?.get("records").and_then(Value::as_map).cloned().unwrap_or_default()),
-        Err(_) => Ok(Map::default()),
-    }
+    Ok(RecordStore::open(state.join(domain).join("domain.db"))?.whole().get("records").and_then(Value::as_map).cloned().unwrap_or_default())
 }
 
 /// Every record that differs between two stores: (type, identifier, change, fields). A created

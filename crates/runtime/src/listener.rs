@@ -423,7 +423,7 @@ pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Res
     if deadlines.is_empty() {
         return Ok(0);
     }
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
     let mut raised: BTreeSet<String> = store.log().iter().filter_map(|e| e.str_at(&["time_event", "event_id"]).map(String::from)).collect();
     let mut count = 0;
     for l in deadlines {
@@ -501,7 +501,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         return Ok(Vec::new());
     }
     let (partitions, attempts) = listener_settings(snap)?;
-    let path = places_at.data.join(ns).join("records.json");
+    let path = places_at.data.join(ns).join("domain.db");
     let mut out = Vec::new();
     loop {
         let store = records::RecordStore::open(path.clone())?;
@@ -545,7 +545,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// record names the release.
 #[allow(clippy::too_many_arguments)]
 pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, overrides: &HashMap<String, Component>, ns: &str, event_id: &str) -> Result<Vec<(Ran, String)>, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
     let mut part = store.listener();
     let mut parked = list_of(&part, "parked");
     let at = parked.iter().position(|p| p.str_at(&["event_id"]) == Some(event_id)).ok_or_else(|| format!("no event {event_id} is parked"))?;
@@ -570,7 +570,7 @@ pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// that has settled the event drops the repeat by its delivery key, the workflow and the
 /// `event_id`, and a delivery record says so. Gives the number of repeats dropped.
 pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &str) -> Result<usize, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
     let ev = store.log().iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
         .ok_or_else(|| format!("the trail holds no event {event_id}"))?;
     let mut part = store.listener();
@@ -664,7 +664,7 @@ pub(crate) fn resolved(snap: &Snapshot, places_at: &Places, ns: &str, workflow: 
         let Some(of) = snap.artifacts.get(workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "of"])) else { continue };
         let (object, _) = snap.object_type(of)?;
         let given = request.get(input).and_then(Value::as_str).unwrap_or("").to_string();
-        let store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+        let store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
         for (id, _) in store.records_of(&object).0 {
             if crate::reference(&places_at.data, ns, from, &id)? == given {
                 request.insert(input.to_string(), s(&id));
@@ -758,13 +758,13 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
             return Err(format!("the manifest subscribes {subscriber} to {publisher}, and one of them is no member"));
         }
         let event = format!("{publisher}::DBEV_{}", word.to_uppercase());
-        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("records.json"))?.log().iter()
+        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("domain.db"))?.log().iter()
             .flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec())
             .filter(|ev| ev.str_at(&["event"]) == Some(event.as_str())).collect();
         if published.is_empty() {
             continue;
         }
-        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("records.json"))?;
+        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("domain.db"))?;
         let mut held: BTreeSet<String> = store.log().iter().flat_map(events_in).filter_map(|ev| ev.str_at(&["event_id"]).map(String::from)).collect();
         for ev in published {
             let id = ev.str_at(&["event_id"]).unwrap_or("").to_string();
@@ -782,7 +782,7 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         if !members.contains(caller) || !members.contains(provider) {
             return Err(format!("the manifest lets {caller} ask {contract}, and {caller} or {provider} is no member"));
         }
-        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("records.json"));
+        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("domain.db"));
         let entries = |m: &str, key: &str| -> Result<Vec<Value>, String> {
             Ok(trail(m)?.log().iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
                 .filter(|x| x.str_at(&["contract"]) == Some(contract)).collect())
@@ -846,7 +846,7 @@ fn entries_of(log: &[Value], key: &str, contract: &str) -> Vec<Value> {
 /// is about, and each reply `me` gave to a permitted request. Each item is `{entry, kind, to}`, where
 /// `entry` is the copy [`relay_with`] writes into the receiver's trail.
 pub fn outbox(decl: &Value, places_at: &Places, me: &str) -> Result<Vec<Value>, String> {
-    let log = records::RecordStore::open(places_at.data.join(me).join("records.json"))?.log();
+    let log = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?.log();
     let item = |kind: &str, to: &str, entry: Value| map(vec![("entry", entry), ("kind", s(kind)), ("to", s(to))]);
     let mut out = Vec::new();
     for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
@@ -899,7 +899,7 @@ pub fn inbox(decl: &Value, places_at: &Places, me: &str, from: &str, item: &Valu
     let id = entry.str_at(&["event_id"]).unwrap_or("").to_string();
     let permits = decl.at(&["requests"]).map(Value::list).unwrap_or(&[]);
     let permitted = |caller: &str, contract: &str| permits.iter().any(|p| p.str_at(&["caller"]) == Some(caller) && p.str_at(&["contract"]) == Some(contract));
-    let mut store = records::RecordStore::open(places_at.data.join(me).join("records.json"))?;
+    let mut store = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?;
     let log = store.log();
     let (key, held) = match item.str_at(&["kind"]) {
         Some("event") => {

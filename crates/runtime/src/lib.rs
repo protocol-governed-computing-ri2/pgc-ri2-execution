@@ -20,7 +20,7 @@
 //!   refusal as another account's record.
 //! - **A store side effect reaches the domain's records only through the platform's store component,**
 //!   and through the run's [`records::Scope`]: the caller's records, and only the declared types and
-//!   fields. The run keeps one store at `<state>/<namespace>/records.json`. It commits its record
+//!   fields. The run keeps one store in `<state>/<namespace>/`, named by its `domain.db`. It commits its record
 //!   changes when the run ends in an accepted outcome. A refusal, a declining outcome or a closure
 //!   failure commits none of them.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
@@ -1129,7 +1129,7 @@ fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &st
         Ok(t) => Some(secret_from_hex(&t).map_err(|e| format!("the domain's secret at {}: {e}", path.display()))?),
         Err(_) => None,
     };
-    let scope = scope_at(snap, decl, state.join(ns).join("records.json"), workflow, caller, secret)?;
+    let scope = scope_at(snap, decl, state.join(ns).join("domain.db"), workflow, caller, secret)?;
     check_ready(snap, ns, &scope.store)?;
     Ok(scope)
 }
@@ -1366,7 +1366,7 @@ pub fn read_record_type(snap: &Snapshot, state: &Path, ns: &str, name: &str, rev
     if !sealed_types(snap, ns)?.iter().any(|(n, _, _)| n == name) {
         return Err(format!("READ_RECORD_TYPE refuses `{name}`: snapshot {} seals no such record type in {ns}", snap.identity));
     }
-    let store = records::RecordStore::open(state.join(ns).join("records.json"))?;
+    let store = records::RecordStore::open(state.join(ns).join("domain.db"))?;
     let Some(held) = store.part("types").get(name).cloned() else { return Ok(("not_found".into(), Map::default())) };
     let at = match held.get("revision") { Some(Value::Int(r)) => *r, _ => 1 };
     if revision.is_some_and(|r| r != at) {
@@ -1393,7 +1393,7 @@ pub struct Readiness {
 pub fn readiness(snap: &Snapshot, state: &Path) -> Result<Vec<Readiness>, String> {
     let mut out = Vec::new();
     for ns in namespaces_with_records(snap) {
-        let store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
+        let store = records::RecordStore::open(state.join(&ns).join("domain.db"))?;
         let plan = plan_activation(snap, &ns, &store)?;
         // a store the release has not activated yet moves to it, even when no record type changes
         let moves = store.part("release").get("activated_by").and_then(Value::as_str) != Some(snap.identity.as_str());
@@ -1414,7 +1414,7 @@ pub fn readiness(snap: &Snapshot, state: &Path) -> Result<Vec<Readiness>, String
 pub fn activate(snap: &Snapshot, state: &Path, expected: &HashMap<String, i64>) -> Result<Vec<(String, String, String)>, String> {
     let mut calls = Vec::new();
     for ns in namespaces_with_records(snap) {
-        let mut store = records::RecordStore::open(state.join(&ns).join("records.json"))?;
+        let mut store = records::RecordStore::open(state.join(&ns).join("domain.db"))?;
         let want = expected.get(&ns).copied().unwrap_or(0);
         if store.sequence() != want {
             return Err(format!("activation refuses {ns}: its store is at revision {}, and the operator approved revision {want}; check readiness again",
@@ -2157,7 +2157,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             let given = request.get(name).and_then(Value::as_str).unwrap_or("").to_string();
             if !given.is_empty() {
                 let (object, _) = snap.object_type(of)?;
-                let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
+                let store = records::RecordStore::open(places_at.data.join(&ns).join("domain.db"))?;
                 let found = store.records_of(&object).0.into_iter().find(|(_, r)| r.str_at(&[by]) == Some(given.as_str())).map(|(id, _)| id);
                 if let Some(id) = found {
                     request.insert(name.clone(), s(&id));
@@ -2183,8 +2183,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     // a view an earlier commit could not write is written again from the committed store (H9)
     let stale = places_at.data.join(&ns).join("views.stale");
     if stale.exists() {
-        let store = records::RecordStore::open(places_at.data.join(&ns).join("records.json"))?;
-        if store.rewrite_export().is_ok() && write_views(snap, &ns, &store, &places_at.data).is_ok() {
+        let store = records::RecordStore::open(places_at.data.join(&ns).join("domain.db"))?;
+        if write_views(snap, &ns, &store, &places_at.data).is_ok() {
             let _ = std::fs::remove_file(&stale);
         }
     }
@@ -2252,7 +2252,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     let roles = match slot.borrow().as_ref() {
                         Some(sc) => sc.borrow().store.part("roles"),
                         None => {
-                            let path = places_at.data.join(&ns).join("records.json");
+                            let path = places_at.data.join(&ns).join("domain.db");
                             if path.exists() { records::RecordStore::open(path)?.part("roles") } else { Map::default() }
                         }
                     };
@@ -2765,7 +2765,7 @@ fn publish(state: &Path, evidence: &Path, ns: &str, determinative: Value, observ
 pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     for ns in namespaces_with_records(snap) {
-        let path = state.join(&ns).join("records.json");
+        let path = state.join(&ns).join("domain.db");
         if !path.exists() {
             continue;
         }
@@ -2999,7 +2999,7 @@ mod tests {
         let (mut snap, _) = guarded(&state);
         let outcomes = |calls: Vec<(String, String, String)>| calls.into_iter().map(|(_, k, o)| format!("{k} {o}")).collect::<Vec<_>>();
         assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account created", "contact created"]);
-        let path = state.join("d").join("records.json");
+        let path = state.join("d").join("domain.db");
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
         store.commit().unwrap();
@@ -3053,7 +3053,7 @@ mod tests {
         assert_eq!(readiness(&old, &state).unwrap().iter().map(|r| (r.revision, r.calls.len())).collect::<Vec<_>>(), [(0, 2)]);
         assert!(!state.join("d").exists());
         activate(&old, &state, &HashMap::new()).unwrap();
-        let path = state.join("d").join("records.json");
+        let path = state.join("d").join("domain.db");
         let before = std::fs::read(&path).unwrap();
         let mut new = guarded(&state).0;
         new.artifacts.insert("d::DPOT_CONTACT".into(), map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
@@ -3203,7 +3203,7 @@ mod tests {
         let host = Host::default();
         let asked = run(&caller, &host, &places, "ask", "carol", &Map(vec![("text".into(), s("hello"))]), 1_000_000, &HashMap::new()).unwrap();
         assert_eq!((asked.outcome.as_str(), asked.failure.as_deref()), ("asked", None));
-        let trail = |m: &str| records::RecordStore::open(data.join(m).join("records.json")).unwrap();
+        let trail = |m: &str| records::RecordStore::open(data.join(m).join("domain.db")).unwrap();
         let requested: Vec<Value> = trail("c").log().iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).to_vec()).collect();
         assert_eq!(requested.len(), 1);
         let reference_of_1 = reference(&data, "c", "p", "1").unwrap();
@@ -3295,7 +3295,7 @@ mod tests {
         assert_eq!((made.outcome.as_str(), made.failure.as_deref()), ("made", None));
         let given: Vec<_> = made.path.iter().map(|p| (p.step.clone(), p.outputs.get("id").and_then(Value::as_str).unwrap_or("").to_string())).collect();
         assert_eq!(given, [("note_one".to_string(), "1".to_string()), ("note_two".into(), "2".into()), ("tag".into(), "1".into())]);
-        let store = || records::RecordStore::open(state.join("d").join("records.json")).unwrap();
+        let store = || records::RecordStore::open(state.join("d").join("domain.db")).unwrap();
         let counts = || (store().records_of("note").0.len(), store().records_of("tag").0.len());
         assert_eq!(counts(), (2, 1));
         // the second run stages two notes, and its tag finds its label in use
@@ -3348,7 +3348,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         // readiness first, as a release runs it
         activate_now(&guarded(&state).0, &state).unwrap();
-        let mut store = records::RecordStore::open(state.join("d").join("records.json")).unwrap();
+        let mut store = records::RecordStore::open(state.join("d").join("domain.db")).unwrap();
         for cmd in [
             r#"{"op":"create","record":{"sign_in_name":"ann"},"type":"account"}"#,
             r#"{"op":"create","record":{"sign_in_name":"bob"},"type":"account"}"#,
@@ -3427,7 +3427,7 @@ mod tests {
         let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" }];
         let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
             .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
-        let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("records.json");
+        let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("domain.db");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         let next = |store: &records::RecordStore| next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d);
@@ -3478,7 +3478,7 @@ mod tests {
 
     // a store with one thing, in `state`, last changed at `at`
     fn store_with(dir: &str, state: &str, at: &str) -> (PathBuf, records::RecordStore) {
-        let path = std::env::temp_dir().join(format!("pgc-ri2-{dir}-{}", std::process::id())).join("records.json");
+        let path = std::env::temp_dir().join(format!("pgc-ri2-{dir}-{}", std::process::id())).join("domain.db");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let envelope = map(vec![("revision", Value::Int(1)), ("snapshot", s("x")), ("state", s(state)),
@@ -3648,9 +3648,9 @@ mod tests {
                 held.push(f.display().to_string());
             }
         }
-        let p_trail = records::RecordStore::open(data.join("p").join("records.json")).unwrap().log();
+        let p_trail = records::RecordStore::open(data.join("p").join("domain.db")).unwrap().log();
         assert!(!render(&Value::List(p_trail)).contains(address), "the provider's trail keeps no reply field");
-        assert!(!data.join("c").exists() || !std::fs::read_to_string(data.join("c").join("records.json")).unwrap_or_default().contains(address));
+        assert!(!data.join("c").exists() || !records::RecordStore::open(data.join("c").join("domain.db")).map(|s| String::from_utf8(canonical_value(s.whole()).unwrap()).unwrap()).unwrap_or_default().contains(address));
         assert!(held.is_empty(), "evidence holds the address: {held:?}");
 
         // no asker, no permit, a queued contract: no reply; another member: the provider refuses it

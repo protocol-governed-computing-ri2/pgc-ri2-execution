@@ -152,7 +152,7 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
 fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<String>, Vec<String>), String> {
     let _ = std::fs::remove_dir_all(&cx.data);
     std::fs::create_dir_all(&cx.data).map_err(|e| e.to_string())?;
-    let store_at = cx.data.join(ns).join("records.json");
+    let store_at = cx.data.join(ns).join("domain.db");
     let open = || RecordStore::open(store_at.clone());
     let mut ids = HashMap::new();
     let mut wrong = Vec::new();

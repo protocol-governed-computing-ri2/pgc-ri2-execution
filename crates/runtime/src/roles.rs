@@ -31,7 +31,7 @@ pub fn revoke(snap: &Snapshot, data: &Path, evidence: &Path, ns: &str, by: &str,
 
 /// The roles `principal` holds in domain `ns`.
 pub fn held(snap: &Snapshot, data: &Path, ns: &str, principal: &str) -> Result<Vec<String>, String> {
-    let path = data.join(ns).join("records.json");
+    let path = data.join(ns).join("domain.db");
     let roles = if path.exists() { records::RecordStore::open(path)?.part("roles") } else { Map::default() };
     let mut out = Vec::new();
     for (role, _) in snap.roles(ns) {
@@ -46,7 +46,7 @@ pub fn held(snap: &Snapshot, data: &Path, ns: &str, principal: &str) -> Result<V
 fn change(snap: &Snapshot, data: &Path, evidence: &Path, ns: &str, by: &str, principal: &str, role: &str, assign: bool) -> Result<Changed, String> {
     let authority = format!("{ns}::DPAU_{}", ns.to_uppercase());
     let declared = snap.roles(ns);
-    let path = data.join(ns).join("records.json");
+    let path = data.join(ns).join("domain.db");
     let mut store = records::RecordStore::open(path)?;
     let mut roles = store.part("roles");
     let key = holding_key(data, ns, principal, role)?;
