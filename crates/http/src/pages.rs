@@ -29,6 +29,7 @@ pub(super) fn page(
     let page = layout::page(
         &services(edge),
         edge.guide.as_deref(),
+        !crate::people::owned(edge, name).is_empty(),
         name,
         ns,
         heading,
@@ -47,7 +48,7 @@ fn views(edge: &Edge, ns: &str) -> Vec<String> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(String::from))
-        .filter(|f| f.ends_with(".json") && f != "records.json")
+        .filter(|f| f.ends_with(".json"))
         .map(|f| f.trim_end_matches(".json").to_string())
         .collect();
     files.sort();
@@ -98,15 +99,56 @@ pub(super) fn route(
     };
     match (method, path) {
         ("POST", "/signin") => {
+            let Some(door) = edge.door.as_ref() else {
+                return page(edge, "", "", "403 Forbidden", "Sign in", "<p class=\"bad\">This server signs no one in.</p>");
+            };
             let user = given.unwrap_or("");
-            let cookie = (!user.is_empty())
-                .then(|| format!("who={}; Path=/; SameSite=Strict; HttpOnly", encode(user)));
-            return redirect(&destination(field(&fields, "next")), cookie);
+            let next = destination(field(&fields, "next"));
+            if !crate::signin::is_address(user) {
+                let form = forms::sign_in(&next, door.outbox.is_some());
+                return page(edge, "", "", "200 OK", "Sign in", &format!("<p class=\"bad\">Give your email address.</p>{form}"));
+            }
+            let outbox = if door.outbox.is_some() {
+                "<p>On this test drive the link waits in the <a href=\"/outbox\">outbox</a>.</p>"
+            } else {
+                ""
+            };
+            return match door.send_link(user, &next) {
+                Ok(()) => page(edge, "", "", "200 OK", "Check your mail", &format!(
+                    "<p class=\"lead\">We sent a sign-in link to {}.</p><p>Open it to sign in. It works once, within 15 minutes.</p>{outbox}",
+                    esc(user))),
+                Err(e) => page(edge, "", "", "502 Bad Gateway", "Sign in", &format!("<p class=\"bad\">{}</p>", esc(&e))),
+            };
+        }
+        ("GET", "/signin") => {
+            let opened = match edge.door.as_ref() {
+                Some(door) => door.redeem(&param(target, "token")),
+                None => Ok(None),
+            };
+            return match opened {
+                Ok(Some((session, _, next))) => redirect(
+                    &destination(&next),
+                    Some(format!("session={session}; Path=/; SameSite=Lax; HttpOnly")),
+                ),
+                Ok(None) => page(edge, "", "", "200 OK", "Sign in", "<p class=\"bad\">This link has expired or was used already. Sign in again for a new one.</p>"),
+                Err(e) => page(edge, "", "", "500 Internal Server Error", "Sign in", &format!("<p class=\"bad\">{}</p>", esc(&e))),
+            };
+        }
+        ("GET", "/outbox") if edge.door.as_ref().is_some_and(|d| d.outbox.is_some()) => {
+            let file = edge.door.as_ref().and_then(|d| d.outbox.clone()).unwrap_or_default();
+            return page(edge, name, "", "200 OK", "Outbox", &outbox(&file));
+        }
+        ("GET", "/people") if !name.is_empty() => {
+            return page(edge, name, "", "200 OK", "People and roles", &crate::people::grid(edge, name, ""));
+        }
+        ("POST", "/people") if !name.is_empty() => {
+            let said = crate::people::change(edge, name, &fields);
+            return page(edge, name, "", "200 OK", "People and roles", &crate::people::grid(edge, name, &said));
         }
         ("POST", "/signout") => {
             return redirect(
                 "/",
-                Some("who=; Path=/; SameSite=Strict; HttpOnly; Max-Age=0".into()),
+                Some("session=; Path=/; SameSite=Lax; HttpOnly; Max-Age=0".into()),
             );
         }
         ("GET", "/") => {
@@ -116,7 +158,7 @@ pub(super) fn route(
                 "",
                 "200 OK",
                 "Home",
-                &layout::home(&services(edge), name),
+                &layout::home(&services(edge), name, edge.door.is_some(), edge.door.as_ref().is_some_and(|d| d.outbox.is_some())),
             );
         }
         _ if name.is_empty() => {
@@ -126,7 +168,7 @@ pub(super) fn route(
                 "/".into()
             };
             let ns = param(&next, "ns");
-            return page(edge, "", &ns, "200 OK", "Sign in", &forms::sign_in(&next));
+            return page(edge, "", &ns, "200 OK", "Sign in", &forms::sign_in(&next, edge.door.as_ref().is_some_and(|d| d.outbox.is_some())));
         }
         ("GET", "/domain" | "/op" | "/view") | ("POST", "/op" | "/view") => (),
         ("GET" | "POST", _) => return missing(),
@@ -159,17 +201,34 @@ pub(super) fn route(
         return missing();
     };
     let ns = &ops[0].namespace;
-    let caller = caller_at(edge, snap, name);
+    // a person acts under their own name first, then in each role the domain's store says they
+    // hold (design 2c §9.3); a role run names the person by their sign-in name
+    let person = caller_at(edge, snap, name);
+    let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
+        Vec::new()
+    } else {
+        pgc_ri2_runtime::roles::held(snap, &edge.places.data, ns, name.trim()).unwrap_or_default()
+    };
+    let acting: Vec<String> = held.iter().map(|r| pgc_ri2_runtime::acting_as(name.trim(), r)).collect();
+    let acts_as = |operation: &str| {
+        std::iter::once(&person).chain(acting.iter()).find(|c| snap.admits(operation, c)).cloned()
+    };
     let allowed: Vec<_> = ops
         .iter()
-        .filter(|o| snap.admits(&o.operation, &caller))
+        .filter(|o| acts_as(&o.operation).is_some())
         .collect();
-    let views = if allowed.iter().any(|o| o.lists) {
-        views(edge, ns)
-    } else {
-        Vec::new()
-    };
-    let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public);
+    // the roles that may use this service, named on an empty page
+    let members: Vec<String> = edge.domains.iter().filter_map(crate::namespace_of).collect();
+    let declared: Vec<String> = snap.roles(ns).into_iter().map(|(r, _)| r).collect();
+    let mut serves: Vec<String> = ops.iter().flat_map(|o| o.actors.iter())
+        .filter(|a| !members.contains(a))
+        .filter(|a| declared.is_empty() || declared.contains(a))
+        .cloned().collect();
+    serves.sort();
+    serves.dedup();
+    let opens: Vec<&String> = allowed.iter().flat_map(|o| o.views.iter()).collect();
+    let views: Vec<String> = views(edge, ns).into_iter().filter(|v| opens.contains(&v)).collect();
+    let menu = layout::menu(&allowed, &views, ns, &param(target, "file"), &public, &serves);
     let show = |heading: &str, contents: &str| {
         let panel = format!(
             r#"<div class="workspace"><aside><a class="section" href="/domain?ns={}">{}</a>{menu}</aside><article><h1>{}</h1>{contents}</article></div>"#,
@@ -211,12 +270,20 @@ pub(super) fn route(
             let Some(op) = ops.iter().find(|o| o.operation == public) else {
                 return missing();
             };
-            let admitted = allowed.iter().any(|o| o.operation == public);
+            let caller = acts_as(&public);
+            let admitted = caller.is_some();
+            let caller = caller.unwrap_or_else(|| person.clone());
+            let acting = if admitted && caller != person {
+                let (_, role) = pgc_ri2_runtime::split_caller(&caller);
+                format!(r#"<p class="lead">Acting as {}</p>"#, esc(role.unwrap_or(&caller)))
+            } else {
+                String::new()
+            };
             let content = if method == "POST" {
                 // Even a direct, unauthorized POST goes to the runtime for its recorded decision.
-                run(edge, snap, &caller, op, &fields, admitted)
+                acting + &run(edge, snap, &caller, op, &fields, admitted)
             } else if admitted {
-                forms::operation(op, &[])
+                acting + &forms::operation(op, &[])
             } else {
                 "<p class=\"bad\">Your name may not call this operation.</p>".into()
             };
@@ -274,6 +341,25 @@ fn run(
     }
 }
 
+/// The test drive's outbox: each sign-in letter the stand-in sent, newest first, with its link.
+fn outbox(file: &std::path::Path) -> String {
+    let letters = std::fs::read_to_string(file).ok().and_then(|t| crate::json::read(&t).ok());
+    let rows: Vec<String> = letters.as_ref().map(Value::list).unwrap_or(&[]).iter().rev()
+        .filter(|l| l.str_at(&["subject"]) == Some("Your sign-in link"))
+        .map(|l| {
+            let text = l.str_at(&["text"]).unwrap_or("");
+            let link = text.split_whitespace().find(|w| w.starts_with("http://")).unwrap_or("");
+            format!("<tr><td>{}</td><td>{}</td><td><a href=\"{}\">Open the link</a></td></tr>",
+                esc(l.str_at(&["to"]).unwrap_or("")), esc(l.str_at(&["date"]).unwrap_or("")), esc(link))
+        })
+        .collect();
+    if rows.is_empty() {
+        return "<p>No sign-in link has gone out yet.</p>".into();
+    }
+    format!("<p class=\"hint\">This test drive shows the mail its stand-in sent. A real platform has no outbox.</p>\
+        <table><thead><tr><th>To</th><th>Sent</th><th>Link</th></tr></thead><tbody>{}</tbody></table>", rows.join(""))
+}
+
 #[cfg(test)]
 mod tests {
     use super::destination;
@@ -313,6 +399,7 @@ mod tests {
             fuel: 0,
             link: None,
             manifest: None,
+            door: None,
         };
         let exchange = |method: &str, path: &str, body: &str| {
             let request = format!(
@@ -327,9 +414,11 @@ mod tests {
         assert!(page.contains(r#"name="next" value="/domain?ns=books""#));
         assert!(page.contains("<li>Step &lt;one&gt;</li>"));
         assert!(!page.contains("<script"));
-        let signed = exchange("POST", "/signin", "name=A%26B&next=%2Fdomain%3Fns%3Dbooks");
-        assert!(signed.contains("Location: /domain?ns=books\r\n"));
-        assert!(signed.contains("Set-Cookie: who=A%26B;"));
+        // a server with no sign-in door signs no one in, and a forged session names no one
+        let signed = exchange("POST", "/signin", "name=a%40b.org&next=%2Fdomain%3Fns%3Dbooks");
+        assert!(signed.contains("signs no one in"));
+        assert!(!signed.contains("Set-Cookie"));
+        assert!(exchange("GET", "/signin?token=00", "").contains("expired or was used"));
         assert!(exchange("POST", "/signout", "").contains("Max-Age=0"));
     }
 }

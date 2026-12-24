@@ -61,8 +61,9 @@ pub struct Delivery {
     pub partition: i64,
     /// The partition key: the identifier of the event's subject, or its own `event_id`.
     pub key: String,
-    /// Where the cursor stands after this event, or none for an event an operator released.
-    pub cursor_to: Option<i64>,
+    /// Where the cursor stands after this event, as the trail it reads and the position past the
+    /// event, or none for an event an operator released.
+    pub cursor_to: Option<(String, i64)>,
     pub attempt: i64,
     pub attempts: i64,
     /// The events the cursor passes that wait behind a parked event with the same key, as
@@ -201,18 +202,25 @@ pub(crate) fn settle(store: &mut records::RecordStore, d: &Delivery, outcome: &s
     retry.insert(d.workflow.clone(), Value::List(waiting));
     part.insert("retry".into(), Value::Map(retry));
     part.insert("parked".into(), Value::List(parked));
-    if let Some(c) = d.cursor_to {
+    if let Some((source, c)) = &d.cursor_to {
         let mut cursors = map_of(&part, "cursors");
-        cursors.insert(format!("{}#{}", d.workflow, d.partition), Value::Int(c));
+        cursors.insert(cursor_key(&d.workflow, d.partition, source), Value::Int(*c));
         part.insert("cursors".into(), Value::Map(cursors));
     }
     store.set_listener(part);
+}
+
+/// The key of a listener's cursor: its workflow, its partition and the trail it reads, by place.
+pub(crate) fn cursor_key(workflow: &str, partition: i64, source: &str) -> String {
+    format!("{workflow}#{partition}#{source}")
 }
 
 /// One listening atom: a workflow, the operation its ingress serves, and one event path of that
 /// ingress.
 pub(crate) struct Listener {
     pub(crate) workflow: String,
+    /// The word of the workflow's subdomain, whose database keeps its listener part.
+    pub(crate) word: Option<String>,
     pub(crate) public: String,
     pub(crate) path: Value,
     /// True for a deadline path, which time events reach; false for an event path.
@@ -242,7 +250,7 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
         let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("ingress")) == at)
             .ok_or_else(|| format!("the plan serves no operation through {ingress}"))?;
         let public = snap.name(int(entry.get("operation")))?.to_string();
-        out.extend(paths.into_iter().map(|(p, kind)| Listener { workflow: wf.clone(), public: public.clone(), path: p, deadline: kind == "deadline", kind }));
+        out.extend(paths.into_iter().map(|(p, kind)| Listener { workflow: wf.clone(), word: crate::workflow_word(snap, wf), public: public.clone(), path: p, deadline: kind == "deadline", kind }));
     }
     Ok(out)
 }
@@ -423,15 +431,16 @@ pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Res
     if deadlines.is_empty() {
         return Ok(0);
     }
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
-    let mut raised: BTreeSet<String> = store.log().iter().filter_map(|e| e.str_at(&["time_event", "event_id"]).map(String::from)).collect();
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    // the domain's own trail takes each time event, beside the trails of the runs
+    let mut raised: BTreeSet<String> = store.every_entry().iter().filter_map(|e| e.str_at(&["time_event", "event_id"]).map(String::from)).collect();
     let mut count = 0;
     for l in deadlines {
         let record_type = l.path.str_at(&["record"]).unwrap_or("");
         let kind = object_of(snap, record_type).ok_or_else(|| format!("the snapshot holds no {record_type}"))?;
         let (state, after) = (l.path.str_at(&["state"]).unwrap_or(""), int(l.path.get("after")));
         for (id, st) in store.states(kind) {
-            let log = store.log();
+            let log = store.every_entry();
             let Some(entered) = (st == state).then(|| entered_at(&log, kind, &id)).flatten() else { continue };
             let since = ms_of(&entered).ok_or_else(|| format!("the trail stamps {entered}, which is no time"))?;
             if since + after * 1000 > now {
@@ -450,40 +459,45 @@ pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Res
 }
 
 /// The next delivery the listener owes, if any: first an event an operator released, then, for each
-/// partition in turn, the first event past the cursor that no delivery has settled. An event whose
-/// key a parked event holds waits, and the next delivery records it among that event's holds.
-pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Value], part: &Map, partitions: i64, attempts: i64) -> Result<Option<(&'a Listener, Value, Delivery)>, String> {
-    let deliveries = list_of(part, "deliveries");
-    let parked = list_of(part, "parked");
-    let find = |id: &str| log.iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(id));
+/// partition in turn and each trail of the domain, the first event past the cursor that no delivery
+/// has settled. An event whose key a parked event holds waits, and the next delivery records it among
+/// that event's holds. `part_of` gives each listener's part, which its workflow's subdomain keeps.
+pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(String, Vec<Value>)], part_of: &dyn Fn(&Listener) -> Map, partitions: i64, attempts: i64)
+    -> Result<Option<(&'a Listener, Value, Delivery)>, String> {
+    let find = |id: &str| trails.iter().flat_map(|(_, log)| log.iter().flat_map(events_in)).find(|ev| ev.str_at(&["event_id"]) == Some(id));
     for l in ls {
+        let part = part_of(l);
+        let deliveries = list_of(&part, "deliveries");
+        let parked = list_of(&part, "parked");
         let of = |id: &str, outcomes: &[&str]| deliveries.iter().filter(|d| d.str_at(&["workflow"]) == Some(l.workflow.as_str()) && d.str_at(&["event_id"]) == Some(id)
             && d.str_at(&["outcome"]).is_some_and(|o| outcomes.contains(&o))).count() as i64;
-        let released = list_of(&map_of(part, "retry"), &l.workflow);
+        let released = list_of(&map_of(&part, "retry"), &l.workflow);
         if let Some(id) = released.first().and_then(Value::as_str) {
-            let ev = find(id).ok_or_else(|| format!("the operator released {id}, which the trail does not hold"))?.clone();
+            let ev = find(id).ok_or_else(|| format!("the operator released {id}, which no trail holds"))?.clone();
             let key = key_of(snap, &ev);
             return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id.to_string(), partition: partition_of(&key, partitions), key,
                 cursor_to: None, attempt: of(id, &["stopped", "parked"]) + 1, attempts, held: Vec::new() })));
         }
         let parked_keys: BTreeSet<&str> = parked.iter().filter(|p| p.str_at(&["workflow"]) == Some(l.workflow.as_str())).filter_map(|p| p.str_at(&["key"])).collect();
-        let cursors = map_of(part, "cursors");
+        let cursors = map_of(&part, "cursors");
         for p in 0..partitions {
-            let cursor = int(cursors.get(&format!("{}#{p}", l.workflow))).max(0) as usize;
-            let mut held = Vec::new();
-            for (idx, entry) in log.iter().enumerate().skip(cursor) {
-                for ev in events_in(entry).into_iter().filter(|e| reaches(l, e)) {
-                    let (id, key) = (ev.str_at(&["event_id"]).unwrap_or("").to_string(), key_of(snap, &ev));
-                    if partition_of(&key, partitions) != p || of(&id, &["completed", "not_taken", "parked"]) > 0 {
-                        continue;
+            for (source, log) in trails {
+                let cursor = int(cursors.get(&cursor_key(&l.workflow, p, source))).max(0) as usize;
+                let mut held = Vec::new();
+                for (idx, entry) in log.iter().enumerate().skip(cursor) {
+                    for ev in events_in(entry).into_iter().filter(|e| reaches(l, e)) {
+                        let (id, key) = (ev.str_at(&["event_id"]).unwrap_or("").to_string(), key_of(snap, &ev));
+                        if partition_of(&key, partitions) != p || of(&id, &["completed", "not_taken", "parked"]) > 0 {
+                            continue;
+                        }
+                        if parked_keys.contains(key.as_str()) {
+                            held.push((key, id));
+                            continue;
+                        }
+                        let attempt = of(&id, &["stopped"]) + 1;
+                        return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id, partition: p, key,
+                            cursor_to: Some((source.clone(), idx as i64 + 1)), attempt, attempts, held })));
                     }
-                    if parked_keys.contains(key.as_str()) {
-                        held.push((key, id));
-                        continue;
-                    }
-                    let attempt = of(&id, &["stopped"]) + 1;
-                    return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id, partition: p, key,
-                        cursor_to: Some(idx as i64 + 1), attempt, attempts, held })));
                 }
             }
         }
@@ -492,7 +506,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], log: &[Valu
 }
 
 /// The platform scheduler's listener (design 3c §7). It delivers every event the domain's
-/// trail holds to each operation whose ingress listens for it, one delivery at a time, until it owes
+/// trails hold to each operation whose ingress listens for it, one delivery at a time, until it owes
 /// none. Each delivery is a run with its own execution record. Gives each run and its record.
 #[allow(clippy::too_many_arguments)]
 pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, overrides: &HashMap<String, Component>, ns: &str) -> Result<Vec<(Ran, String)>, String> {
@@ -501,26 +515,29 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         return Ok(Vec::new());
     }
     let (partitions, attempts) = listener_settings(snap)?;
-    let path = places_at.data.join(ns).join("records.json");
+    let path = places_at.data.join(ns).join("domain.db");
+    let delivered = |store: &records::RecordStore, l: &Listener| list_of(&store.part_at(&store.place_of(l.word.as_deref()), "listener"), "deliveries").len();
     let mut out = Vec::new();
     loop {
-        let store = records::RecordStore::open(path.clone())?;
-        let (log, part) = (store.log(), store.listener());
-        let before = list_of(&part, "deliveries").len();
-        let Some((l, ev, d)) = next_delivery(snap, &ls, &log, &part, partitions, attempts)? else { break };
-        // a reply that names no request this trail made is forged: the listener settles it and runs nothing
+        let mut store = records::RecordStore::open(path.clone())?;
+        let trails = store.trails();
+        let log: Vec<Value> = trails.iter().flat_map(|(_, l)| l.iter().cloned()).collect();
+        let part_of = |l: &Listener| store.part_at(&store.place_of(l.word.as_deref()), "listener");
+        let Some((l, ev, d)) = next_delivery(snap, &ls, &trails, &part_of, partitions, attempts)? else { break };
+        let before = delivered(&store, l);
+        // the listener settles each delivery in the listening workflow's own subdomain
+        store.focus(l.word.as_deref());
+        // a reply that names no request this domain made is forged: the listener settles it and runs nothing
         let ev = match (l.kind == "reply").then(|| with_about(&log, ev.clone())) {
             None => ev,
             Some(Ok(e)) => e,
             Some(Err(_)) => {
-                let mut store = store;
                 settle(&mut store, &d, "not_taken", "");
                 store.commit()?;
                 continue;
             }
         };
         if !takes(snap, &store, &log, l, &ev)? {
-            let mut store = store;
             settle(&mut store, &d, "not_taken", "");
             store.commit()?;
             continue;
@@ -533,7 +550,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let cause = Cause { event: ev, path: l.path.clone() };
         out.push(serve_with(snap, host, places_at, evidence, &l.public, &caller, &request, fuel, overrides, Some(&cause), Some(&d), None)?);
         // each delivery commits its record, so the listener never owes the same attempt twice
-        if list_of(&records::RecordStore::open(path.clone())?.listener(), "deliveries").len() != before + 1 {
+        if delivered(&records::RecordStore::open(path.clone())?, l) != before + 1 {
             return Err(format!("the delivery of {} to {} did not commit", d.event_id, d.workflow));
         }
     }
@@ -545,8 +562,10 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// record names the release.
 #[allow(clippy::too_many_arguments)]
 pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, overrides: &HashMap<String, Component>, ns: &str, event_id: &str) -> Result<Vec<(Ran, String)>, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
-    let mut part = store.listener();
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    let holds = |place: &String| list_of(&store.part_at(place, "listener"), "parked").iter().any(|p| p.str_at(&["event_id"]) == Some(event_id));
+    let place = store.places().into_iter().find(holds).ok_or_else(|| format!("no event {event_id} is parked"))?;
+    let mut part = store.part_at(&place, "listener");
     let mut parked = list_of(&part, "parked");
     let at = parked.iter().position(|p| p.str_at(&["event_id"]) == Some(event_id)).ok_or_else(|| format!("no event {event_id} is parked"))?;
     let p = parked.remove(at);
@@ -561,7 +580,7 @@ pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
     part.insert("deliveries".into(), Value::List(deliveries));
     part.insert("parked".into(), Value::List(parked));
     part.insert("retry".into(), Value::Map(retry));
-    store.set_listener(part);
+    store.set_part_at(&place, "listener", part);
     store.commit()?;
     deliver(snap, host, places_at, evidence, fuel, overrides, ns)
 }
@@ -570,23 +589,24 @@ pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// that has settled the event drops the repeat by its delivery key, the workflow and the
 /// `event_id`, and a delivery record says so. Gives the number of repeats dropped.
 pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &str) -> Result<usize, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
-    let ev = store.log().iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
-        .ok_or_else(|| format!("the trail holds no event {event_id}"))?;
-    let mut part = store.listener();
-    let mut deliveries = list_of(&part, "deliveries");
+    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    let ev = store.every_entry().iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
+        .ok_or_else(|| format!("no trail holds the event {event_id}"))?;
     let mut dropped = 0;
     for l in listeners(snap, ns)?.iter().filter(|l| reaches(l, &ev)) {
+        let place = store.place_of(l.word.as_deref());
+        let mut part = store.part_at(&place, "listener");
+        let mut deliveries = list_of(&part, "deliveries");
         let settled = deliveries.iter().any(|d| d.str_at(&["workflow"]) == Some(l.workflow.as_str()) && d.str_at(&["event_id"]) == Some(event_id)
             && matches!(d.str_at(&["outcome"]), Some("completed") | Some("not_taken") | Some("parked")));
         if settled {
             deliveries.push(map(vec![("attempt", Value::Int(0)), ("event_id", s(event_id)), ("outcome", s("repeat_dropped")), ("run", s("")), ("workflow", s(&l.workflow))]));
+            part.insert("deliveries".into(), Value::List(deliveries));
+            store.set_part_at(&place, "listener", part);
             dropped += 1;
         }
     }
     if dropped > 0 {
-        part.insert("deliveries".into(), Value::List(deliveries));
-        store.set_listener(part);
         store.commit()?;
     }
     Ok(dropped)
@@ -664,7 +684,7 @@ pub(crate) fn resolved(snap: &Snapshot, places_at: &Places, ns: &str, workflow: 
         let Some(of) = snap.artifacts.get(workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "of"])) else { continue };
         let (object, _) = snap.object_type(of)?;
         let given = request.get(input).and_then(Value::as_str).unwrap_or("").to_string();
-        let store = records::RecordStore::open(places_at.data.join(ns).join("records.json"))?;
+        let store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
         for (id, _) in store.records_of(&object).0 {
             if crate::reference(&places_at.data, ns, from, &id)? == given {
                 request.insert(input.to_string(), s(&id));
@@ -758,14 +778,14 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
             return Err(format!("the manifest subscribes {subscriber} to {publisher}, and one of them is no member"));
         }
         let event = format!("{publisher}::DBEV_{}", word.to_uppercase());
-        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("records.json"))?.log().iter()
+        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("domain.db"))?.every_entry().iter()
             .flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec())
             .filter(|ev| ev.str_at(&["event"]) == Some(event.as_str())).collect();
         if published.is_empty() {
             continue;
         }
-        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("records.json"))?;
-        let mut held: BTreeSet<String> = store.log().iter().flat_map(events_in).filter_map(|ev| ev.str_at(&["event_id"]).map(String::from)).collect();
+        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("domain.db"))?;
+        let mut held: BTreeSet<String> = store.every_entry().iter().flat_map(events_in).filter_map(|ev| ev.str_at(&["event_id"]).map(String::from)).collect();
         for ev in published {
             let id = ev.str_at(&["event_id"]).unwrap_or("").to_string();
             if !held.insert(id.clone()) {
@@ -782,16 +802,16 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         if !members.contains(caller) || !members.contains(provider) {
             return Err(format!("the manifest lets {caller} ask {contract}, and {caller} or {provider} is no member"));
         }
-        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("records.json"));
+        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("domain.db"));
         let entries = |m: &str, key: &str| -> Result<Vec<Value>, String> {
-            Ok(trail(m)?.log().iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
+            Ok(trail(m)?.every_entry().iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
                 .filter(|x| x.str_at(&["contract"]) == Some(contract)).collect())
         };
         // the requests, without the record each is about, into the provider's trail
         let asked: Vec<Value> = entries(caller, "requested")?.into_iter().filter(|r| r.str_at(&["provider"]) == Some(provider)).collect();
         if !asked.is_empty() {
             let mut store = trail(provider)?;
-            let held: Vec<Value> = store.log().iter().filter_map(|e| e.get("relayed_request").cloned()).collect();
+            let held: Vec<Value> = store.every_entry().iter().filter_map(|e| e.get("relayed_request").cloned()).collect();
             for r in asked {
                 let id = r.str_at(&["request_id"]).unwrap_or("").to_string();
                 let copy = map(vec![("event_id", s(&id)), ("from", s(caller)), ("request", s(contract)), ("takes", r.get("takes").cloned().unwrap_or(Value::Map(Map::default())))]);
@@ -809,7 +829,7 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         let replies: Vec<Value> = entries(provider, "replied")?.into_iter().filter(|r| r.str_at(&["to"]) == Some(caller)).collect();
         if !replies.is_empty() {
             let mut store = trail(caller)?;
-            let held: BTreeSet<String> = store.log().iter().filter_map(|e| e.at(&["relayed_reply", "event_id"]).and_then(Value::as_str).map(String::from)).collect();
+            let held: BTreeSet<String> = store.every_entry().iter().filter_map(|e| e.at(&["relayed_reply", "event_id"]).and_then(Value::as_str).map(String::from)).collect();
             for r in replies {
                 let id = r.str_at(&["reply_id"]).unwrap_or("").to_string();
                 if held.contains(&id) {
@@ -846,7 +866,7 @@ fn entries_of(log: &[Value], key: &str, contract: &str) -> Vec<Value> {
 /// is about, and each reply `me` gave to a permitted request. Each item is `{entry, kind, to}`, where
 /// `entry` is the copy [`relay_with`] writes into the receiver's trail.
 pub fn outbox(decl: &Value, places_at: &Places, me: &str) -> Result<Vec<Value>, String> {
-    let log = records::RecordStore::open(places_at.data.join(me).join("records.json"))?.log();
+    let log = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?.every_entry();
     let item = |kind: &str, to: &str, entry: Value| map(vec![("entry", entry), ("kind", s(kind)), ("to", s(to))]);
     let mut out = Vec::new();
     for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
@@ -899,8 +919,8 @@ pub fn inbox(decl: &Value, places_at: &Places, me: &str, from: &str, item: &Valu
     let id = entry.str_at(&["event_id"]).unwrap_or("").to_string();
     let permits = decl.at(&["requests"]).map(Value::list).unwrap_or(&[]);
     let permitted = |caller: &str, contract: &str| permits.iter().any(|p| p.str_at(&["caller"]) == Some(caller) && p.str_at(&["contract"]) == Some(contract));
-    let mut store = records::RecordStore::open(places_at.data.join(me).join("records.json"))?;
-    let log = store.log();
+    let mut store = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?;
+    let log = store.every_entry();
     let (key, held) = match item.str_at(&["kind"]) {
         Some("event") => {
             let listed = decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]).iter().any(|sub| sub.str_at(&["publisher"]) == Some(from)

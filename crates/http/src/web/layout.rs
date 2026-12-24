@@ -11,6 +11,7 @@ fn current(active: bool) -> &'static str {
 pub(crate) fn page(
     services: &[Service],
     guide: Option<&str>,
+    owns: bool,
     name: &str,
     ns: &str,
     heading: &str,
@@ -28,6 +29,10 @@ pub(crate) fn page(
             encode(domain),
             esc(&words(domain))
         ));
+    }
+    // a domain's owner manages its role holdings on one page
+    if owns {
+        nav.push_str(&format!(r#"<a{} href="/people">People and roles</a>"#, current(heading == "People and roles")));
     }
     let identity = if name.is_empty() {
         "Local session".to_string()
@@ -60,7 +65,7 @@ pub(crate) fn page(
     )
 }
 
-pub(crate) fn home(services: &[Service], name: &str) -> String {
+pub(crate) fn home(services: &[Service], name: &str, signs_in: bool, outbox: bool) -> String {
     let mut entries = String::new();
     for Service { name: ns, subjects } in services {
         let intro = subjects.find(". ").map_or(*subjects, |i| &subjects[..=i]);
@@ -71,8 +76,8 @@ pub(crate) fn home(services: &[Service], name: &str) -> String {
             esc(intro)
         ));
     }
-    let welcome = if name.is_empty() {
-        format!("<section><h1>Sign in</h1>{}</section>", forms::sign_in("/"))
+    let welcome = if name.is_empty() && signs_in {
+        format!("<section><h1>Sign in</h1>{}</section>", forms::sign_in("/", outbox))
     } else {
         String::new()
     };
@@ -87,9 +92,14 @@ pub(crate) fn menu(
     ns: &str,
     selected_view: &str,
     public: &str,
+    serves: &[String],
 ) -> String {
     if ops.is_empty() {
-        return r#"<p class="empty">No actions are available for this sign-in. Choose another service or sign out to change roles.</p>"#.into();
+        if serves.is_empty() {
+            return r#"<p class="empty">No actions are available for this sign-in. Choose another service or sign out to change roles.</p>"#.into();
+        }
+        let names: Vec<String> = serves.iter().map(|s| format!("<strong>{}</strong>", esc(s))).collect();
+        return format!(r#"<p class="empty">No actions are available for this sign-in. This service serves {}. Sign out, then sign in with one of those names, or as a person who holds one of those roles.</p>"#, names.join(", "));
     }
     let mut body = String::from(r#"<nav aria-label="Available tasks">"#);
     for (read, heading) in [(false, "Actions"), (true, "Look up")] {

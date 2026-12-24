@@ -233,15 +233,16 @@ fn link(from: &Path, to: &Path) -> String {
 /// the coverage.
 fn report(store: &Path, domain: &str, story: &Value, snapshot: &str, rows: &[String], coverage: &[String], verdict: &str) -> Result<(), String> {
     let mut held = Vec::new();
-    if let Ok(bytes) = std::fs::read(store.join("records.json")) {
-        let v = pgc_ri2_snapshot_format::from_canonical(&bytes).map_err(|r| r.0)?;
+    if store.join("domain.db").exists() {
+        let opened = pgc_ri2_runtime::records::RecordStore::open(store.join("domain.db"))?;
+        let v = opened.whole().clone();
         if let Some(Value::Map(types)) = v.get("records") {
             for (kind, table) in &types.0 {
                 let n = table.as_map().map(|m| m.0.len()).unwrap_or(0);
                 held.push(format!("| `{kind}` | {n} |"));
             }
         }
-        held.push(format!("| request log entries | {} |", v.get("log").map(Value::list).map(|l| l.len()).unwrap_or(0)));
+        held.push(format!("| request log entries | {} |", opened.request_log().len()));
     }
     let text = format!("# Scenario report · `{domain}`
 

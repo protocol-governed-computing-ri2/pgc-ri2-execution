@@ -107,7 +107,14 @@ assigns the same ones.
 
 **A domain side effect reaches its records only through that store component.** The host links one
 function into it, `pgc.store_records`, which runs the store component under the same fuel. The runtime
-gives every run one scope over the domain's store, `data/<domain>/records.json`:
+gives every run one scope over the domain's store, the SQLite databases in `data/<domain>/`. Each
+subdomain's database, `<subdomain>.db`, holds what its runs write: its record types' records, envelopes
+and counters, and its own trail, commit sequence, request bindings, listener part and `owed`.
+`domain.db` holds the readiness types, the release marker, the role holdings and the domain's own
+trail, for time events and relayed entries (D157). A run's scope focuses the store on its workflow's
+subdomain, so its commit writes that one database. People read the views beside them, open any
+database with `sqlite3`, and print a whole store with
+`pgc-ri2-transformation/tools/evidence/show_store.py`:
 
 - **The caller's name finds the account.** A caller with no account is refused, unless the
   ingress admits one because the operation creates the account.
@@ -131,13 +138,27 @@ gives every run one scope over the domain's store, `data/<domain>/records.json`:
   the runtime stamps each changed record's envelope, beside its fields: its `revision`, its lifecycle
   `state`, `written_by`, the workflow and the run, and the `snapshot` the run executed under. A
   component reaches only the fields, so it never sees an envelope.
-- **The store opens only as its last commit left it.** Each commit first writes `records.guard`, the
-  store's digest before and after it. A store whose digest is neither stops the run before any step,
-  so a store changed outside the runtime never runs.
+- **The store opens only as its last commits left it.** Each commit records, in each database it
+  writes, the digest of that database's part of the store before and after it. A database whose
+  tables no longer give that digest stops the run before any step, so a store changed outside the
+  runtime never runs. Each subdomain's database keeps an
+  index row for each value the rules keep unique, so the database itself refuses a commit that breaks
+  one.
+- **A commit after another run's checks only what its run read or changed** (design 3b §7.1): each
+  record, each type it read whole, each record whose field holds a value it looked up, each counter
+  and request binding, and each other part. When none moved, its changes go on top of the other
+  run's, and the merged store keeps every declared rule. Otherwise the run runs again, three attempts
+  in all. The last attempt holds its subdomain's lock from its start through its commit, so it cannot
+  lose. A commit takes the lock of each database it writes and of each subdomain's database it read
+  from, in one order. The operating system holds each lock for its process.
+- **A run publishes its execution record under its subdomain's lock, right after its commit**
+  (D52, D157). Each subdomain's records form one chain, headed in
+  `data/platform/heads/<domain>.<subdomain>.head`. A commit that replaces the subdomain's `owed` first
+  publishes what the last commit still owes, and so does each start.
 
 **The runtime keeps a domain's request log (C-5, platform C13),** when the domain profile names a
-`request_log`. At the end of every run that reached the domain, it appends one entry to the log in
-the domain's store. The entry names the caller's account, the operation, how the run ended, each
+`request_log`. At the end of every run that reached the domain, it appends one entry to the trail of
+the run's subdomain. The domain's request log is its trails taken together. The entry names the caller's account, the operation, how the run ended, each
 decision, the records the run changed by their identifiers, and the request by its digest. A run
 that ends in a declared outcome commits its changes with its entry. Any other run discards its
 changes and commits only the entry. A request refused before the domain runs leaves no entry. A
@@ -187,7 +208,9 @@ catch it.
 - **the component checks**, and `run-cases`, which runs every run case of a domain end to end. A
   case that names `delivers` also checks the runs its own events start. `run-scenario` replays a
   domain's scenario, counts the runs the scheduler starts, and lets time pass in a step that names
-  `time`;
+  `time`. `run-federation-scenario` replays a federation's scenario across its members in one
+  process: it opens each member's release once, by the seal the manifest pins, and after each step
+  relays and delivers until nothing more crosses;
 - **the runtime:** the plan check, dispatch, rules, routing, reconciliation and the execution record;
 - **the listener** (`crates/runtime/src/listener.rs`): after each request, the platform scheduler
   delivers the domain's events to the operations whose ingress listens for them. A standing policy,
@@ -324,4 +347,4 @@ request from a foreign `Origin` it must refuse.
 - `pgc-ri2-transformation/design/DESIGN.md`: the determination contract
   (Part III), closure at execution (§12), and the implementation set.
 - `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
-- `.github/process/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.
+- `pgc-ri2-transformation/doc/RUNBOOK.md`, sections 7 and 9e: building, checking and running components.

@@ -47,6 +47,13 @@ pub struct StandIn {
     pub mailbox: Arc<Mutex<Mailbox>>,
 }
 
+/// One message as a person reads it: its `From`, `To`, `Subject` and `Date` headers, and its
+/// plain text. The drive's stand-in uses it to write the mail it sent where people can read it.
+pub fn read_letter(raw: &[u8]) -> [String; 5] {
+    let m = crate::mime::parse(raw);
+    [m.header("from"), m.header("to"), m.header("subject"), m.header("date"), m.plain_text().unwrap_or_default()]
+}
+
 /// The folder where the stand-in keeps sent mail.
 pub const SENT: &str = "Sent";
 

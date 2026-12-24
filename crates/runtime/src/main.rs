@@ -1,9 +1,12 @@
-//! `run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]`:
+//! `run <snapshot> <operation> (--caller <name> | --signed-in <address>) [--role <role>] --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]`:
 //! reconcile any intent without a receipt, run one request, and print what it gave, and each
 //! delivery the platform scheduler made after it. `--request` names the request's identity: a retry
 //! under it returns the committed outcome, and other input under it is refused. `--federation` names
 //! the sealed manifest that pins the snapshot: an ask step then reaches each interactive service the
-//! manifest permits, and with no manifest every ask step ends in `no_reply`.
+//! manifest permits, and with no manifest every ask step ends in `no_reply`. `--role` names the role the
+//! caller acts in, which a grant whose actors declare a kind admits only while the caller holds it.
+//! `--signed-in` names a person by the address they signed in with, and the run reaches the member as
+//! a page would: under the member's own reference for them, which `--federation` lets it ask for.
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::{federated, recover, serve_identified, Places, Ran, Snapshot};
@@ -11,7 +14,7 @@ use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-const USAGE: &str = "usage: run <snapshot> <operation> --caller <name> --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]";
+const USAGE: &str = "usage: run <snapshot> <operation> (--caller <name> | --signed-in <address>) [--role <role>] --data <dir> --evidence <dir> --fuel <units> [--request <id>] [--federation <manifest snapshot>] [<input>=<value>...]";
 
 fn main() {
     std::process::exit(match go() {
@@ -42,7 +45,7 @@ fn go() -> Result<i32, String> {
     let [snapshot, operation] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    if let Some(k) = flags.keys().find(|k| !["caller", "data", "evidence", "fuel", "request", "federation"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["caller", "signed-in", "role", "data", "evidence", "fuel", "request", "federation"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run. {USAGE}"));
     }
     let mut places = Places { data: flag("data")?.into(), ask: None };
@@ -53,7 +56,15 @@ fn go() -> Result<i32, String> {
     for line in recover(&snap, &places.data, &PathBuf::from(flag("evidence")?))? {
         println!("{line}");
     }
-    let ((ran, record), delivered) = serve_identified(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &flag("caller")?, &request, fuel, &HashMap::new(),
+    // a person who signed in reaches a member as the member knows them, as through a page (D138)
+    let caller = match (flags.get("caller"), flags.get("signed-in")) {
+        (Some(c), None) => c.clone(),
+        // a role names the person by the address they proved, a person by the member's reference
+        (None, Some(s)) if flags.contains_key("role") => s.clone(),
+        (None, Some(s)) => pgc_ri2_runtime::person_at(&snap, &places, s),
+        _ => return Err(format!("give --caller or --signed-in, and not both. {USAGE}")),
+    };
+    let ((ran, record), delivered) = serve_identified(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &match flags.get("role") { Some(r) => pgc_ri2_runtime::acting_as(&caller, r), None => caller.clone() }, &request, fuel, &HashMap::new(),
         flags.get("request").map(String::as_str))?;
     print_run(&ran, &record);
     for (ran, record) in &delivered {

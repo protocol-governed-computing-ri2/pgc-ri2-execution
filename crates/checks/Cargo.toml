@@ -18,6 +18,10 @@ name = "run-scenario"
 path = "src/run_scenario.rs"
 
 [[bin]]
+name = "run-federation-scenario"
+path = "src/run_federation_scenario.rs"
+
+[[bin]]
 name = "run-state-cases"
 path = "src/run_state_cases.rs"
 

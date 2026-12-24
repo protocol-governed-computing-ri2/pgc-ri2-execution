@@ -8,8 +8,11 @@
 //!
 //! **Every page comes from the declarations.** The server holds no code for any one domain:
 //!
-//! - **Sign in.** A person gives their name, which the platform takes on trust until a domain adds
-//!   login (C7-2). A browser cookie keeps it. An optional guide shows operator-supplied text.
+//! - **Sign in by link.** A person gives their email address, and the server mails a one-time link
+//!   to it through the mailbox `--signin-mail` names. Opening the link starts a session, and the
+//!   browser's cookie holds only the session's random identifier (D153). A server with no
+//!   `--signin-mail` signs no one in. On a test drive, `--outbox` shows the letters its stand-in
+//!   sent. An optional guide shows operator-supplied text.
 //! - **The splash page** lists each domain the server serves, with the first sentence its profile
 //!   states, and anyone may read it.
 //! - **A domain's page** lists each of its operations whose command grant admits that name.
@@ -34,6 +37,11 @@
 //! for them. A person the
 //! service does not know reaches the member with no name. A name an actor of the member declares
 //! reaches it unchanged.
+//!
+//! **A person acts in each role they hold.** For a domain that declares roles, the server reads the
+//! roles the signed-in person holds from the domain's store, as the owner assigned them with
+//! `roles assign`. It offers each operation the person may call as themselves or in one of those
+//! roles. A run in a role names the person by their sign-in name, and the page says which role acted.
 //!
 //! **A link joins the members of a federation across processes** (D135, SF-13). With `--peers
 //! <member>=<port>,...`, the server serves one member from its own data folder, and each peer is a
@@ -66,9 +74,11 @@ use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 #[path = "../../checks/src/json.rs"]
 mod json;
 mod pages;
+mod people;
+mod signin;
 mod web;
 
-const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--signin-mail <mailbox secrets> [--outbox <sent file>]] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
 
 struct Edge {
     port: u16,
@@ -83,6 +93,9 @@ struct Edge {
     link: Option<Rc<Link>>,
     /// The sealed federation manifest's declaration, when the server runs under one.
     manifest: Option<Value>,
+    /// The door that mails each sign-in link and keeps each session. A server without one signs
+    /// no one in, and serves only what members send it.
+    door: Option<signin::Door>,
 }
 
 /// What a route answers: its status, any extra header, and the page.
@@ -127,7 +140,7 @@ fn go() -> Result<(), String> {
         return Err(USAGE.into());
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers", "guide"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers", "guide", "signin-mail", "outbox"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
@@ -168,7 +181,12 @@ fn go() -> Result<(), String> {
         (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
         (None, None) => {}
     }
-    let edge = Edge { port, guide, domains, host: Host::default(), places, evidence, fuel, link, manifest };
+    let door = match (flags.get("signin-mail"), flags.get("outbox")) {
+        (Some(m), outbox) => Some(signin::Door::open(&PathBuf::from(m), port, outbox.map(PathBuf::from))?),
+        (None, Some(_)) => return Err(format!("--outbox needs --signin-mail. {USAGE}")),
+        (None, None) => None,
+    };
+    let edge = Edge { port, guide, domains, host: Host::default(), places, evidence, fuel, link, manifest, door };
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
     if edge.link.is_none() && edge.manifest.is_none() {
@@ -248,15 +266,26 @@ fn is_member(edge: &Edge, name: &str) -> bool {
     edge.domains.iter().filter_map(namespace_of).any(|ns| ns == name)
 }
 
-/// The signed-in name, from the browser's cookie.
-fn who(head: &str) -> String {
-    header(head, "cookie").and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("who=").map(decode))).unwrap_or_default()
+/// The browser's session identifier, from its cookie.
+fn session(head: &str) -> String {
+    header(head, "cookie").and_then(|c| c.split(';').find_map(|p| p.trim().strip_prefix("session=").map(decode))).unwrap_or_default()
+}
+
+/// The signed-in address: the one the browser's session proved by a sign-in link.
+fn who(edge: &Edge, head: &str) -> String {
+    let id = session(head);
+    edge.door.as_ref().filter(|_| !id.is_empty()).and_then(|d| d.who(&id)).unwrap_or_default()
 }
 
 fn handle(edge: &Edge, mut stream: impl Read + Write) -> std::io::Result<()> {
     let (method, target, head, body) = read_request(&mut stream)?;
     let path = target.split_once('?').map_or(target.as_str(), |(p, _)| p);
-    let name = who(&head);
+    let name = who(edge, &head);
+    if method == "POST" && path == "/signout" {
+        if let Some(door) = edge.door.as_ref() {
+            door.end(&session(&head));
+        }
+    }
     let given = (method == "POST" && path == "/signin").then(|| form(&body).into_iter().find(|(k, _)| k == "name").map(|(_, v)| v.trim().to_string()).unwrap_or_default());
     let page = |status, title: &str, body: &str| pages::page(edge, "", "", status, title, body);
     let answer = if !own(edge, &method, &head) {
@@ -466,16 +495,7 @@ fn federation(edge: &Edge, link: &Link, path: &str, head: &str, body: &str) -> A
 /// and a person the service does not know under no name. A name the member's actors declare reaches
 /// it as given.
 fn caller_at(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
-    let (Some(ns), Some(contract)) = (namespace_of(snap), snap.signs_in_through()) else { return signed_in.to_string() };
-    let declared = snap.declares_actor(signed_in);
-    if declared || signed_in.is_empty() {
-        return signed_in.to_string();
-    }
-    let takes = Map(vec![("name".to_string(), Value::Str(signed_in.to_string()))]);
-    match edge.places.ask.as_ref().and_then(|ask| ask(&ns, &contract, &takes)) {
-        Some((_, gives)) => gives.get("reference").and_then(Value::as_str).unwrap_or("").to_string(),
-        None => String::new(),
-    }
+    pgc_ri2_runtime::person_at(snap, &edge.places, signed_in)
 }
 
 /// One server under a manifest runs every member it serves: it relays what the manifest permits,
