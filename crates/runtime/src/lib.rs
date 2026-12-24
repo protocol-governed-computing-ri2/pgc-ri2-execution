@@ -3490,6 +3490,34 @@ mod tests {
             closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None }
     }
 
+    /// The listener keeps one cursor per source trail: an event in the domain's own trail and the
+    /// events in a subdomain's trail each move only their own trail's cursor, and the listener part
+    /// sits in the listening workflow's subdomain (design 3c §7).
+    #[test]
+    fn each_trail_has_its_own_cursor_in_the_listening_subdomain() {
+        let mut snap = snap(map(vec![]));
+        snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: Some("people".into()), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" }];
+        let entry = |id: &str, r: &str| map(vec![("announced", Value::List(vec![event_about(id, r)]))]);
+        let trails = vec![(records::DOMAIN.to_string(), vec![entry("relayed", "1")]), ("people".to_string(), vec![entry("e1", "2"), entry("e2", "3")])];
+        let path = std::env::temp_dir().join(format!("pgc-ri2-sources-{}", std::process::id())).join("domain.db");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        store.set_part("types", Map(vec![("thing".into(), map(vec![("subdomain", s("people"))]))]));
+        store.focus(Some("people"));
+        let mut order = Vec::new();
+        while let Some((_, _, d)) = next_delivery(&snap, &ls, &trails, &|_| store.listener(), 1, 1).unwrap() {
+            order.push((d.event_id.clone(), d.cursor_to.clone().unwrap()));
+            settle_delivery(&mut store, &d, &ran_that(false), "r");
+        }
+        assert_eq!(order, vec![("relayed".to_string(), (records::DOMAIN.to_string(), 1)), ("e1".to_string(), ("people".to_string(), 1)), ("e2".to_string(), ("people".to_string(), 2))]);
+        let cursors = store.whole().at(&["subdomains", "people", "listener", "cursors"]).cloned();
+        assert_eq!(cursors, Some(map(vec![("d::DBWF_ACT#0#domain", Value::Int(1)), ("d::DBWF_ACT#0#people", Value::Int(2))])));
+        assert!(store.whole().get("listener").is_none(), "the domain's own place keeps no listener part for a subdomain's workflow");
+        store.commit().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
