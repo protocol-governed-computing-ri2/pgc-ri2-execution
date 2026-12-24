@@ -269,6 +269,8 @@ pub struct Ran {
     /// The public response: each output the egress declares, taken from the step that ended the
     /// run. Every client shows this and nothing else (H5).
     pub response: Map,
+    /// How many attempts the run took: more than one when a commit lost the revision check.
+    pub attempts: usize,
     /// The run's effect key (D131), from its cause or request identity. A run that runs again after
     /// a stop gives each side effect the key it had, so the platform's door replays its receipt.
     pub effect_key: String,
@@ -1680,7 +1682,8 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &str, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>) -> Result<Ran, String> {
     for n in 1..=ATTEMPTS {
-        let (ran, lost) = attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id)?;
+        let (mut ran, lost) = attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id)?;
+        ran.attempts = n;
         if !lost {
             return Ok(ran);
         }
@@ -1832,7 +1835,6 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     // the request identity binds the interaction to the outcome it committed; a closure failure
     // binds nothing, so a retry runs again
     if let (Some(id), None) = (id, &ran.failure) {
-        let mut bound = sc.store.part("requests");
         let mut entry = vec![("interaction", s(&ran.interaction_digest)), ("outcome", s(&ran.outcome)), ("result_class", s(&ran.result_class)), ("run", s(&run_id))];
         if let Some(r) = &ran.refused_by {
             entry.push(("refused_by", s(r)));
@@ -1844,8 +1846,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         // never a record's content, so no personal field outlives a forgotten record in it
         let kept: Vec<(String, Value)> = ran.response.0.iter().filter(|(_, v)| !matches!(v, Value::Map(_) | Value::List(_))).cloned().collect();
         entry.push(("response", Value::Map(Map(kept))));
-        bound.insert(digest(id.as_bytes()), map(entry));
-        sc.store.set_part("requests", bound);
+        sc.store.set_part_entry("requests", &digest(id.as_bytes()), map(entry));
     }
     let wrote = sc.store.staged();
     // a run that writes carries its execution record's determinative part in the same commit, so a
@@ -2127,7 +2128,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
-        effect_key, run: None, principal: None, role: None };
+        effect_key, run: None, principal: None, role: None, attempts: 1 };
     // an input found by a field holds the identity of the one record whose field holds the value
     // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
     // keeps the value as sent: the digests and the captured inputs above read it before this
@@ -2170,8 +2171,9 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     // the request identity, before anything runs: a retry of the bound interaction returns its
     // committed outcome, and other input under the same identity is refused
     if let Some(id) = id {
-        let held = slot.borrow().as_ref().map(|sc| sc.borrow().store.part("requests")).unwrap_or_default();
-        if let Some(bound) = held.get(&digest(id.as_bytes())) {
+        // the store reads this one binding, so runs under other identities commit beside it
+        let held = slot.borrow().as_ref().and_then(|sc| sc.borrow().store.part_entry("requests", &digest(id.as_bytes())));
+        if let Some(bound) = held.as_ref() {
             if bound.str_at(&["interaction"]) == Some(ran.interaction_digest.as_str()) {
                 ran.outcome = bound.str_at(&["outcome"]).unwrap_or("").to_string();
                 ran.result_class = bound.str_at(&["result_class"]).unwrap_or("").to_string();
@@ -3395,7 +3397,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1 }
     }
 
     #[test]

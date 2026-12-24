@@ -16,7 +16,9 @@
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
-//!   before the first commits, so the first loses the revision check and runs again.
+//!   before the first commits. The first loses the revision check and runs again when the second
+//!   moved something it read or changed, and otherwise commits on top of the second. A request in a
+//!   step may name `attempts`, how many attempts its run takes;
 //!
 //! A case's `expect` may name `records`, how many of each type the store holds; `fields`, field values
 //! of named records; `revision`, the revisions their envelopes hold; `view`, the keys each view
@@ -91,6 +93,11 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     let want = step.str_at(&["expect"]).unwrap_or("");
     if ran.outcome != want {
         wrong.push(format!("step {n} ends in {}{}, and expects {want}", ran.outcome, ran.failure.as_ref().map(|f| format!(" ({f})")).unwrap_or_default()));
+    }
+    if let Some(Value::Int(times)) = step.get("attempts") {
+        if ran.attempts as i64 != *times {
+            wrong.push(format!("step {n} takes {} attempts, and expects {times}", ran.attempts));
+        }
     }
     if step.get("replay") == Some(&Value::Bool(true)) && ran.replay_of.is_none() {
         wrong.push(format!("step {n} runs again, and expects the earlier run's outcome"));

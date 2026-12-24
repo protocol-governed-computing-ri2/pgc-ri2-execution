@@ -22,9 +22,12 @@
 //! - **A commit takes the store's lock, checks the store's revision, and writes** (decision 8,
 //!   design 3b §7.1). The lock is a file beside the store, `records.lock`, that one commit creates and
 //!   removes, so the export and the views follow the commits in order. Under the lock, the commit
-//!   compares the store's last commit with the store the run opened. A store another run changed in
-//!   between refuses the commit, and the runtime runs the workflow again against the new revision.
-//!   The check covers the whole store, so it is stricter than one check per record the run read.
+//!   compares the store's last commit with the store the run opened. When another run committed in
+//!   between, the commit checks only what this run read or changed: each record, each record type it
+//!   read whole, each record whose field holds a value it looked up, each counter and request binding,
+//!   and each other part. When none moved, its changes go on top of the other run's, and the merged
+//!   store must keep every declared rule. Otherwise the runtime runs the workflow again against the
+//!   new revision ([`merge`]).
 //! - **The last commit names the store's digest.** Each commit records, in the table `commits`, the
 //!   digest of the store's canonical form before it and after it. The store opens only when the
 //!   digest of what its tables hold is the one its last commit recorded, so a store changed outside
@@ -95,6 +98,24 @@ pub struct RecordStore {
     /// Each record an update reached since the store opened, as `(type, id)`: an update that moves
     /// only the record's state changes no field, and still changes the record.
     touched: Vec<(String, String)>,
+    /// What the run read since the store opened, so a commit after another run's checks only that.
+    reads: std::cell::RefCell<Reads>,
+    /// The domain's declared rules, which a store merged onto another run's commit must keep. A
+    /// [`Scope`] sets them.
+    rules: Option<std::rc::Rc<dyn Fn(&Value) -> Result<(), String>>>,
+}
+
+/// What a run read: single records, whole record types, entries of a keyed part, and whole parts.
+#[derive(Default, Clone)]
+struct Reads {
+    records: BTreeSet<(String, String)>,
+    types: BTreeSet<String>,
+    every_type: bool,
+    keys: BTreeSet<(String, String)>,
+    parts: BTreeSet<String>,
+    /// The records of a type whose field holds a value: `(type, field, value, loose)`, where a loose
+    /// value compares ignoring letter case and the spaces at either end.
+    values: BTreeSet<(String, String, String, bool)>,
 }
 
 /// What a commit that lost the revision check says.
@@ -155,14 +176,14 @@ impl RecordStore {
                     path.parent().unwrap_or(&path).display(), db.display()));
             }
             let empty = Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))]));
-            return Ok(RecordStore { path, opened: empty.clone(), data: empty, on_disk: "none".into(), staged: false, secret: None, touched: Vec::new() });
+            return Ok(RecordStore { path, opened: empty.clone(), data: empty, on_disk: "none".into(), staged: false, secret: None, touched: Vec::new(), reads: Default::default(), rules: None });
         }
         let (data, last) = sql::read(&path)?;
         let on_disk = digest(&canonical_value(&data).map_err(|e| e.0)?);
         if last.as_deref() != Some(on_disk.as_str()) {
             return Err(format!("{} differs from its last commit, so something outside the runtime changed it", db.display()));
         }
-        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new() })
+        Ok(RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new(), reads: Default::default(), rules: None })
     }
 
     /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the
@@ -219,7 +240,14 @@ impl RecordStore {
         sql::tables(&tx, &db, &self.data)?;
         let now = sql::last_commit(&tx, &db)?.unwrap_or_else(|| "none".to_string());
         if now != self.on_disk {
-            return Ok((false, None));
+            // another run committed since this one opened: this one commits only when nothing it
+            // read or changed has moved, and then its changes go on top of the other's
+            let current = sql::current(&tx, &db)?;
+            match merge(&self.opened, &self.data, &current, &self.reads.borrow()) {
+                // the merged store keeps every declared rule, or the run runs again on the current one
+                Some(merged) if self.rules.as_ref().is_none_or(|rules| rules(&merged).is_ok()) => self.data = merged,
+                _ => return Ok((false, None)),
+            }
         }
         // each commit advances the store's sequence, which run identities derive from (H10)
         let mut data = map(&self.data);
@@ -236,6 +264,7 @@ impl RecordStore {
         self.opened = self.data.clone();
         self.touched.clear();
         self.staged = false;
+        *self.reads.borrow_mut() = Reads::default();
         let refused = [unexported, published(self).err()].into_iter().flatten().collect::<Vec<_>>();
         Ok((true, if refused.is_empty() { None } else { Some(refused.join("; ")) }))
     }
@@ -258,7 +287,31 @@ impl RecordStore {
     /// One named part of the store beside its records: `types`, the record types readiness
     /// established, or `requests`, each request identity the runtime bound.
     pub fn part(&self, key: &str) -> Map {
+        self.reads.borrow_mut().parts.insert(key.into());
         map(&self.data).get(key).map(map).unwrap_or_default()
+    }
+
+    /// One entry of a keyed part, such as the binding of one request identity. A commit after
+    /// another run's checks only the entries a run read or wrote.
+    pub fn part_entry(&self, part: &str, key: &str) -> Option<Value> {
+        self.reads.borrow_mut().keys.insert((part.into(), key.into()));
+        map(&self.data).get(part).and_then(|p| p.get(key)).cloned()
+    }
+
+    /// Stage one entry of a keyed part.
+    pub fn set_part_entry(&mut self, part: &str, key: &str, value: Value) {
+        let mut data = map(&self.data);
+        let mut entries = map(data.get(part).unwrap_or(&Value::Map(Map::default())));
+        entries.insert(key.into(), value);
+        entries.0.sort_by(|x, y| x.0.cmp(&y.0));
+        data.insert(part.into(), Value::Map(entries));
+        self.data = Value::Map(data);
+        self.staged = true;
+    }
+
+    /// Note that the run read the store's trail, as the `log` command does.
+    pub fn read_trail(&self) {
+        self.reads.borrow_mut().parts.insert("log".into());
     }
 
     /// Stage one named part of the store. It commits with the store's other writes.
@@ -271,12 +324,14 @@ impl RecordStore {
 
     /// True when the store holds at least one record.
     pub fn holds_records(&self) -> bool {
+        self.reads.borrow_mut().every_type = true;
         map(&self.data).get("records").map(map).unwrap_or_default().0.iter().any(|(_, t)| !map(t).0.is_empty())
     }
 
     /// The record envelope of the record of type `kind` with identifier `id`: its revision, state,
     /// writer and snapshot.
     pub fn envelope(&self, kind: &str, id: &str) -> Option<Value> {
+        self.reads.borrow_mut().records.insert((kind.into(), id.into()));
         map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id])).cloned()
     }
 
@@ -351,6 +406,7 @@ impl RecordStore {
         self.data = self.opened.clone();
         self.staged = false;
         self.touched.clear();
+        *self.reads.borrow_mut() = Reads::default();
     }
 
     /// Append one entry to the store's request log. It commits with the store's other writes.
@@ -366,6 +422,7 @@ impl RecordStore {
     /// The store's request log, oldest first: the domain's activity trail, whose entries hold the
     /// events each run announced.
     pub fn log(&self) -> Vec<Value> {
+        self.read_trail();
         map(&self.data).get("log").map(|l| l.list().to_vec()).unwrap_or_default()
     }
 
@@ -373,6 +430,7 @@ impl RecordStore {
     /// partition; `deliveries`, one per attempt; `parked`, each with the events it holds; and `retry`,
     /// the events an operator released, by workflow, in order. A component never reaches it.
     pub fn listener(&self) -> Map {
+        self.reads.borrow_mut().parts.insert("listener".into());
         map(&self.data).get("listener").map(map).unwrap_or_default()
     }
 
@@ -414,24 +472,28 @@ impl RecordStore {
 
     /// The lifecycle state a record's envelope holds, or none for a record the store lacks.
     pub fn state_of(&self, kind: &str, id: &str) -> Option<String> {
+        self.reads.borrow_mut().records.insert((kind.into(), id.into()));
         map(&self.data).get("envelopes").and_then(|e| e.at(&[kind, id, "state"])).and_then(Value::as_str).map(String::from)
     }
 
     /// Each record of type `kind` with the lifecycle state its envelope holds, in identifier order.
     pub fn states(&self, kind: &str) -> Vec<(String, String)> {
+        self.reads.borrow_mut().types.insert(kind.into());
         let table = map(&self.data).get("envelopes").and_then(|e| e.get(kind)).map(map).unwrap_or_default();
         table.0.iter().map(|(id, e)| (id.clone(), e.str_at(&["state"]).unwrap_or("").to_string())).collect()
     }
 
     /// The record of type `kind` with identifier `id`, as the store holds it now.
     pub fn get(&self, kind: &str, id: &str) -> Option<Value> {
-        self.table(kind).get(id).cloned()
+        self.reads.borrow_mut().records.insert((kind.into(), id.into()));
+        self.table_raw(kind).get(id).cloned()
     }
 
     /// The identifier of the one record of type `kind` whose `field` holds `value`. An error when
     /// more than one does, since the field must then be unique.
     pub fn find(&self, kind: &str, field: &str, value: &str) -> Result<Option<String>, String> {
-        let hits: Vec<String> = self.table(kind).0.into_iter()
+        self.reads.borrow_mut().values.insert((kind.into(), field.into(), value.into(), false));
+        let hits: Vec<String> = self.table_raw(kind).0.into_iter()
             .filter(|(_, r)| r.as_map().and_then(|m| m.get(field)).and_then(Value::as_str) == Some(value))
             .map(|(id, _)| id).collect();
         match hits.len() {
@@ -442,7 +504,13 @@ impl RecordStore {
         }
     }
 
+    /// Every record of type `kind`: a read of the whole type.
     fn table(&self, kind: &str) -> Map {
+        self.reads.borrow_mut().types.insert(kind.into());
+        self.table_raw(kind)
+    }
+
+    fn table_raw(&self, kind: &str) -> Map {
         map(map(&self.data).get("records").unwrap_or(&Value::Map(Map::default())))
             .get(kind)
             .map(map)
@@ -464,6 +532,7 @@ impl RecordStore {
 
     /// Take the next value of the store's counter for `kind`.
     fn count(&mut self, kind: &str) -> i64 {
+        self.reads.borrow_mut().keys.insert(("next".into(), kind.into()));
         let mut data = map(&self.data);
         let mut next = map(data.get("next").unwrap_or(&Value::Map(Map::default())));
         let n = match next.get(kind) {
@@ -481,7 +550,11 @@ impl RecordStore {
         let cmd = cmd.as_map().ok_or("the command is not a mapping")?;
         let op = text(cmd, "op")?;
         let kind = text(cmd, "type")?.to_string();
-        let mut table = self.table(&kind);
+        // a command reaches one record, and a list the whole type
+        let mut table = if op == "list" { self.table(&kind) } else { self.table_raw(&kind) };
+        if let Some(id) = cmd.get("id").and_then(Value::as_str) {
+            self.reads.borrow_mut().records.insert((kind.clone(), id.into()));
+        }
         match op {
             "create" => {
                 let record = cmd.get("record").filter(|r| r.as_map().is_some()).ok_or("create needs a `record` mapping")?.clone();
@@ -489,6 +562,7 @@ impl RecordStore {
                     Some(v) => v.as_str().ok_or("`id` is not text")?.to_string(),
                     None => self.assign(&kind),
                 };
+                self.reads.borrow_mut().records.insert((kind.clone(), id.clone()));
                 if table.contains(&id) {
                     return Ok(reply("exists", vec![("id", Value::Str(id))]));
                 }
@@ -634,6 +708,9 @@ impl Scope {
             Some((kind, field)) => store.find(kind, field, caller)?,
             None => None,
         };
+        let mut store = store;
+        let declared = types.clone();
+        store.rules = Some(std::rc::Rc::new(move |data: &Value| check_rules(&declared, data)));
         Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant, returned: 0, repeat: 1, stretch: 1 })
     }
 
@@ -660,7 +737,8 @@ impl Scope {
         if want.is_empty() {
             return None;
         }
-        self.store.table(kind).0.iter()
+        self.store.reads.borrow_mut().values.insert((kind.into(), field.into(), want.clone(), true));
+        self.store.table_raw(kind).0.iter()
             .find(|(id, r)| Some(id.as_str()) != except && map(r).get(field).and_then(Value::as_str).is_some_and(|v| v.trim().to_lowercase() == want))
             .map(|(id, _)| id.clone())
     }
@@ -670,85 +748,7 @@ impl Scope {
     /// share an identity, each link joins two records that exist, and each link keeps its
     /// cardinality. The message names no value, since a value may be content.
     pub fn check(&self) -> Result<(), String> {
-        let mut kinds: Vec<&String> = self.types.keys().collect();
-        kinds.sort();
-        for kind in kinds {
-            let t = &self.types[kind];
-            let mut seen = std::collections::HashSet::new();
-            for (id, record) in self.store.table(kind).0 {
-                if let Some(f) = t.required.iter().find(|f| record.get(f).is_none_or(|v| v.as_str() == Some(""))) {
-                    return Err(format!("`{kind}` {id} holds no `{f}`, which it requires"));
-                }
-                // each value is of its field's declared type (H1)
-                for (f, ty) in &t.kinds {
-                    let fits = match (ty.as_str(), record.get(f)) {
-                        (_, None) => true,
-                        ("yes_no", Some(v)) => matches!(v, Value::Bool(_)),
-                        ("text" | "identifier" | "reference", Some(v)) => matches!(v, Value::Str(_)),
-                        ("whole_number", Some(v)) => matches!(v, Value::Int(_)),
-                        _ => true,
-                    };
-                    if !fits {
-                        return Err(format!("`{kind}` {id} holds a `{f}` that is not {ty}"));
-                    }
-                }
-                // the fields of one reservation hold no value another record holds in any of them (H3)
-                let mut mine = std::collections::HashSet::new();
-                for f in &t.reserves {
-                    if let Some(v) = record.str_at(&[f.as_str()]).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
-                        if mine.insert(v.clone()) && !seen.insert(("reservation".to_string(), String::new(), v)) {
-                            return Err(format!("two `{kind}` records share one value across {}, which share one reservation", t.reserves.join(", ")));
-                        }
-                    }
-                }
-                if let Some((a, b)) = &t.ends {
-                    for end in [a, b] {
-                        if record.str_at(&[end.as_str()]).is_none_or(|e| self.store.get(end, e).is_none()) {
-                            return Err(format!("the `{kind}` link {id} names a `{end}` that does not exist"));
-                        }
-                    }
-                    // one to many: each record at the `to` end has one link; one to one: so does each
-                    // record at the `from` end
-                    let single: &[&String] = match t.cardinality.as_deref() {
-                        Some("one_to_one") => &[a, b],
-                        Some("one_to_many") => &[b],
-                        _ => &[],
-                    };
-                    for end in single {
-                        if !seen.insert((format!("link end {end}"), String::new(), record.str_at(&[end.as_str()]).unwrap_or("").to_string())) {
-                            return Err(format!("a `{end}` holds two `{kind}` links, and the link is {}", t.cardinality.as_deref().unwrap_or("")));
-                        }
-                    }
-                }
-                if !t.identity.is_empty() {
-                    let owner = t.owner.as_ref().and_then(|o| record.str_at(&[o.as_str()])).unwrap_or("").to_string();
-                    let key: Vec<String> = t.identity.iter().map(|f| same(&as_text(record.get(f)), t.loose)).collect();
-                    if !seen.insert(("identity".to_string(), owner, key.join("\u{0}"))) {
-                        return Err(format!("two `{kind}` records share one identity, {}{}", t.identity.join(", "),
-                                           if t.loose { ", ignoring case and repeated spaces" } else { "" }));
-                    }
-                }
-                for (field, within) in &t.unique {
-                    let owner = match (within.as_str(), &t.owner) {
-                        ("owner", Some(o)) => record.str_at(&[o.as_str()]).unwrap_or("").to_string(),
-                        _ => String::new(),
-                    };
-                    if let Some(v) = record.get(field) {
-                        // text compares as a state workflow compares it: ignoring letter case and the
-                        // spaces at either end; an empty text holds no value
-                        let value = match v {
-                            Value::Str(t) if t.trim().is_empty() => continue,
-                            Value::Str(t) => t.trim().to_lowercase(),
-                            _ => String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned(),
-                        };
-                        if !seen.insert((field.clone(), owner, value)) {
-                            return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
+        check_rules(&self.types, &self.store.data)
     }
 
     /// True when the caller may reach the record of type `kind` and identifier `id`.
@@ -789,6 +789,7 @@ impl Scope {
     fn scoped(&mut self, cmd: &Map) -> Result<Value, String> {
         let op = text(cmd, "op")?.to_string();
         if op == "log" {
+            self.store.read_trail();
             let log = map(&self.store.data).get("log").map(Value::list).unwrap_or(&[]).to_vec();
             let own = log.into_iter().rev().filter(|e| e.str_at(&["account"]).is_some() && e.str_at(&["account"]) == self.account_id.as_deref()).collect();
             return Ok(reply("listed", vec![("records", Value::List(self.repeated(own)))]));
@@ -935,6 +936,249 @@ impl Records for RecordStore {
         let out = self.command(&cmd)?;
         canonical_value(&out).map_err(|e| e.0)
     }
+}
+
+/// Every record of type `kind` in a store's data.
+fn table_in(data: &Value, kind: &str) -> Map {
+    map(map(data).get("records").unwrap_or(&Value::Map(Map::default()))).get(kind).map(map).unwrap_or_default()
+}
+
+/// Check a whole store against the declared rules: each record holds its required fields, each
+/// unique field is unique within its owner or the service, no two records share an identity, each
+/// link joins two records that exist, and each link keeps its cardinality. The message names no
+/// value, since a value may be content.
+fn check_rules(types: &HashMap<String, RecordType>, data: &Value) -> Result<(), String> {
+    let mut kinds: Vec<&String> = types.keys().collect();
+    kinds.sort();
+    for kind in kinds {
+        let t = &types[kind];
+        let mut seen = std::collections::HashSet::new();
+        for (id, record) in table_in(data, kind).0 {
+            if let Some(f) = t.required.iter().find(|f| record.get(f).is_none_or(|v| v.as_str() == Some(""))) {
+                return Err(format!("`{kind}` {id} holds no `{f}`, which it requires"));
+            }
+            // each value is of its field's declared type (H1)
+            for (f, ty) in &t.kinds {
+                let fits = match (ty.as_str(), record.get(f)) {
+                    (_, None) => true,
+                    ("yes_no", Some(v)) => matches!(v, Value::Bool(_)),
+                    ("text" | "identifier" | "reference", Some(v)) => matches!(v, Value::Str(_)),
+                    ("whole_number", Some(v)) => matches!(v, Value::Int(_)),
+                    _ => true,
+                };
+                if !fits {
+                    return Err(format!("`{kind}` {id} holds a `{f}` that is not {ty}"));
+                }
+            }
+            // the fields of one reservation hold no value another record holds in any of them (H3)
+            let mut mine = std::collections::HashSet::new();
+            for f in &t.reserves {
+                if let Some(v) = record.str_at(&[f.as_str()]).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
+                    if mine.insert(v.clone()) && !seen.insert(("reservation".to_string(), String::new(), v)) {
+                        return Err(format!("two `{kind}` records share one value across {}, which share one reservation", t.reserves.join(", ")));
+                    }
+                }
+            }
+            if let Some((a, b)) = &t.ends {
+                for end in [a, b] {
+                    if record.str_at(&[end.as_str()]).is_none_or(|e| table_in(data, end).get(e).is_none()) {
+                        return Err(format!("the `{kind}` link {id} names a `{end}` that does not exist"));
+                    }
+                }
+                // one to many: each record at the `to` end has one link; one to one: so does each
+                // record at the `from` end
+                let single: &[&String] = match t.cardinality.as_deref() {
+                    Some("one_to_one") => &[a, b],
+                    Some("one_to_many") => &[b],
+                    _ => &[],
+                };
+                for end in single {
+                    if !seen.insert((format!("link end {end}"), String::new(), record.str_at(&[end.as_str()]).unwrap_or("").to_string())) {
+                        return Err(format!("a `{end}` holds two `{kind}` links, and the link is {}", t.cardinality.as_deref().unwrap_or("")));
+                    }
+                }
+            }
+            if !t.identity.is_empty() {
+                let owner = t.owner.as_ref().and_then(|o| record.str_at(&[o.as_str()])).unwrap_or("").to_string();
+                let key: Vec<String> = t.identity.iter().map(|f| same(&as_text(record.get(f)), t.loose)).collect();
+                if !seen.insert(("identity".to_string(), owner, key.join("\u{0}"))) {
+                    return Err(format!("two `{kind}` records share one identity, {}{}", t.identity.join(", "),
+                                       if t.loose { ", ignoring case and repeated spaces" } else { "" }));
+                }
+            }
+            for (field, within) in &t.unique {
+                let owner = match (within.as_str(), &t.owner) {
+                    ("owner", Some(o)) => record.str_at(&[o.as_str()]).unwrap_or("").to_string(),
+                    _ => String::new(),
+                };
+                if let Some(v) = record.get(field) {
+                    // text compares as a state workflow compares it: ignoring letter case and the
+                    // spaces at either end; an empty text holds no value
+                    let value = match v {
+                        Value::Str(t) if t.trim().is_empty() => continue,
+                        Value::Str(t) => t.trim().to_lowercase(),
+                        _ => String::from_utf8_lossy(&canonical_value(v).map_err(|e| e.0)?).into_owned(),
+                    };
+                    if !seen.insert((field.clone(), owner, value)) {
+                        return Err(format!("two `{kind}` records share one `{field}`, which must be unique within the {within}"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The parts whose entries merge one by one: two runs that touch other entries both commit.
+const KEYED: [&str; 2] = ["next", "requests"];
+
+/// `mine`, a run's store, placed on `current`, the store another run committed since `opened`. None
+/// when something the run read or changed has moved (design 3b §7.1):
+///
+/// - a record it read or changed, or any record of a type it read whole;
+/// - an entry of a keyed part it read or changed: a counter, or a request identity's binding;
+/// - the trail, when it read it, or any other part it read or changed.
+///
+/// Otherwise its changed records and entries replace the current ones, its new trail entries follow
+/// the current trail, and the parts it changed replace the current ones. `owed` names the execution
+/// record of the store's last commit, so the run's own replaces it.
+fn merge(opened: &Value, mine: &Value, current: &Value, reads: &Reads) -> Option<Value> {
+    let part = |v: &Value, k: &str| map(v).get(k).cloned();
+    let at = |v: &Value, p: &str, t: &str, id: &str| v.at(&[p, t, id]).cloned();
+    let kinds = |v: &Value, p: &str| map(&part(v, p).unwrap_or(Value::Map(Map::default()))).0.into_iter().map(|(k, _)| k).collect::<BTreeSet<_>>();
+    // the records it changed, by type and identifier
+    let mut changed = BTreeSet::new();
+    for p in ["records", "envelopes"] {
+        for t in kinds(opened, p).union(&kinds(mine, p)) {
+            let ids = |v: &Value| map(&v.at(&[p, t.as_str()]).cloned().unwrap_or(Value::Map(Map::default()))).0.into_iter().map(|(k, _)| k).collect::<BTreeSet<_>>();
+            for id in ids(opened).union(&ids(mine)) {
+                if at(opened, p, t, id) != at(mine, p, t, id) {
+                    changed.insert((t.clone(), id.clone()));
+                }
+            }
+        }
+    }
+    for (t, id) in reads.records.iter().chain(changed.iter()) {
+        if ["records", "envelopes"].iter().any(|p| at(opened, p, t, id) != at(current, p, t, id)) {
+            return None;
+        }
+    }
+    let whole = |v: &Value, p: &str, t: &str| v.at(&[p, t]).cloned();
+    for t in &reads.types {
+        if ["records", "envelopes"].iter().any(|p| whole(opened, p, t) != whole(current, p, t)) {
+            return None;
+        }
+    }
+    if reads.every_type && ["records", "envelopes"].iter().any(|p| part(opened, p) != part(current, p)) {
+        return None;
+    }
+    // the records whose field holds a value it looked up, with their envelopes
+    for (t, f, v, loose) in &reads.values {
+        let holding = |store: &Value| -> Vec<(String, Value, Option<Value>)> {
+            table_in(store, t).0.into_iter().filter(|(_, r)| r.str_at(&[f.as_str()]).is_some_and(|x| if *loose { x.trim().to_lowercase() == *v } else { x == v }))
+                .map(|(id, r)| { let e = store.at(&["envelopes", t.as_str(), id.as_str()]).cloned(); (id, r, e) }).collect()
+        };
+        if format!("{:?}", holding(opened)) != format!("{:?}", holding(current)) {
+            return None;
+        }
+    }
+    // the keyed parts, entry by entry, unless the run read the part whole
+    let entry = |v: &Value, p: &str, k: &str| v.at(&[p, k]).cloned();
+    let mut keyed_changes = Vec::new();
+    for p in KEYED {
+        if reads.parts.contains(p) && part(opened, p) != part(current, p) {
+            return None;
+        }
+        let keys = |v: &Value| map(&part(v, p).unwrap_or(Value::Map(Map::default()))).0.into_iter().map(|(k, _)| k).collect::<BTreeSet<_>>();
+        let touched: BTreeSet<String> = keys(opened).union(&keys(mine)).filter(|k| entry(opened, p, k) != entry(mine, p, k)).cloned().collect();
+        let read: BTreeSet<String> = reads.keys.iter().filter(|(q, _)| q == p).map(|(_, k)| k.clone()).collect();
+        for k in touched.union(&read) {
+            if entry(opened, p, k) != entry(current, p, k) {
+                return None;
+            }
+        }
+        for k in touched {
+            keyed_changes.push((p, k));
+        }
+    }
+    // the trail, then every other part as a whole
+    if reads.parts.contains("log") && part(opened, "log") != part(current, "log") {
+        return None;
+    }
+    let tops: BTreeSet<String> = [opened, mine, current].iter().flat_map(|v| map(v).0.into_iter().map(|(k, _)| k)).collect();
+    let plain: Vec<String> = tops.into_iter().filter(|k| !["records", "envelopes", "log", "sequence", "owed"].contains(&k.as_str()) && !KEYED.contains(&k.as_str())).collect();
+    for p in &plain {
+        let moved = part(opened, p) != part(current, p);
+        if moved && (reads.parts.contains(p) || part(opened, p) != part(mine, p)) {
+            return None;
+        }
+    }
+    // nothing it depends on moved: its changes go on top of the current store
+    let mut out = map(current);
+    let set_in = |out: &mut Map, path: [&str; 3], v: Option<Value>| {
+        let mut top = map(out.get(path[0]).unwrap_or(&Value::Map(Map::default())));
+        let mut table = map(top.get(path[1]).unwrap_or(&Value::Map(Map::default())));
+        match v {
+            Some(v) => table.insert(path[2].into(), v),
+            None => table.0.retain(|(k, _)| k != path[2]),
+        }
+        table.0.sort_by(|x, y| x.0.cmp(&y.0));
+        top.insert(path[1].into(), Value::Map(table));
+        top.0.sort_by(|x, y| x.0.cmp(&y.0));
+        out.insert(path[0].into(), Value::Map(top));
+    };
+    for (t, id) in &changed {
+        for p in ["records", "envelopes"] {
+            if at(opened, p, t, id) != at(mine, p, t, id) {
+                set_in(&mut out, [p, t, id], at(mine, p, t, id));
+            }
+        }
+    }
+    // a type the run created keeps its table, even an empty one
+    for p in ["records", "envelopes"] {
+        for t in kinds(mine, p).difference(&kinds(current, p)) {
+            if whole(current, p, t).is_none() {
+                let mut top = map(out.get(p).unwrap_or(&Value::Map(Map::default())));
+                if top.get(t).is_none() {
+                    top.insert(t.clone(), Value::Map(Map::default()));
+                    top.0.sort_by(|x, y| x.0.cmp(&y.0));
+                    out.insert(p.into(), Value::Map(top));
+                }
+            }
+        }
+    }
+    for (p, k) in keyed_changes {
+        let mut entries = map(out.get(p).unwrap_or(&Value::Map(Map::default())));
+        match entry(mine, p, &k) {
+            Some(v) => entries.insert(k.clone(), v),
+            None => entries.0.retain(|(x, _)| x != &k),
+        }
+        entries.0.sort_by(|x, y| x.0.cmp(&y.0));
+        out.insert(p.into(), Value::Map(entries));
+    }
+    let trail = |v: &Value| part(v, "log").map(|l| l.list().to_vec()).unwrap_or_default();
+    let (before, after) = (trail(opened), trail(mine));
+    if after.len() > before.len() {
+        let mut all = trail(current);
+        all.extend(after[before.len()..].iter().cloned());
+        out.insert("log".into(), Value::List(all));
+    }
+    if part(opened, "owed") != part(mine, "owed") {
+        match part(mine, "owed") {
+            Some(v) => out.insert("owed".into(), v),
+            None => out.0.retain(|(k, _)| k != "owed"),
+        }
+    }
+    for p in &plain {
+        if part(opened, p) != part(mine, p) {
+            match part(mine, p) {
+                Some(v) => out.insert(p.clone(), v),
+                None => out.0.retain(|(k, _)| k != p),
+            }
+        }
+    }
+    out.0.sort_by(|x, y| x.0.cmp(&y.0));
+    Some(Value::Map(out))
 }
 
 /// Write the store's export, `records.json`: the canonical form of the store, which readers and
@@ -1118,6 +1362,11 @@ mod sql {
         let mut stmt = tx.prepare("SELECT name FROM pragma_database_list WHERE name LIKE 'sub_%' ORDER BY name").map_err(|e| err(db, e))?;
         let names = stmt.query_map([], |r| r.get(0)).map_err(|e| err(db, e))?.collect::<Result<Vec<String>, _>>().map_err(|e| err(db, e))?;
         Ok(names)
+    }
+
+    /// The store as the last commit left it, inside a commit's transaction.
+    pub fn current(tx: &Transaction, db: &Path) -> Result<Value, String> {
+        load(tx, db)
     }
 
     /// The store the rows hold, in the shape it was saved from.
