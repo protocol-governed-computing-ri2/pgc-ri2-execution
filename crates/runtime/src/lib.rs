@@ -271,6 +271,9 @@ pub struct Ran {
     pub response: Map,
     /// How many attempts the run took: more than one when a commit lost the revision check.
     pub attempts: usize,
+    /// The place whose database the run's commit wrote, and whose chain holds its execution record:
+    /// its workflow's subdomain, or [`records::DOMAIN`].
+    pub place: String,
     /// The run's effect key (D131), from its cause or request identity. A run that runs again after
     /// a stop gives each side effect the key it had, so the platform's door replays its receipt.
     pub effect_key: String,
@@ -1116,9 +1119,18 @@ fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
 /// serve. Every other request ends in a run, a refusal or a closure failure.
 #[allow(clippy::too_many_arguments)]
 /// The run's scope over the domain's records, for the caller.
-/// Where the platform keeps the head of a domain's chain of execution records (D52).
-pub fn chain_head(state: &Path, ns: &str) -> PathBuf {
-    state.join("platform").join("heads").join(format!("{ns}.head"))
+/// Where the platform keeps the head of a place's chain of execution records (D52): each subdomain
+/// that keeps records has a chain of its own, `<domain>.<subdomain>.head`, and the domain's own
+/// place keeps `<domain>.head`.
+pub fn chain_head(state: &Path, ns: &str, place: &str) -> PathBuf {
+    let name = if place == records::DOMAIN { format!("{ns}.head") } else { format!("{ns}.{place}.head") };
+    state.join("platform").join("heads").join(name)
+}
+
+/// The word of the subdomain a workflow belongs to, when it names one.
+pub fn workflow_word(snap: &Snapshot, workflow: &str) -> Option<String> {
+    let sd = snap.artifacts.get(workflow)?.str_at(&["declaration", "subdomain"])?;
+    snap.artifacts.get(sd)?.str_at(&["declaration", "subdomain"]).map(String::from)
 }
 
 fn open_scope(snap: &Snapshot, decl: Option<&Value>, state: &Path, workflow: &str, caller: &str) -> Result<records::Scope, String> {
@@ -1579,6 +1591,8 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str
     let ns = workflow.split("::").next().unwrap_or("");
     let mut store = records::RecordStore::open(path)?;
     store.secret = secret;
+    // the run reads and writes its own subdomain's trail, bindings, listener part and `owed`
+    store.focus(workflow_word(snap, workflow).as_deref());
     let account = match decl.and_then(|d| command_grant(d).and_then(|c| c.at(&["authorization", "account"]))) {
         Some(a) => {
             let (object, _) = snap.object_type(a.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
@@ -1772,7 +1786,8 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     let mut sc = scope.borrow_mut();
     // the run's identity: its interaction, the snapshot, and the store's committed sequence. A
     // replay of the same history gives the same identities; no clock enters them (H10)
-    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("sequence", Value::Int(sc.store.sequence())),
+    ran.place = sc.store.place();
+    let run_id = digest(&canonical_value(&map(vec![("interaction", s(&ran.interaction_digest)), ("place", s(&ran.place)), ("sequence", Value::Int(sc.store.sequence())),
         ("snapshot", s(&snap.identity))])).map_err(|r| r.0)?);
     // a faulty component may break a declared rule that no single command shows; the store commits
     // only when the whole store keeps every rule
@@ -2148,7 +2163,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
-        effect_key, run: None, principal: None, role: None, attempts: 1 };
+        effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into() };
     // an input found by a field holds the identity of the one record whose field holds the value
     // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
     // keeps the value as sent: the digests and the captured inputs above read it before this
@@ -2661,7 +2676,7 @@ pub(crate) fn serve_with(snap: &Snapshot, host: &Host, places_at: &Places, evide
     let ran = ran?;
     let determinative = determinative(snap, &ran, caller, cause)?;
     let ns = match ran.workflow.split("::").next() { Some(n) if !n.is_empty() => n.to_string(), _ => public.split('.').next().unwrap_or("").to_string() };
-    let id = publish(&places_at.data, evidence, &ns, determinative, vec![
+    let id = publish(&places_at.data, evidence, &ns, &ran.place, determinative, vec![
         ("occurred_at", s(&now_ms())),
         ("duration", s(&format!("{}ms", started.elapsed().as_millis()))),
     ])?;
@@ -2727,12 +2742,12 @@ fn determinative(snap: &Snapshot, ran: &Ran, caller: &str, cause: Option<&Cause>
         .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect()))
 }
 
-/// Write one execution record into `evidence`, after the domain's chain head, and make it the head
+/// Write one execution record into `evidence`, after its place's chain head, and make it the head
 /// (D52). `observed` holds the record's observational readings beyond the fixed ones.
-fn publish(state: &Path, evidence: &Path, ns: &str, determinative: Value, observed: Vec<(&str, Value)>) -> Result<String, String> {
+fn publish(state: &Path, evidence: &Path, ns: &str, place: &str, determinative: Value, observed: Vec<(&str, Value)>) -> Result<String, String> {
     // each execution record names the domain's record before it, so a removed record shows (D52).
     // The platform keeps the head of the chain beside the secrets, apart from the domain's places
-    let head = chain_head(state, ns);
+    let head = chain_head(state, ns, place);
     // the domain's first record names none, and leaves the field out: a word such as `none` could be
     // a request's own value, which no record may hold
     let previous = std::fs::read_to_string(&head).map(|t| t.trim().to_string()).ok();
@@ -2751,17 +2766,17 @@ fn publish(state: &Path, evidence: &Path, ns: &str, determinative: Value, observ
     let part = evidence.join(format!(".{id}.{}.part", std::process::id()));
     std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&part, evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
-    // the record is written, so it becomes the head of the domain's chain (D52)
+    // the record is written, so it becomes the head of its place's chain (D52)
     std::fs::create_dir_all(head.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&head, &id).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
-/// Publish each execution record a domain's last commit owes and its chain does not hold, and give
-/// their identities (SF-19). The commit of every run that writes carries its record's determinative
-/// part as the store's `owed` part. A process that stops after the commit leaves the record
-/// unpublished, so each start publishes it, marked `restored`, before any run. The chain holds the
-/// record when a walk back from its head meets the run's identity before any other run's.
+/// Publish each execution record a database's last commit owes and its place's chain does not
+/// hold, and give their identities (SF-19). The commit of every run that writes carries its record's
+/// determinative part as its place's `owed` part. A process that stops after the commit leaves the
+/// record unpublished, so each start publishes it, marked `restored`, before any run. The chain holds
+/// the record when a walk back from its head meets the run's identity before any other run's.
 pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
     let mut done = Vec::new();
     for ns in namespaces_with_records(snap) {
@@ -2769,20 +2784,21 @@ pub fn restore(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<Str
         if !path.exists() {
             continue;
         }
-        let owed = records::RecordStore::open(path)?.part("owed");
-        for (run, det) in owed.0.iter() {
-            if !chain_holds(state, evidence, &ns, run) {
-                done.push(publish(state, evidence, &ns, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
+        for (place, owed) in records::RecordStore::open(path)?.owed() {
+            for (run, det) in owed.0.iter() {
+                if !chain_holds(state, evidence, &ns, &place, run) {
+                    done.push(publish(state, evidence, &ns, &place, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
+                }
             }
         }
     }
     Ok(done)
 }
 
-/// Whether the domain's chain of execution records holds the record of `run`: walking back from the
+/// Whether the place's chain of execution records holds the record of `run`: walking back from the
 /// head, a record that names `run` comes before any record that names another run.
-fn chain_holds(state: &Path, evidence: &Path, ns: &str, run: &str) -> bool {
-    let mut at = std::fs::read_to_string(chain_head(state, ns)).map(|t| t.trim().to_string()).ok();
+fn chain_holds(state: &Path, evidence: &Path, ns: &str, place: &str, run: &str) -> bool {
+    let mut at = std::fs::read_to_string(chain_head(state, ns, place)).map(|t| t.trim().to_string()).ok();
     while let Some(id) = at {
         let Ok(bytes) = std::fs::read(evidence.join(format!("{id}.json"))) else { return false };
         let Ok(record) = from_canonical(&bytes) else { return false };
@@ -2830,15 +2846,15 @@ mod tests {
         let state = std::env::temp_dir().join(format!("pgc-ri2-owed-{}", std::process::id()));
         let evidence = state.join("evidence");
         let det = |run: Option<&str>| map(vec![("record_type", s("execution"))].into_iter().chain(run.map(|r| ("run", s(r)))).collect());
-        assert!(!chain_holds(&state, &evidence, "d", "r1"), "an empty chain holds nothing");
-        publish(&state, &evidence, "d", det(Some("r1")), vec![]).unwrap();
-        assert!(chain_holds(&state, &evidence, "d", "r1"));
-        publish(&state, &evidence, "d", det(None), vec![]).unwrap();
-        assert!(chain_holds(&state, &evidence, "d", "r1"), "a read after the run leaves the run's record found");
-        assert!(!chain_holds(&state, &evidence, "d", "r2"), "a run the chain never recorded is owed");
-        publish(&state, &evidence, "d", det(Some("r2")), vec![]).unwrap();
-        assert!(chain_holds(&state, &evidence, "d", "r2"));
-        assert!(!chain_holds(&state, &evidence, "d", "r1"), "a later run comes first");
+        assert!(!chain_holds(&state, &evidence, "d", records::DOMAIN, "r1"), "an empty chain holds nothing");
+        publish(&state, &evidence, "d", records::DOMAIN, det(Some("r1")), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", records::DOMAIN, "r1"));
+        publish(&state, &evidence, "d", records::DOMAIN, det(None), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", records::DOMAIN, "r1"), "a read after the run leaves the run's record found");
+        assert!(!chain_holds(&state, &evidence, "d", records::DOMAIN, "r2"), "a run the chain never recorded is owed");
+        publish(&state, &evidence, "d", records::DOMAIN, det(Some("r2")), vec![]).unwrap();
+        assert!(chain_holds(&state, &evidence, "d", records::DOMAIN, "r2"));
+        assert!(!chain_holds(&state, &evidence, "d", records::DOMAIN, "r1"), "a later run comes first");
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -3417,28 +3433,29 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1 }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into() }
     }
 
     #[test]
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
-        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" }];
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" }];
         let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
             .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
         let path = std::env::temp_dir().join(format!("pgc-ri2-listener-{}", std::process::id())).join("domain.db");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
         let mut store = records::RecordStore::open(path.clone()).unwrap();
-        let next = |store: &records::RecordStore| next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d);
+        let trails = vec![(records::DOMAIN.to_string(), log.clone())];
+        let next = |store: &records::RecordStore| next_delivery(&snap, &ls, &trails, &|_| store.listener(), 1, 1).unwrap().map(|(_, _, d)| d);
 
         // e1 stops on its only attempt, so it parks and the cursor moves past it
         let d = next(&store).unwrap();
-        assert_eq!((d.event_id.as_str(), d.cursor_to, d.attempt), ("e1", Some(1), 1));
+        assert_eq!((d.event_id.as_str(), d.cursor_to.clone(), d.attempt), ("e1", Some((records::DOMAIN.to_string(), 1)), 1));
         settle_delivery(&mut store, &d, &ran_that(true), "r1");
         // e2 is about the same record, so it waits; e3 flows on, and its delivery records e2's hold
         let d = next(&store).unwrap();
-        assert_eq!((d.event_id.as_str(), d.cursor_to), ("e3", Some(3)));
+        assert_eq!((d.event_id.as_str(), d.cursor_to.clone()), ("e3", Some((records::DOMAIN.to_string(), 3))));
         assert_eq!(d.held, vec![("1".to_string(), "e2".to_string())]);
         settle_delivery(&mut store, &d, &ran_that(false), "r3");
         assert!(next(&store).is_none(), "the listener owes nothing while e1 is parked");
@@ -3454,10 +3471,10 @@ mod tests {
         part.insert("retry".into(), Value::Map(retry));
         store.set_listener(part);
         let d = next(&store).unwrap();
-        assert_eq!((d.event_id.as_str(), d.cursor_to, d.attempt), ("e1", None, 2));
+        assert_eq!((d.event_id.as_str(), d.cursor_to.clone(), d.attempt), ("e1", None, 2));
         settle_delivery(&mut store, &d, &ran_that(false), "r1b");
         let d = next(&store).unwrap();
-        assert_eq!((d.event_id.as_str(), d.cursor_to), ("e2", None));
+        assert_eq!((d.event_id.as_str(), d.cursor_to.clone()), ("e2", None));
         settle_delivery(&mut store, &d, &ran_that(false), "r2");
         assert!(next(&store).is_none(), "every event is settled");
         let outcomes: Vec<String> = list_of(&store.listener(), "deliveries").iter().map(|d| format!("{}:{}", d.str_at(&["event_id"]).unwrap(), d.str_at(&["outcome"]).unwrap())).collect();
@@ -3507,7 +3524,7 @@ mod tests {
     #[test]
     fn a_join_takes_its_event_only_in_a_listed_state() {
         let snap = snap_with_thing();
-        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: false, kind: "event",
+        let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), deadline: false, kind: "event",
             path: map(vec![("event", s("d::DBEV_CHANGED")), ("when", map(vec![("carried", s("thing")),
                 ("in", Value::List(states.iter().map(|x| s(x)).collect()))]))]) };
         let (path, mut store) = store_with("join", "paid", "2026-12-11T09:00:00.000Z");
@@ -3517,9 +3534,9 @@ mod tests {
         assert!(!takes(&snap, &store, &log, &join(&["paid"]), &event_about("e1", "2")).unwrap(), "a record the store lacks stands in no state");
 
         let ls = vec![join(&["ready"])];
-        let d = next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().map(|(_, _, d)| d).unwrap();
+        let d = next_delivery(&snap, &ls, &[(records::DOMAIN.to_string(), log.clone())], &|_| store.listener(), 1, 1).unwrap().map(|(_, _, d)| d).unwrap();
         settle(&mut store, &d, "not_taken", "");
-        assert!(next_delivery(&snap, &ls, &log, &store.listener(), 1, 1).unwrap().is_none(), "a delivery not taken is settled");
+        assert!(next_delivery(&snap, &ls, &[(records::DOMAIN.to_string(), log.clone())], &|_| store.listener(), 1, 1).unwrap().is_none(), "a delivery not taken is settled");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
@@ -3528,7 +3545,7 @@ mod tests {
     #[test]
     fn a_deadline_takes_its_time_event_only_while_the_record_waits() {
         let snap = snap_with_thing();
-        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), public: "d.act".into(), deadline: true, kind: "deadline",
+        let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), deadline: true, kind: "deadline",
             path: map(vec![("record", s("d::DPOT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
         let at = "2026-12-11T09:00:00.000Z";
         let ev = time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap();
@@ -3537,8 +3554,8 @@ mod tests {
         let log = vec![map(vec![("at", s(at)), ("time_event", ev.clone())])];
         let (path, store) = store_with("deadline", "placed", at);
         let own = store.log();
-        assert!(next_delivery(&snap, &[deadline(30)], &log, &store.listener(), 1, 1).unwrap().is_none(), "another deadline's seconds");
-        assert!(next_delivery(&snap, &[deadline(60)], &log, &store.listener(), 1, 1).unwrap().is_some());
+        assert!(next_delivery(&snap, &[deadline(30)], &[(records::DOMAIN.to_string(), log.clone())], &|_| store.listener(), 1, 1).unwrap().is_none(), "another deadline's seconds");
+        assert!(next_delivery(&snap, &[deadline(60)], &[(records::DOMAIN.to_string(), log.clone())], &|_| store.listener(), 1, 1).unwrap().is_some());
         assert!(takes(&snap, &store, &own, &deadline(60), &ev).unwrap());
         // the record moved on, or left the state and came back later: the deadline changes nothing
         let (moved_at, moved) = store_with("deadline-moved", "paid", at);

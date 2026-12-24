@@ -242,7 +242,7 @@ fn report(store: &Path, domain: &str, story: &Value, snapshot: &str, rows: &[Str
                 held.push(format!("| `{kind}` | {n} |"));
             }
         }
-        held.push(format!("| request log entries | {} |", v.get("log").map(Value::list).map(|l| l.len()).unwrap_or(0)));
+        held.push(format!("| request log entries | {} |", opened.request_log().len()));
     }
     let text = format!("# Scenario report · `{domain}`
 

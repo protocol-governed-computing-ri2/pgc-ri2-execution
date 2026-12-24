@@ -346,8 +346,7 @@ fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
 fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
     match RecordStore::open(state.join(domain).join("domain.db")) {
         Ok(store) => {
-            let v = store.whole().clone();
-            let log = v.get("log").map(Value::list).unwrap_or(&[]).to_vec();
+            let log = store.request_log();
             // a carried field is the one value an entry may hold, since its event declares it and a
             // ledger law keeps personal data out of it (design 3c §4); the text leaves it out
             let bare: Vec<Value> = log.iter().map(without_carried_fields).collect();

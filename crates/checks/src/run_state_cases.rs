@@ -11,8 +11,9 @@
 //!   other; `count`, how many records the response gives; `ids_in_order: true`, when those records are
 //!   identifiers 1, 2, 3 and on; and `revision`, the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
-//!   beside the store, and take it away, so a write there fails. A database, which a folder would
-//!   replace, turns read-only instead, so a run still reads it and its commit fails;
+//!   beside the store, and take it away, so a write there fails. A database, such as a subdomain's
+//!   `<subdomain>.db`, which a folder would replace, turns read-only instead, so a run still reads it
+//!   and its commit fails;
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
@@ -263,7 +264,9 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
             }
         }
     }
-    let last = store.log().last().cloned().unwrap_or(Value::Map(Map::default()));
+    // the last run's entry is the newest of the domain's request log
+    let entries = store.request_log();
+    let last = entries.last().cloned().unwrap_or(Value::Map(Map::default()));
     let announced = last.get("announced").map(Value::list).unwrap_or(&[]).to_vec();
     if let Some(Value::Int(want)) = expect.get("last_announced") {
         if announced.len() as i64 != *want {
@@ -279,7 +282,7 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
             wrong.push(format!("the last run's events carry {fields:?}, and expect {want:?}"));
         }
     }
-    let events: Vec<String> = store.log().iter().flat_map(|e| e.get("announced").map(Value::list).unwrap_or(&[]).to_vec())
+    let events: Vec<String> = entries.iter().flat_map(|e| e.get("announced").map(Value::list).unwrap_or(&[]).to_vec())
         .filter_map(|a| a.str_at(&["event_id"]).map(String::from)).collect();
     let _ = std::fs::remove_dir_all(&cx.data);
     Ok((wrong, events))
