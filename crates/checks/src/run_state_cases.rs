@@ -3,13 +3,16 @@
 //!
 //! A case lists `steps`, then what it `expect`s of the store. A step is one of:
 //! - `{"ready": "<outcome>"}`: readiness runs, and each of its `CREATE_RECORD_TYPE` calls gives the outcome;
+//! - `{"assign": "<role>", "by": "<owner>", "principal": "<person>"}`: the owner gives a person a role;
 //! - a request: its `caller`, `operation`, `request` and the outcome it must `expect`. It may name
-//!   `as`, to keep the identifier its run gives for later `@name`s; `request_id`, its request
-//!   identity; `replay: true`, when its run must return an earlier run's committed outcome; and
-//!   `unchanged: true`, when the store's records must stay as they were; `response`, the exact public
-//!   response; `refused_by`, the rule that must refuse the run; `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may show, so each record its response gives holds no
-//!   other; `count`, how many records the response gives; `ids_in_order: true`, when those records are
-//!   identifiers 1, 2, 3 and on; and `revision`, the revision its last state step gives;
+//!   `role`, the role its caller acts in; `as`, to keep the identifier its run gives for later
+//!   `@name`s; `request_id`, its request identity; `replay: true`, when its run must return an earlier
+//!   run's committed outcome; `unchanged: true`, when the store's records must stay as they were;
+//!   `response`, the exact public response; `refused_by`, the rule that must refuse the run;
+//!   `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may
+//!   show, so each record its response gives holds no other; `count`, how many records the response
+//!   gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
+//!   the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
 //!   beside the store, and take it away, so a write there fails. A database, such as a subdomain's
 //!   `<subdomain>.db`, which a folder would replace, turns read-only instead, so a run still reads it
@@ -28,8 +31,10 @@
 //! of named records; `revision`, the revisions their envelopes hold; `view`, the keys each view
 //! holds for each type; `last_announced`, how many events the last log entry announced; and
 //! `last_event_fields`, every field those events carry. A case that names `deterministic: true` runs
-//! twice from empty, and the identities of every event it announced must match.
+//! twice from empty, and the identities of every event it announced must match. Every case runs with
+//! the stand-in secret as its domain's secret, as run cases do.
 
+mod given;
 mod json;
 
 use pgc_ri2_host::Host;
@@ -89,7 +94,7 @@ fn serve(snap: &Snapshot, cx: &Ctx, step: &Value, ids: &HashMap<String, String>)
         _ => return Err("a step's request is not a mapping".into()),
     };
     let places = Places { data: cx.data.clone(), ask: None };
-    Ok(serve_identified(snap, &Host::default(), &places, &cx.evidence, public, caller, &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
+    Ok(serve_identified(snap, &Host::default(), &places, &cx.evidence, public, &given::acting(caller, step), &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
 }
 
 /// What a request step's run gave, against what the step expects.
@@ -166,6 +171,7 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
 fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<String>, Vec<String>), String> {
     let _ = std::fs::remove_dir_all(&cx.data);
     std::fs::create_dir_all(&cx.data).map_err(|e| e.to_string())?;
+    given::stand_in_secret(&cx.data, ns)?;
     let store_at = cx.data.join(ns).join("domain.db");
     let open = || RecordStore::open(store_at.clone());
     let mut ids = HashMap::new();
@@ -180,6 +186,10 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
                     wrong.push(format!("step {n}: readiness gives {outcome} for {space} {kind}, and expects {want}"));
                 }
             }
+            continue;
+        }
+        if step.str_at(&["assign"]).is_some() {
+            given::assign(snap, &cx.data, &cx.evidence, ns, step).map_err(|e| format!("step {n}: {e}"))?;
             continue;
         }
         if let Some(name) = step.str_at(&["block"]) {

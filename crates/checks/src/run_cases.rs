@@ -47,8 +47,10 @@
 //! observational part lists the file of each execution record, because those names hold the run's
 //! time. `tools/evidence/registry_to_derivation.py --runs` reads it for the verification measure.
 
+mod given;
 mod json;
 
+use given::stand_in_secret;
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
 use pgc_ri2_runtime::records::RecordStore;
@@ -332,14 +334,6 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
         Value::Map(m) => Value::Map(Map(m.0.iter().map(|(k, x)| (k.clone(), resolve(x, ids))).collect())),
         other => other.clone(),
     }
-}
-
-/// Give the domain the stand-in secret in a case's scratch state, so a keyed-hash side effect gives
-/// the hash its case states (C14). No running domain uses this secret.
-fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
-    let path = pgc_ri2_runtime::secret_path(state, domain);
-    std::fs::create_dir_all(path.parent().expect("the secret sits in the domain's folder")).map_err(|e| e.to_string())?;
-    std::fs::write(&path, pgc_ri2_host::STAND_IN_SECRET).map_err(|e| e.to_string())
 }
 
 /// The entries of a domain's request log.

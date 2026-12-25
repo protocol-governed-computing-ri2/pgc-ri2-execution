@@ -7,6 +7,9 @@
 //! runtime's own door, so it leaves its execution record in the evidence folder, and the scheduler
 //! then delivers the events the step's run announced.
 //!
+//! The owner assigns each role first. An `assign` step has the owner, `by`, give `principal` the role
+//! it names, before any request acts in it. A step's `role` names the role its caller acts in.
+//!
 //! A step that names `time` lets time pass instead: `+<seconds>` past the clock. The scheduler raises
 //! each time event due by then, and the listener delivers it. A step that names `delivers` lists the
 //! outcomes of the runs the scheduler started after it, in order, and the tool refuses any other.
@@ -24,6 +27,7 @@
 //! folder stay the truth, named by their digests. Delete the report any time; a replay writes it
 //! again.
 
+mod given;
 mod json;
 
 use pgc_ri2_host::Host;
@@ -118,6 +122,13 @@ fn go() -> Result<bool, String> {
             }
             continue;
         }
+        if let Some(role) = s.str_at(&["assign"]) {
+            let record = given::assign(&snap, &places.data, &evidence, domain, s).map_err(|e| format!("step {n}: {e}"))?;
+            let (by, principal) = (s.str_at(&["by"]).unwrap_or(""), s.str_at(&["principal"]).unwrap_or(""));
+            println!("step {n}: {by} gives {principal} the role {role}");
+            rows.push(format!("| {n} | {by} | (role) | assign {role} to {principal} | assigned | | {} |", record_link(&store, &evidence, &record)));
+            continue;
+        }
         let caller = s.str_at(&["caller"]).ok_or_else(|| format!("step {n} names no caller"))?;
         let public = s.str_at(&["operation"]).ok_or_else(|| format!("step {n} names no operation"))?;
         let want = s.str_at(&["expect"]).ok_or_else(|| format!("step {n} expects no outcome"))?;
@@ -125,13 +136,14 @@ fn go() -> Result<bool, String> {
             Value::Map(m) => m,
             _ => return Err(format!("step {n}: its request is not a mapping")),
         };
-        let ((ran, record), delivered) = serve_all(&snap, &Host::default(), &places, &evidence, public, caller, &request, fuel, &HashMap::new())?;
-        println!("step {n}: {public} by {caller}: {} ({}) · record {record}", ran.outcome, ran.result_class);
+        let ((ran, record), delivered) = serve_all(&snap, &Host::default(), &places, &evidence, public, &given::acting(caller, s), &request, fuel, &HashMap::new())?;
+        let who = given::shown(caller, s);
+        println!("step {n}: {public} by {who}: {} ({}) · record {record}", ran.outcome, ran.result_class);
         let sent: Vec<String> = request.0.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect();
-        rows.push(format!("| {n} | {} | `{public}` | {} | {}{}{} | {} | [{}…]({}) |", if caller.is_empty() { "(no name)" } else { caller },
+        rows.push(format!("| {n} | {} | `{public}` | {} | {}{}{} | {} | {} |", if who.is_empty() { "(no name)" } else { &who },
             cell(&sent.join(", ")), ran.outcome, ran.says.as_ref().map(|w| format!(": {}", cell(w))).unwrap_or_default(),
             if delivered.is_empty() { String::new() } else { format!("; {}", cell(&then(&delivered))) }, ran.result_class,
-            &record[..record.len().min(12)], link(&store, &evidence.join(format!("{record}.json")))));
+            record_link(&store, &evidence, &record)));
         if ran.outcome != want {
             println!("FAIL step {n} ends in {}, and expects {want}{}", ran.outcome,
                      ran.says.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
@@ -211,6 +223,11 @@ fn delivers_as_expected(n: usize, s: &Value, delivered: &[(Ran, String)], reache
     let verdict = format!("**Stopped at step {n}:** the scheduler's runs ended in [{}], and the scenario expects [{}].", got.join(", "), want.join(", "));
     report(store, domain, story, snapshot, rows, &[], &verdict)?;
     Ok(false)
+}
+
+/// A link from the report to an execution record.
+fn record_link(store: &Path, evidence: &Path, record: &str) -> String {
+    format!("[{}…]({})", &record[..record.len().min(12)], link(store, &evidence.join(format!("{record}.json"))))
 }
 
 /// Text fit for one table cell: no pipe, no new line.

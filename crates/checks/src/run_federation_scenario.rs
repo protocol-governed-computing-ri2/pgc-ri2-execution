@@ -27,10 +27,11 @@
 //! prints `<n> steps, <m> deliveries, every expectation met`, and exits 1 at the first expectation a
 //! step misses.
 
+mod given;
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{acting_as, activate, clock_ms, deliver, federated, manifest_of, person_at, raise_due, recover, relay, roles, serve_identified, Places, Snapshot};
+use pgc_ri2_runtime::{activate, clock_ms, deliver, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Places, Snapshot};
 use pgc_ri2_snapshot_format::{names, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -126,11 +127,8 @@ fn go() -> Result<bool, String> {
                 println!("refused: step {n} assigns a role in {domain}, and the manifest lists no member {domain}");
                 return Ok(false);
             };
-            let done = roles::assign(snap, &data, &evidence, &domain, &text(step, "by"), &text(step, "principal"), role)?;
-            if done.outcome == "refused" {
-                return Err(format!("step {n}: {domain} refused to assign {role}: {}", done.says));
-            }
-            rows.push(row([&n.to_string(), &text(step, "by"), &format!("assign {role} to {} in {domain}", text(step, "principal")), "assigned"], &done.record, &link));
+            let record = given::assign(snap, &data, &evidence, &domain, step).map_err(|e| format!("step {n}: {e}"))?;
+            rows.push(row([&n.to_string(), &text(step, "by"), &format!("assign {role} to {} in {domain}", text(step, "principal")), "assigned"], &record, &link));
             continue;
         }
         let operation = text(step, "operation");
@@ -154,16 +152,13 @@ fn go() -> Result<bool, String> {
             request.insert(k, Value::Str(given));
         }
         // a person who signed in reaches a member as the member knows them (D138)
-        let role = step.str_at(&["role"]);
-        let caller = match (step.str_at(&["signed_in"]), role) {
+        let caller = match (step.str_at(&["signed_in"]), step.str_at(&["role"])) {
             (Some(s), Some(_)) => s.to_string(),
             (Some(s), None) => person_at(snap, at, s),
             (None, _) => text(step, "caller"),
         };
-        let acting = match role { Some(r) => acting_as(&caller, r), None => caller.clone() };
-        let ((ran, record), _) = serve_identified(snap, &host, at, &evidence, &operation, &acting, &request, fuel, &HashMap::new(), None)?;
-        let who = step.str_at(&["signed_in"]).map(String::from).unwrap_or_else(|| text(step, "caller"));
-        let who = match role { Some(r) => format!("{who}, as {r}"), None => who };
+        let ((ran, record), _) = serve_identified(snap, &host, at, &evidence, &operation, &given::acting(&caller, step), &request, fuel, &HashMap::new(), None)?;
+        let who = given::shown(&step.str_at(&["signed_in"]).map(String::from).unwrap_or_else(|| text(step, "caller")), step);
         rows.push(row([&n.to_string(), &who, &format!("`{operation}`"), &ran.outcome], &record, &link));
         if ran.outcome != text(step, "expect") {
             println!("step {n}: {operation} gave {}, and the scenario expects {}", ran.outcome, text(step, "expect"));
