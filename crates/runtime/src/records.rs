@@ -1094,6 +1094,25 @@ pub struct RecordType {
     pub reserves: Vec<String>,
     /// Each field's declared type, so the store refuses a value of another type at commit (H1).
     pub kinds: Vec<(String, String)>,
+    /// For a unique field that names them, the lifecycle states in which a record holds its value. A
+    /// record in any other state has freed it. A field that names none holds its value in every state.
+    pub held_in: HashMap<String, Vec<String>>,
+}
+
+impl RecordType {
+    /// True when a record in `state` holds its value of `field`. A record the run has just created
+    /// has no state yet, and holds its values.
+    fn holds(&self, field: &str, state: Option<&str>) -> bool {
+        match (self.held_in.get(field), state) {
+            (Some(states), Some(at)) => states.iter().any(|s| s == at),
+            _ => true,
+        }
+    }
+}
+
+/// The lifecycle state a store's envelope gives a record.
+fn state_in<'a>(data: &'a Value, kind: &str, id: &str) -> Option<&'a str> {
+    data.at(&["envelopes", kind, id, "state"]).and_then(Value::as_str)
 }
 
 /// A field's value as text, so an identity may hold a whole number as well as text (D50).
@@ -1169,8 +1188,9 @@ impl Scope {
             return None;
         }
         self.store.reads.borrow_mut().values.insert((kind.into(), field.into(), want.clone(), true));
+        let t = self.types.get(kind);
         self.store.table_raw(kind).0.iter()
-            .find(|(id, r)| Some(id.as_str()) != except && map(r).get(field).and_then(Value::as_str).is_some_and(|v| v.trim().to_lowercase() == want))
+            .find(|(id, r)| Some(id.as_str()) != except && t.is_none_or(|t| t.holds(field, state_in(&self.store.data, kind, id))) && map(r).get(field).and_then(Value::as_str).is_some_and(|v| v.trim().to_lowercase() == want))
             .map(|(id, _)| id.clone())
     }
 
@@ -1403,7 +1423,8 @@ fn check_rules(types: &HashMap<String, RecordType>, data: &Value) -> Result<(), 
             }
             // the fields of one reservation hold no value another record holds in any of them (H3)
             let mut mine = std::collections::HashSet::new();
-            for f in &t.reserves {
+            let state = state_in(data, kind, &id);
+            for f in t.reserves.iter().filter(|f| t.holds(f, state)) {
                 if let Some(v) = record.str_at(&[f.as_str()]).map(|v| v.trim().to_lowercase()).filter(|v| !v.is_empty()) {
                     if mine.insert(v.clone()) && !seen.insert(("reservation".to_string(), String::new(), v)) {
                         return Err(format!("two `{kind}` records share one value across {}, which share one reservation", t.reserves.join(", ")));
@@ -1437,7 +1458,7 @@ fn check_rules(types: &HashMap<String, RecordType>, data: &Value) -> Result<(), 
                                        if t.loose { ", ignoring case and repeated spaces" } else { "" }));
                 }
             }
-            for (field, within) in &t.unique {
+            for (field, within) in t.unique.iter().filter(|(f, _)| t.holds(f, state)) {
                 let owner = match (within.as_str(), &t.owner) {
                     ("owner", Some(o)) => record.str_at(&[o.as_str()]).unwrap_or("").to_string(),
                     _ => String::new(),
@@ -1720,7 +1741,7 @@ mod sql {
                         let owner = owner_field.and_then(|f| r.str_at(&[f]));
                         tx.execute(&format!("INSERT INTO {s}.objects (part, type, id, value, owner) VALUES (?1, ?2, ?3, ?4, ?5)"), params![key, kind, id, text(r)?, owner]).map_err(e)?;
                         if key == "records" {
-                            index(tx, db, s, kind, id, r, &rules)?;
+                            index(tx, db, s, kind, id, r, &rules, super::state_in(part, kind, id))?;
                         }
                     }
                 }
@@ -1754,10 +1775,18 @@ mod sql {
     /// The index rows of one record: one per unique field it holds, within its owner or the service,
     /// and one per value its reservation fields hold. Their keys make the database refuse a commit
     /// in which two records share a value the rules keep unique.
-    fn index(tx: &Transaction, db: &Path, s: &str, kind: &str, id: &str, record: &Value, rules: &Value) -> Result<(), String> {
+    /// A record in a state that has freed a field's value gets no row for it.
+    #[allow(clippy::too_many_arguments)]
+    fn index(tx: &Transaction, db: &Path, s: &str, kind: &str, id: &str, record: &Value, rules: &Value, state: Option<&str>) -> Result<(), String> {
+        let frees = |field: &str| rules.get("unique").map(Value::list).unwrap_or(&[]).iter()
+            .filter(|u| u.str_at(&["field"]) == Some(field)).filter_map(|u| u.get("held_in"))
+            .any(|held| state.is_some_and(|at| !held.list().iter().any(|h| h.as_str() == Some(at))));
         let mut rows: Vec<(String, String, String)> = Vec::new();
         for u in rules.get("unique").map(Value::list).unwrap_or(&[]) {
             let (Some(field), Some(within)) = (u.str_at(&["field"]), u.str_at(&["within"])) else { continue };
+            if frees(field) {
+                continue;
+            }
             let Some(value) = record.get(field).map(compared).transpose()?.flatten() else { continue };
             let scope = match (within, rules.str_at(&["owner"])) {
                 ("owner", Some(o)) => record.str_at(&[o]).unwrap_or("").to_string(),
@@ -1766,7 +1795,7 @@ mod sql {
             rows.push((field.to_string(), scope, value));
         }
         let mut reserved = BTreeSet::new();
-        for f in rules.get("reserves").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+        for f in rules.get("reserves").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).filter(|f| !frees(f)) {
             if let Some(value) = record.get(f).map(compared).transpose()?.flatten() {
                 if reserved.insert(value.clone()) {
                     rows.push(("reservation".into(), String::new(), value));
@@ -2113,6 +2142,83 @@ mod tests {
         assert!(s.commit().unwrap_err().contains("share one `name`"));
         let mut reopened = RecordStore::open(path).unwrap();
         assert!(call(&mut reopened, r#"{"id":"2","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"not_found""#));
+    }
+
+    /// An order type whose `unit` is unique while the order is ordered or shipped, and an index that says so.
+    fn order_store(name: &str) -> (PathBuf, HashMap<String, RecordType>) {
+        let path = tmp(name);
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        let held = Value::List(vec![Value::Str("ordered".into()), Value::Str("shipped".into())]);
+        let unique = Value::Map(Map(vec![("field".into(), Value::Str("unit".into())), ("held_in".into(), held), ("within".into(), Value::Str("service".into()))]));
+        s.set_part("types", Map(vec![("order".into(), Value::Map(Map(vec![
+            ("indexes".into(), Value::Map(Map(vec![("unique".into(), Value::List(vec![unique]))]))),
+            ("subdomain".into(), Value::Str("shop".into())),
+        ])))]));
+        s.stamp("d::DBWF_READY", "r0", "snap", |_| None);
+        s.commit().unwrap();
+        let order = RecordType { fields: vec!["unit".into()], required: vec!["unit".into()], unique: vec![("unit".into(), "service".into())],
+            held_in: HashMap::from([("unit".to_string(), vec!["ordered".to_string(), "shipped".to_string()])]), ..Default::default() };
+        (path, HashMap::from([("order".to_string(), order)]))
+    }
+
+    fn step(path: &std::path::Path, types: &HashMap<String, RecordType>, cmd: &str, to: &str) -> Result<(), String> {
+        let grant = Grant::from([("order".to_string(), "create"), ("order".to_string(), "update"), ("order".to_string(), "read")]);
+        let mut s = Scope::new(RecordStore::open(path.to_path_buf()).unwrap(), types.clone(), None, "ann", grant)?;
+        sc(&mut s, cmd)?;
+        s.store.stamp("d::DBWF_STEP", "r1", "snap", |_| Some(to.to_string()));
+        s.check()?;
+        s.store.commit().map(|_| ())
+    }
+
+    const ORDER_ONE: &str = r#"{"op":"create","record":{"unit":"7"},"type":"order"}"#;
+
+    #[test]
+    fn a_record_frees_its_unique_value_when_it_leaves_the_states_that_hold_it() {
+        let (path, types) = order_store("frees");
+        step(&path, &types, ORDER_ONE, "ordered").unwrap();
+        // a second record that takes a held value is refused, by the rules and by the state workflow's question
+        assert!(step(&path, &types, ORDER_ONE, "ordered").unwrap_err().contains("share one `unit`"));
+        let asks = || Scope::new(RecordStore::open(path.clone()).unwrap(), types.clone(), None, "ann", Grant::from([("order".to_string(), "read")])).unwrap().taken("order", "unit", "7", None);
+        assert!(asks());
+        // the first ends in a state that gives the value up: the record stays, and the value is free
+        step(&path, &types, r#"{"id":"1","op":"update","record":{},"type":"order"}"#, "cancelled").unwrap();
+        assert!(!asks());
+        step(&path, &types, ORDER_ONE, "ordered").unwrap();
+        let s = RecordStore::open(path.clone()).unwrap();
+        assert_eq!(s.states("order"), [("1".to_string(), "cancelled".to_string()), ("2".to_string(), "ordered".to_string())]);
+        // a final state that holds the value keeps it
+        step(&path, &types, r#"{"id":"2","op":"update","record":{},"type":"order"}"#, "shipped").unwrap();
+        assert!(asks());
+        assert!(step(&path, &types, ORDER_ONE, "ordered").is_err());
+    }
+
+    #[test]
+    fn a_record_that_takes_another_value_or_goes_frees_the_old_one() {
+        let (path, types) = order_store("changes");
+        step(&path, &types, ORDER_ONE, "ordered").unwrap();
+        step(&path, &types, r#"{"id":"1","op":"update","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
+        step(&path, &types, ORDER_ONE, "ordered").unwrap();
+        assert!(step(&path, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").is_err());
+        let mut s = RecordStore::open(path.clone()).unwrap();
+        call(&mut s, r#"{"id":"1","op":"remove","type":"order"}"#);
+        s.stamp("d::DBWF_GO", "r2", "snap", |_| None);
+        s.commit().unwrap();
+        step(&path, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
+    }
+
+    #[test]
+    fn the_database_alone_refuses_two_live_records_and_allows_one_ended() {
+        let (path, _) = order_store("index");
+        let raw = |cmd: &str, to: &str| {
+            let mut s = RecordStore::open(path.clone()).unwrap();
+            call(&mut s, cmd);
+            s.stamp("d::DBWF_RAW", "r1", "snap", |_| Some(to.to_string()));
+            s.commit().map(|_| ())
+        };
+        raw(ORDER_ONE, "ordered").unwrap();
+        assert!(raw(ORDER_ONE, "ordered").unwrap_err().contains("share one `unit`"));
+        raw(r#"{"id":"1","op":"update","record":{},"type":"order"}"#, "cancelled").unwrap();
+        raw(ORDER_ONE, "ordered").unwrap();
     }
 
     #[test]

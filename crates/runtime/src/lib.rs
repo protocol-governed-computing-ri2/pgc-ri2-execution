@@ -389,7 +389,8 @@ impl Snapshot {
                     let numbered = declared.iter().filter_map(|f| Some((name(f)?, f.get("numbered_within")?.list().iter().filter_map(Value::as_str).map(String::from).collect()))).collect();
                     let reserves = a.at(&["declaration", "reserves"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from).collect();
                     let kinds = declared.iter().filter_map(|f| Some((name(f)?, f.str_at(&["type"])?.to_string()))).collect();
-                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered, reserves, kinds });
+                    let held_in = declared.iter().filter_map(|f| Some((name(f)?, f.get("held_in")?.list().iter().filter_map(Value::as_str).map(String::from).collect()))).collect();
+                    out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered, reserves, kinds, held_in });
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
@@ -1175,7 +1176,10 @@ fn index_rules(t: Option<&records::RecordType>) -> Value {
         out.push(("reserves", Value::List(t.reserves.iter().map(|f| s(f)).collect())));
     }
     if !t.unique.is_empty() {
-        out.push(("unique", Value::List(t.unique.iter().map(|(f, w)| map(vec![("field", s(f)), ("within", s(w))])).collect())));
+        out.push(("unique", Value::List(t.unique.iter().map(|(f, w)| {
+            let held = t.held_in.get(f).map(|l| ("held_in", Value::List(l.iter().map(|x| s(x)).collect())));
+            map([Some(("field", s(f))), held, Some(("within", s(w)))].into_iter().flatten().collect())
+        }).collect())));
     }
     map(out)
 }
@@ -1322,7 +1326,9 @@ fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> R
                 let mut add = Vec::new();
                 for (f, v) in &new {
                     match old.iter().find(|(o, _)| o == f) {
-                        Some((_, before)) if before != v => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` changes its type or whether it is required, which needs a declared migration")),
+                        // a required field may become optional: every stored record already meets the looser shape
+                        Some((_, before)) if before.str_at(&["type"]) == v.str_at(&["type"]) && before.get("required") == Some(&Value::Bool(true)) => {}
+                        Some((_, before)) if before != v => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the field `{f}` changes its type or becomes required, which needs a declared migration")),
                         Some(_) => {}
                         None if v.get("required") == Some(&Value::Bool(true)) => return Err(format!("UPDATE_RECORD_TYPE refuses `{name}`: the new field `{f}` is required, and no migration gives existing records a value")),
                         None => add.push((f.clone(), match v.str_at(&["type"]) {
@@ -1509,9 +1515,14 @@ fn write_views_of(snap: &Snapshot, ns: &str, store: &records::RecordStore, state
         if only.is_some_and(|w| !w.contains(&store.place_of(Some(file)))) {
             continue;
         }
+        // a record whose key was erased, such as a forgotten person's, leaves the view: only an optional
+        // key may be missing
+        let may_miss = key.is_some_and(|k| a.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[]).iter()
+            .any(|f| f.str_at(&["name"]) == Some(k) && f.get("required") == Some(&Value::Bool(false))));
         let mut by_key = Vec::new();
         for (rid, record) in store.records_of(object).0 {
             let k = match key {
+                Some(key) if may_miss && record.str_at(&[key]).is_none() => continue,
                 Some(key) => record.str_at(&[key]).ok_or_else(|| format!("`{object}` {rid} holds no `{key}`, its key"))?.trim().to_lowercase(),
                 None => rid.clone(),
             };
@@ -1552,8 +1563,9 @@ pub fn reference(data: &Path, ns: &str, member: &str, record: &str) -> Result<St
 /// The service requests a run makes (design 2a §7.4): one entry for each request its workflow names
 /// on the run's outcome. The entry names the contract, its provider, the request identity, the
 /// record the request is about and the fields it takes. A field taken as `reference` holds the
-/// provider's own reference for that record. The record stays in the caller's trail: the relay
-/// carries everything else.
+/// provider's own reference for that record. A field taken from an input that names a record holds the
+/// provider's own reference for it too, so no record's identity leaves its domain. The record stays in
+/// the caller's trail: the relay carries everything else.
 fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: &str, data: &Path) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let declared = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "requests"])).map(Value::list).unwrap_or(&[]);
@@ -1568,7 +1580,11 @@ fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: 
             let field = t.str_at(&["field"]).ok_or_else(|| format!("{} gives {contract} a field it does not name", ran.workflow))?.to_string();
             let value = match t.str_at(&["from"]) {
                 Some("reference") => s(&reference(data, ns, provider, record)?),
-                Some(input) => ran.request.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?,
+                Some(input) => {
+                    let given = ran.request.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?;
+                    let names_a_record = snap.artifacts.get(&ran.workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "holds"])) == Some("reference");
+                    if names_a_record { s(&reference(data, ns, provider, given.as_str().unwrap_or(""))?) } else { given }
+                }
                 None => return Err(format!("{} gives {contract} its {field} from nothing it names", ran.workflow)),
             };
             takes.insert(field, value);
@@ -1994,7 +2010,9 @@ enum StateDone {
 /// comes from the intent's `key`, never from a component. A guard tests the caller's name, a field of
 /// the record against the caller, or its state. A value already in use ends in `duplicate`, a record
 /// that is not in the state the intent moves it from ends in `out_of_state`, and every change is staged
-/// until the run commits.
+/// until the run commits. An intent that says `every` moves each record of one owner: the step updates
+/// each record in the `from` state whose field `every` names holds the record the key names, and it ends
+/// in `updated` when there are none (D158).
 #[allow(clippy::too_many_arguments)]
 fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str, request: &Map, inputs: &Map, handler: &Value,
     scope: &mut Option<Rc<RefCell<records::Scope>>>, slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>) -> Result<StateDone, String> {
@@ -2024,6 +2042,9 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
     // the platform writes the record's lifecycle field: the state the declared transition moves it to
     let to = intent.get("affects").map(Value::list).unwrap_or(&[]).iter()
         .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(|a| a.str_at(&["to"])).map(String::from);
+    // a change to every record of one owner names the field that holds the owner (D158)
+    let every = intent.get("affects").map(Value::list).unwrap_or(&[]).iter()
+        .find(|a| a.str_at(&["target"]) == snap.name(rt).ok()).and_then(|a| a.str_at(&["every"])).map(String::from);
     let lifecycle = snap.artifact(rt)?.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[]).iter()
         .find(|f| f.str_at(&["role"]) == Some("lifecycle")).and_then(|f| f.str_at(&["name"])).map(String::from);
     // the fields the record type normalizes: the platform stores and compares one form (H2)
@@ -2149,6 +2170,28 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
             let rows = rows.into_iter().take(at_most as usize)
                 .map(|row| map(vec![("id", s(row.str_at(&["id"]).unwrap_or(""))), ("record", shown(row.get("record").unwrap_or(&Value::Int(0))))])).collect();
             Ok(gave("listed", vec![("records", Value::List(rows))]))
+        }
+        "update" if every.is_some() => {
+            let field = every.as_deref().unwrap_or("");
+            let owner = intent.str_at(&["key"]).and_then(|k| request.get(k)).and_then(Value::as_str)
+                .ok_or_else(|| format!("{workflow} changes every `{kind}` of one owner, and its request names none"))?.to_string();
+            let erases: Vec<Value> = handler.get("erases").map(Value::list).unwrap_or(&[]).iter().filter_map(|w| snap.name(int(Some(w))).ok().map(s)).collect();
+            let listed = call(&mut sc, map(vec![("op", s("list")), ("type", s(&kind)), ("where", Value::Map(Map::default()))]))?;
+            for row in listed.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]) {
+                let (id, record) = (row.str_at(&["id"]).unwrap_or(""), row.get("record").cloned().unwrap_or(Value::Int(0)));
+                let in_from = sc.store.state_of(&kind, id).is_some_and(|st| from.as_ref().is_some_and(|f| f.contains(&st)));
+                if record.str_at(&[field]) != Some(owner.as_str()) || !in_from {
+                    continue;
+                }
+                if !guard_holds(&sc, id, &record) {
+                    return Ok(StateDone::Guarded);
+                }
+                call(&mut sc, map(vec![("id", s(id)), ("op", s("update")), ("record", Value::Map(inputs.clone())), ("type", s(&kind))]))?;
+                if !erases.is_empty() {
+                    call(&mut sc, map(vec![("fields", Value::List(erases.clone())), ("id", s(id)), ("op", s("erase")), ("type", s(&kind))]))?;
+                }
+            }
+            Ok(gave("updated", vec![]))
         }
         "update" | "delete" => {
             let Some((id, record)) = current(&mut sc)? else { return Ok(gave("not_found", vec![])) };
@@ -3066,6 +3109,49 @@ mod tests {
     const CONTACT: i64 = 100_004;
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
+    /// The object type `contact` of the domain `d`, keyed by `email`, with that one field.
+    fn contact_keyed_by_email(required: bool) -> Value {
+        map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+            ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")), ("key", s("email")),
+            ("fields", Value::List(vec![map(vec![("name", s("email")), ("required", Value::Bool(required)), ("type", s("text"))])])),
+        ]))])
+    }
+
+    /// A release may make a required field optional, because every stored record already meets the
+    /// looser shape. It may not make it required again. A record whose optional key was erased then
+    /// leaves the view that people read, and a required key that is missing stays an error.
+    #[test]
+    fn a_required_field_may_become_optional_and_its_erased_key_leaves_the_view() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-loosens-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let (mut snap, _) = guarded(&state);
+        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(true));
+        activate_now(&snap, &state).unwrap();
+        let path = state.join("d").join("domain.db");
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        for email in ["ann@x.org", "ben@x.org"] {
+            let cmd = map(vec![("op", s("create")), ("record", map(vec![("email", s(email))])), ("type", s("contact"))]);
+            pgc_ri2_host::Records::call(&mut store, &canonical_value(&cmd).map_err(|r| r.0).unwrap()).unwrap();
+        }
+        store.commit().unwrap();
+        drop(store);
+        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(false));
+        let calls = activate_now(&snap, &state).unwrap();
+        assert!(calls.iter().any(|(_, k, o)| k == "contact" && o == "updated"));
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        assert_eq!(store.records_of("contact").get("1").and_then(|r| r.str_at(&["email"])), Some("ann@x.org"));
+        pgc_ri2_host::Records::call(&mut store, br#"{"fields":["email"],"id":"1","op":"erase","type":"contact"}"#).unwrap();
+        store.commit().unwrap();
+        write_views(&snap, "d", &store, &state).unwrap();
+        let view = std::fs::read_to_string(state.join("d").join("test.json")).unwrap();
+        assert!(view.contains("ben@x.org") && !view.contains("ann@x.org"), "{view}");
+        drop(store);
+        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(true));
+        assert!(activate_now(&snap, &state).unwrap_err().contains("becomes required"));
+        let store = records::RecordStore::open(path).unwrap();
+        assert!(write_views(&snap, "d", &store, &state).unwrap_err().contains("holds no `email`, its key"));
+    }
+
     fn guarded(state: &Path) -> (Snapshot, Places) {
         let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (6, "d::DESB_W"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
@@ -3413,6 +3499,80 @@ mod tests {
         let again = ask("second");
         assert_eq!(again.outcome, "made");
         assert_eq!(counts(), (4, 2));
+    }
+
+    /// One run changes every record of one owner (D158). Two of ann's wallets close in one commit, and
+    /// ben's stays open. A second run finds none of hers open, changes nothing and ends the same way.
+    #[test]
+    fn one_run_changes_every_record_of_one_owner() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-every-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let words = ["accepted", "close", "closed", "conflict", "create", "create_wallet", "created", "duplicate", "not_found", "open", "opened", "out_of_state",
+            "refused", "stage", "update", "update_wallet", "updated", "user"];
+        let owner = || map(vec![("user", map(vec![("holds", s("reference")), ("of", s("d::DPOT_USER"))]))]);
+        let snap = hand_built(&[(1, "d::DBWF_OPEN"), (2, "d::DBWF_CLOSE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_UPDATE_RECORD"), (5, "d::DBTI_OPEN"),
+            (6, "d::DBTI_CLOSE"), (7, "d::DPOT_WALLET"), (8, "d::DESB_OPEN"), (9, "d::DESB_CLOSE")], &words, vec![
+            ("d::DESB_OPEN", security_binding("d::DBWF_OPEN", vec![])),
+            ("d::DESB_CLOSE", security_binding("d::DBWF_CLOSE", vec![])),
+            ("d::DPOT_WALLET", artifact("object_type", vec![("object", s("wallet")), ("fields", Value::List(vec![
+                map(vec![("name", s("user")), ("required", Value::Bool(true)), ("type", s("reference")), ("of", s("d::DPOT_USER"))]),
+                map(vec![("name", s("stage")), ("required", Value::Bool(true)), ("role", s("lifecycle")), ("type", s("text"))])]))])),
+            ("d::DBWF_OPEN", artifact("workflow", vec![("intent", map(vec![("inputs", owner()),
+                ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_WALLET")), ("to", s("open"))])]))]))])),
+            ("d::DBWF_CLOSE", artifact("workflow", vec![("intent", map(vec![("inputs", owner()), ("key", s("user")),
+                ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_WALLET")), ("from", s("open")), ("to", s("closed")), ("every", s("user"))])]))]))])),
+        ], |w| {
+            let op = |name: &str, wf: i64, ing: i64, sec: i64| map(vec![("operation", w(name)), ("ingress", Value::Int(ing)), ("egress", Value::Int(0)),
+                ("workflow", Value::Int(wf)), ("security", Value::Int(sec)), ("actors", Value::List(vec![]))]);
+            let flow = |wf: i64, step: &str, verb: &str, contract: i64, inputs: Vec<Value>, ok: &str, end: &str| map(vec![("workflow", Value::Int(wf)),
+                ("inputs", Value::List(vec![w("user")])), ("first", w(step)), ("steps", Value::List(vec![map(vec![("step", w(step)), ("contract", Value::Int(contract)),
+                    ("inputs", Value::List(inputs)), ("on", Value::List([ok, "duplicate", "not_found", "out_of_state", "conflict", "refused"].iter()
+                        .map(|o| map(vec![("outcome", w(o)), ("end", w(if *o == ok { end } else { "refused" }))])).collect())), ("handler", state_handler(w, verb, 7))])])),
+                ("classes", Value::List(vec![map(vec![("outcome", w(end)), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]);
+            map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op("open", 1, 5, 8), op("close", 2, 6, 9)])), ("workflows", Value::List(vec![
+                flow(1, "create_wallet", "create", 3, vec![map(vec![("input", w("user")), ("from", Value::Int(0)), ("field", w("user"))])], "created", "opened"),
+                flow(2, "update_wallet", "update", 4, vec![], "updated", "closed")]))])
+        });
+        activate_now(&snap, &state).unwrap();
+        let places = Places { data: state.clone(), ask: None };
+        let ask = |public: &str, user: &str| run(&snap, &Host::default(), &places, public, "carol", &Map(vec![("user".into(), s(user))]), 1_000_000, &HashMap::new()).unwrap();
+        for user in ["ann", "ben", "ann"] {
+            assert_eq!(ask("open", user).outcome, "opened");
+        }
+        let stages = || {
+            let store = records::RecordStore::open(state.join("d").join("domain.db")).unwrap();
+            ["1", "2", "3"].map(|id| store.state_of("wallet", id).unwrap_or_default())
+        };
+        assert_eq!(stages(), ["open", "open", "open"]);
+        for _ in 0..2 {
+            let closed = ask("close", "ann");
+            assert_eq!((closed.outcome.as_str(), closed.failure.as_deref()), ("closed", None));
+            assert_eq!(stages(), ["closed", "open", "closed"]);
+        }
+        assert_eq!(ask("close", "nobody").outcome, "closed");
+        assert_eq!(stages(), ["closed", "open", "closed"]);
+    }
+
+    /// A request gives another member no record's identity. A field taken from an input that names a
+    /// record crosses as that member's own reference for it, and a plain input crosses as it is.
+    #[test]
+    fn a_record_input_crosses_as_the_providers_own_reference() {
+        let data = std::env::temp_dir().join(format!("pgc-ri2-crosses-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&data);
+        std::fs::create_dir_all(secret_path(&data, "c").parent().unwrap()).unwrap();
+        std::fs::write(secret_path(&data, "c"), "11".repeat(32)).unwrap();
+        let takes = |field: &str, from: &str| map(vec![("field", s(field)), ("from", s(from))]);
+        let snap = hand_built(&[(1, "c::DBWF_ASK")], &[], vec![("c::DBWF_ASK", artifact("workflow", vec![
+            ("intent", map(vec![("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("c::DPOT_CONTACT"))])), ("note", map(vec![("holds", s("text"))]))]))])),
+            ("requests", Value::List(vec![map(vec![("about", s("forget_request")), ("contract", s("p::DBSC_FORGET")), ("on", s("asked")),
+                ("takes", Value::List(vec![takes("note", "note"), takes("reference", "contact")]))])]))]))], |_| map(vec![]));
+        let mut ran = ran_that(false);
+        (ran.workflow, ran.outcome) = ("c::DBWF_ASK".into(), "asked".into());
+        ran.request = Map(vec![("contact".into(), s("7")), ("note".into(), s("hello"))]);
+        let made = requests_of(&snap, &ran, &[map(vec![("id", s("1")), ("type", s("forget_request"))])], "run", "c", &data).unwrap();
+        assert_eq!(made[0].str_at(&["takes", "note"]), Some("hello"));
+        assert_eq!(made[0].str_at(&["takes", "reference"]), Some(reference(&data, "c", "p", "7").unwrap().as_str()));
+        assert_eq!(made[0].str_at(&["about", "record"]), Some("1"));
     }
 
     /// No component reaches a record (D104): the host provides neither store import, so a component

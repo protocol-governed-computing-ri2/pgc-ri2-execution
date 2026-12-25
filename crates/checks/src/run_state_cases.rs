@@ -7,13 +7,16 @@
 //!   `as`, to keep the identifier its run gives for later `@name`s; `request_id`, its request
 //!   identity; `replay: true`, when its run must return an earlier run's committed outcome; and
 //!   `unchanged: true`, when the store's records must stay as they were; `response`, the exact public
-//!   response; `shows_only`, the fields a read may show, so each record its response gives holds no
+//!   response; `refused_by`, the rule that must refuse the run; `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may show, so each record its response gives holds no
 //!   other; `count`, how many records the response gives; `ids_in_order: true`, when those records are
 //!   identifiers 1, 2, 3 and on; and `revision`, the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
 //!   beside the store, and take it away, so a write there fails. A database, such as a subdomain's
 //!   `<subdomain>.db`, which a folder would replace, turns read-only instead, so a run still reads it
 //!   and its commit fails;
+//! - `{"stops_at": "<table>", "of": "<subdomain>.db"}`: from here on, each commit to that database fails
+//!   when it reaches the table, after it wrote the tables before it, as a run that stops halfway does.
+//!   `{"stops_at": "none", "of": ...}` ends that;
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
@@ -94,6 +97,16 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     let want = step.str_at(&["expect"]).unwrap_or("");
     if ran.outcome != want {
         wrong.push(format!("step {n} ends in {}{}, and expects {want}", ran.outcome, ran.failure.as_ref().map(|f| format!(" ({f})")).unwrap_or_default()));
+    }
+    if let Some(rule) = step.str_at(&["refused_by"]) {
+        if ran.refused_by.as_deref() != Some(rule) {
+            wrong.push(format!("step {n} is refused by {:?}, and expects {rule}", ran.refused_by));
+        }
+    }
+    if let Some(failure) = step.str_at(&["fails_with"]) {
+        if !ran.failure.as_ref().is_some_and(|f| f.contains(failure)) {
+            wrong.push(format!("step {n} fails with {:?}, and expects {failure}", ran.failure));
+        }
     }
     if let Some(Value::Int(times)) = step.get("attempts") {
         if ran.attempts as i64 != *times {
@@ -193,6 +206,18 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
                 continue;
             }
             std::fs::remove_dir_all(&at).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(table) = step.str_at(&["stops_at"]) {
+            let at = cx.data.join(ns).join(step.str_at(&["of"]).ok_or_else(|| format!("step {n}: stops_at names no database in `of`"))?);
+            if !at.is_file() {
+                return Err(format!("step {n}: {} is no database of the store", at.display()));
+            }
+            let conn = rusqlite::Connection::open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
+            let plant = if table == "none" { "DROP TRIGGER planted_stop".to_string() } else {
+                format!("CREATE TRIGGER planted_stop BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'a planted stop'); END")
+            };
+            conn.execute_batch(&plant).map_err(|e| format!("{}: {e}", at.display()))?;
             continue;
         }
         if let (Some(Value::Int(times)), Some(each)) = (step.get("repeat"), step.get("step")) {
