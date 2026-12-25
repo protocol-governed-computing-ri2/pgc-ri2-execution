@@ -1078,7 +1078,7 @@ pub struct RecordType {
     pub required: Vec<String>,
     /// Each field that must be unique, and within what: `owner` or `service`.
     pub unique: Vec<(String, String)>,
-    /// The fields whose values together identify a record, when the object type names them. No two
+    /// The fields whose values together identify a record, when the record type names them. No two
     /// records of the type, of one owner, hold the same identity.
     pub identity: Vec<String>,
     /// Whether two identities compare ignoring letter case and repeated spaces (`same_when`).
@@ -1170,7 +1170,7 @@ impl Scope {
     }
 
     /// The record of `kind`, other than `except`, whose `field` holds `value`, ignoring letter case and
-    /// the spaces at either end. A state workflow asks before it stages a create or an update, so a
+    /// the spaces at either end. A state operation asks before it stages a create or an update, so a
     /// value already in use ends in `duplicate`, and never in a failed commit.
     /// True when another record holds `value` in `field`, or in any field that shares its reservation.
     pub fn taken(&self, kind: &str, field: &str, value: &str, except: Option<&str>) -> bool {
@@ -1464,7 +1464,7 @@ fn check_rules(types: &HashMap<String, RecordType>, data: &Value) -> Result<(), 
                     _ => String::new(),
                 };
                 if let Some(v) = record.get(field) {
-                    // text compares as a state workflow compares it: ignoring letter case and the
+                    // text compares as a state operation compares it: ignoring letter case and the
                     // spaces at either end; an empty text holds no value
                     let value = match v {
                         Value::Str(t) if t.trim().is_empty() => continue,
@@ -2176,7 +2176,7 @@ mod tests {
     fn a_record_frees_its_unique_value_when_it_leaves_the_states_that_hold_it() {
         let (path, types) = order_store("frees");
         step(&path, &types, ORDER_ONE, "ordered").unwrap();
-        // a second record that takes a held value is refused, by the rules and by the state workflow's question
+        // a second record that takes a held value is refused, by the rules and by the state operation's question
         assert!(step(&path, &types, ORDER_ONE, "ordered").unwrap_err().contains("share one `unit`"));
         let asks = || Scope::new(RecordStore::open(path.clone()).unwrap(), types.clone(), None, "ann", Grant::from([("order".to_string(), "read")])).unwrap().taken("order", "unit", "7", None);
         assert!(asks());

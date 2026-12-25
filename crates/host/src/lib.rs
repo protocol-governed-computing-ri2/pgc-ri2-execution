@@ -26,7 +26,7 @@
 //! keeps an entry whose key it already holds, and gives 3. A transform gets no function at all. A
 //! component that imports anything else fails to start.
 //!
-//! **No component reaches a record.** The platform's state workflows alone read and change records
+//! **No component reaches a record.** The platform's state operations alone read and change records
 //! (D104, D110), so the host links no record primitive into any component.
 //!
 //! **A domain's secret is reached only through the platform's keyed-hash component (C14).** The host
@@ -202,7 +202,7 @@ impl Default for Host {
 
 /// Every import this host provides, as `component.name`. A snapshot whose components import anything else
 /// asks for a runtime this host is not, and the runtime refuses it before running (RP3).
-/// No component reaches a record: the platform's state workflows alone read and change records (D104),
+/// No component reaches a record: the platform's state operations alone read and change records (D104),
 /// so the host provides neither `pgc.record` nor `pgc.store_records`.
 pub const PROVIDES: [&str; 8] = ["pgc.keyed_hash", "pgc.log_append", "pgc.log_find", "pgc.mutate_external", "pgc.observe_external", "pgc.secret_hash", "pgc.target_append", "pgc.target_query"];
 

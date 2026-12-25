@@ -91,7 +91,7 @@ struct Edge {
     fuel: u64,
     /// The link to the federation's other members, when the server serves one member (D135).
     link: Option<Rc<Link>>,
-    /// The sealed federation manifest's declaration, when the server runs under one.
+    /// The sealed manifest's declaration, when the server runs under one.
     manifest: Option<Value>,
     /// The door that mails each sign-in link and keeps each session. A server without one signs
     /// no one in, and serves only what members send it.
@@ -171,12 +171,12 @@ fn go() -> Result<(), String> {
             let [snap] = domains.as_slice() else { return Err(format!("a server on a link serves one member, and was given {}", domains.len())) };
             let l = Rc::new(Link::open(&PathBuf::from(m), snap, &places.data, peers)?);
             places.ask = Some(Link::asker(&l));
-            println!("linked as {} to {} under the federation manifest {m}", l.me, l.peers.iter().map(|(n, p, _)| format!("{n} at port {p}")).collect::<Vec<_>>().join(", "));
+            println!("linked as {} to {} under the manifest {m}", l.me, l.peers.iter().map(|(n, p, _)| format!("{n} at port {p}")).collect::<Vec<_>>().join(", "));
             link = Some(l);
         }
         (Some(m), None) => {
             places.ask = Some(federated(&PathBuf::from(m), &domains.iter().collect::<Vec<_>>(), &places.data, &evidence, fuel)?);
-            println!("asking under the federation manifest {m}");
+            println!("asking under the manifest {m}");
         }
         (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
         (None, None) => {}
@@ -391,7 +391,7 @@ impl Link {
         let decl = manifest_of(manifest)?;
         let pinned = decl.at(&["members"]).map(Value::list).unwrap_or(&[]).iter().any(|m| m.str_at(&["seal"]) == Some(snap.identity.as_str()));
         if !pinned {
-            return Err(format!("the federation manifest pins no member whose seal is {}", snap.identity));
+            return Err(format!("the manifest pins no member whose seal is {}", snap.identity));
         }
         let mut out = Vec::new();
         for p in peers.split(',').filter(|p| !p.is_empty()) {

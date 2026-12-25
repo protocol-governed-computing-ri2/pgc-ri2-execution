@@ -10,7 +10,7 @@
 //! - **Every input the intent declares is present.** An entry the person leaves empty arrives as
 //!   empty text. The runtime refuses a request that carries a field the intent never declares.
 //! - **A run starts only through a grant.** The operation's plan entry names the workflow's
-//!   security binding, and its command grant's authorization runs first. With no binding, no run
+//!   grant set, and its command grant's authorization runs first. With no binding, no run
 //!   starts and every caller is refused.
 //! - **The caller's account comes next,** when the command grant names an `account`. The runtime finds it
 //!   by the name the caller gives, never by an identifier in the request. A caller with no account
@@ -104,6 +104,9 @@ const WORDS: i64 = 100_001;
 const BUDGET_EXHAUSTED: &str = "budget_exhausted";
 
 /// The imports a domain side effect may name, each served by one platform capability (D23, M6).
+/// The outside systems this runtime reaches, by the identity a side effect's `reaches` names.
+const LOCAL_PLACE: &str = "platform::PPOS_LOCAL_PLACE";
+const MAIL_SERVER: &str = "platform::PPOS_MAIL_SERVER";
 const MUTATE_EXTERNAL: &str = "mutate_external";
 const OBSERVE_EXTERNAL: &str = "observe_external";
 const KEYED_HASH: &str = "keyed_hash";
@@ -356,24 +359,24 @@ impl Snapshot {
 
     /// The structural check of the plan (EX-5, EX-14): every field present, every address known,
     /// every route to a step of the same workflow, and every step reached from the first.
-    /// The record type an object type's records are kept under, and the field that names their owner.
-    fn object_type(&self, identity: &str) -> Result<(String, Option<String>), String> {
-        let a = self.artifacts.get(identity).ok_or_else(|| format!("the snapshot holds no object type {identity}"))?;
-        if a.str_at(&["envelope", "kind"]) != Some("object_type") {
-            return Err(format!("{identity} is not an object type"));
+    /// The record type a record type's records are kept under, and the field that names their owner.
+    fn record_type(&self, identity: &str) -> Result<(String, Option<String>), String> {
+        let a = self.artifacts.get(identity).ok_or_else(|| format!("the snapshot holds no record type {identity}"))?;
+        if a.str_at(&["envelope", "kind"]) != Some("record_type") {
+            return Err(format!("{identity} is not a record type"));
         }
         let object = a.str_at(&["declaration", "object"]).ok_or_else(|| format!("{identity} names no object"))?;
         Ok((object.to_string(), a.str_at(&["declaration", "object_owner"]).map(String::from)))
     }
 
-    /// Every record type the namespace declares: its object types and its link types.
+    /// Every record type the namespace declares: its record types and its link types.
     fn record_types(&self, ns: &str) -> Result<HashMap<String, records::RecordType>, String> {
         let mut out = HashMap::new();
         let prefix = format!("{ns}::");
         for (id, a) in self.artifacts.iter().filter(|(id, _)| id.starts_with(&prefix)) {
             match a.str_at(&["envelope", "kind"]) {
-                Some("object_type") => {
-                    let (object, owner) = self.object_type(id)?;
+                Some("record_type") => {
+                    let (object, owner) = self.record_type(id)?;
                     let declared = list(a.get("declaration").unwrap_or(&Value::Int(0)), "fields");
                     let name = |f: &Value| f.str_at(&["name"]).map(String::from);
                     let fields = declared.iter().filter_map(name).collect();
@@ -394,7 +397,7 @@ impl Snapshot {
                 }
                 Some("link_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
-                    let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.object_type(t)).map(|(o, _)| o);
+                    let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.record_type(t)).map(|(o, _)| o);
                     let (from, to) = (end("from")?, end("to")?);
                     let fields = vec![from.clone(), to.clone()];
                     let cardinality = a.str_at(&["declaration", "cardinality"]).map(String::from);
@@ -406,7 +409,7 @@ impl Snapshot {
         Ok(out)
     }
 
-    /// The changes a run of `workflow` may make (K2, K5), from the `affects` of its intent. An object type
+    /// The changes a run of `workflow` may make (K2, K5), from the `affects` of its intent. A record type
     /// changes by its declared transition: one with no `from` creates a record, one that keeps its
     /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
     /// a field stays, and a transition into a final state updates it. A link type is created when the
@@ -423,7 +426,7 @@ impl Snapshot {
             let target = a.str_at(&["target"]).ok_or_else(|| format!("{intent} affects no target"))?;
             let t = self.artifacts.get(target).ok_or_else(|| format!("the snapshot holds no {target}"))?;
             let change = match t.str_at(&["envelope", "kind"]) {
-                Some("object_type") => {
+                Some("record_type") => {
                     let to = a.str_at(&["to"]).ok_or_else(|| format!("{intent} changes {target} to no state"))?;
                     let finals = t.at(&["declaration", "lifecycle", "final"]).map(Value::list).unwrap_or(&[]);
                     let kept_in_field = t.at(&["declaration", "fields"]).map(Value::list).unwrap_or(&[])
@@ -499,7 +502,6 @@ impl Snapshot {
         self.names.iter().find(|(a, n)| **a < WORDS && n.as_str() == identity).map(|(a, _)| a)
     }
 
-    /// The import a platform capability serves.
     /// Each component leaf's component imports only what this host provides. The components declare what
     /// the snapshot needs of a runtime, and a runtime that lacks an import refuses the snapshot
     /// before anything runs (RP3).
@@ -513,6 +515,7 @@ impl Snapshot {
         Ok(())
     }
 
+    /// The import a door serves.
     fn serves(&self, capability: &str) -> Option<&str> {
         self.artifacts.get(capability).and_then(|a| a.str_at(&["declaration", "serves"]))
     }
@@ -656,12 +659,12 @@ impl Snapshot {
                             word(int(Some(&g)), &sat)?;
                         }
                     }
-                    // a state step calls one of the platform's eight state workflows (design 3b, D104)
+                    // a state step calls one of the platform's eight state operations (design 3b, D104)
                     (None, None) if handler.get("state").is_some() => {
                         word(num(handler, "state", &sat)?, &sat)?;
                         identity(num(handler, "record_type", &sat)?, &sat)?;
                     }
-                    _ => return Err(format!("{sat} has a handler that is neither a check, a component, a state workflow nor an ask")),
+                    _ => return Err(format!("{sat} has a handler that is neither a check, a component, a state operation nor an ask")),
                 }
             }
             for c in lst(&w, "classes", &at)? {
@@ -695,16 +698,16 @@ impl Snapshot {
             let auth = num(&o, "security", at)?;
             if auth != 0 {
                 let a = self.artifact(auth)?;
-                if a.str_at(&["envelope", "kind"]) != Some("domain_security_binding")
+                if a.str_at(&["envelope", "kind"]) != Some("grant_set")
                     || a.str_at(&["declaration", "workflow"]) != Some(self.name(workflow)?) {
-                    return Err(format!("an operation names {} as its security binding, and it grants no run of its workflow", self.name(auth)?));
+                    return Err(format!("an operation names {} as its grant set, and it grants no run of its workflow", self.name(auth)?));
                 }
                 if command_grant(a).and_then(|c| c.str_at(&["authorization", "when"])).is_none() {
                     return Err(format!("{} holds no command grant with an authorization", self.name(auth)?));
                 }
                 let on = command_grant(a).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]);
                 if let Some(account) = command_grant(a).and_then(|c| c.at(&["authorization", "account"])) {
-                    self.object_type(account.str_at(&["object_type"]).ok_or("an account names no object type")?)?;
+                    self.record_type(account.str_at(&["record_type"]).ok_or("an account names no record type")?)?;
                     if !matches!(account.str_at(&["if_none"]), Some("refuse" | "admit")) || account.str_at(&["field"]).is_none() {
                         return Err(format!("{} names an account with no field, or no if_none of refuse or admit", self.name(auth)?));
                     }
@@ -714,8 +717,8 @@ impl Snapshot {
                         return Err(format!("{} checks records, and names no account", self.name(auth)?));
                     }
                     for r in on {
-                        let t = r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?;
-                        if self.object_type(t)?.1.is_none() {
+                        let t = r.str_at(&["record_type"]).ok_or("an on_record entry names no record type")?;
+                        if self.record_type(t)?.1.is_none() {
                             return Err(format!("{t} declares no object_owner, so no record of it can be checked"));
                         }
                     }
@@ -781,22 +784,22 @@ impl Snapshot {
     }
 
     /// True when the command grant of the operation published as `public` admits a caller of this
-    /// name. An operation with no security binding admits nobody. A page offers a person only the operations their name may call; the runtime still
+    /// name. An operation with no grant set admits nobody. A page offers a person only the operations their name may call; the runtime still
     /// judges every request.
     /// The view that holds a record type's records: its subdomain's name (P-5).
-    pub fn view_of(&self, object_type: &str) -> Option<String> {
-        let sub = self.artifacts.get(object_type)?.str_at(&["declaration", "subdomain"])?;
+    pub fn view_of(&self, record_type: &str) -> Option<String> {
+        let sub = self.artifacts.get(record_type)?.str_at(&["declaration", "subdomain"])?;
         self.artifacts.get(sub)?.str_at(&["declaration", "subdomain"]).map(String::from)
     }
 
     /// True when an actor of the snapshot declares the name, as a member of staff signs in with
     /// the name their role declares (D138).
-    /// The actor a grant names by its word, with its kind and the name a caller declares for it, when
-    /// it declares a kind (B-4): `person`, `role` or `member`.
-    pub fn actor_kind(&self, word: &str) -> Option<(String, String)> {
-        self.artifacts.values()
-            .filter(|a| a.str_at(&["envelope", "kind"]) == Some("actor") && a.str_at(&["declaration", "actor"]) == Some(word))
-            .find_map(|a| Some((a.str_at(&["declaration", "kind"])?.to_string(), a.str_at(&["declaration", "declared_as"]).unwrap_or(word).to_string())))
+    /// The kind of the actor a grant names, and the name a caller declares for it, when the actor
+    /// declares a kind (B-4): `person`, `role` or `member`.
+    pub fn actor_kind(&self, actor: &str) -> Option<(String, String)> {
+        let d = self.artifacts.get(actor).and_then(|a| a.get("declaration"))?;
+        let word = d.str_at(&["actor"]).unwrap_or("");
+        Some((d.str_at(&["kind"])?.to_string(), d.str_at(&["declared_as"]).unwrap_or(word).to_string()))
     }
 
     /// Each role a domain declares, by the name a caller declares for it, with the roles it is kept
@@ -843,7 +846,7 @@ impl Snapshot {
         // a grant whose actors declare a kind admits by role first, as a run does; the caller who
         // names a role holds it, since a page offers only the roles a person holds
         let typed: Vec<(String, String)> = grant.get("actors").map(Value::list).unwrap_or(&[]).iter()
-            .filter_map(|w| w.as_str().and_then(|w| self.actor_kind(w))).collect();
+            .filter_map(|a| a.as_str().and_then(|a| self.actor_kind(a))).collect();
         let actor = if typed.is_empty() {
             V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]))
         } else {
@@ -865,7 +868,7 @@ impl Snapshot {
             let ns = self.name(int(w.get("workflow"))).ok()?.split("::").next().unwrap_or("").to_string();
             for step in list(w, "steps") {
                 let place = int(step.at(&["handler", "place"]));
-                if place != 0 && reaches(self, int(step.at(&["handler", "component"]))).ok().as_deref() == Some("mail_server") {
+                if place != 0 && reaches(self, int(step.at(&["handler", "component"]))).ok().as_deref() == Some(MAIL_SERVER) {
                     return Some(state.join(&ns).join(format!("{}.secrets", self.name(place).ok()?)));
                 }
             }
@@ -982,7 +985,7 @@ fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
     std::fs::write(&path, lines[start..].join("\n") + "\n").map_err(|e| e.to_string())
 }
 
-/// What a side effect's place reaches, as its `effect` declares it.
+/// The outside system a side effect reaches, as its `effect` names it.
 fn reaches(snap: &Snapshot, component: i64) -> Result<String, String> {
     let c = snap.artifact(component)?;
     c.str_at(&["declaration", "effect", "reaches"]).map(String::from)
@@ -993,8 +996,8 @@ fn reaches(snap: &Snapshot, component: i64) -> Result<String, String> {
 fn target_of(snap: &Snapshot, state: &Path, ns: &str, component: i64, place: i64) -> Result<Target, String> {
     let name = snap.name(place)?;
     match reaches(snap, component)?.as_str() {
-        "local_place" => Ok(Target::File(state.join(ns).join(name))),
-        "mail_server" => {
+        LOCAL_PLACE => Ok(Target::File(state.join(ns).join(name))),
+        MAIL_SERVER => {
             let mailbox = outside::Mailbox::open(&state.join(ns).join(format!("{name}.secrets")))?;
             Ok(Target::Outside(Rc::new(RefCell::new(mailbox))))
         }
@@ -1002,8 +1005,7 @@ fn target_of(snap: &Snapshot, state: &Path, ns: &str, component: i64, place: i64
     }
 }
 
-/// Every place a step of the plan changes, under `state`, with what it reaches: `local_place` or
-/// `mail_server`.
+/// Every place a step of the plan changes, under `state`, with the outside system it reaches.
 fn places(snap: &Snapshot, state: &Path) -> Result<Vec<(String, PathBuf)>, String> {
     let mut out = Vec::new();
     for w in snap.workflows() {
@@ -1014,7 +1016,7 @@ fn places(snap: &Snapshot, state: &Path) -> Result<Vec<(String, PathBuf)>, Strin
             if place != 0 && snap.serves(capability) == Some(MUTATE_EXTERNAL) {
                 let r = reaches(snap, int(step.at(&["handler", "component"])))?;
                 let at = state.join(&ns).join(snap.name(place)?);
-                out.push((r.clone(), if r == "mail_server" { at.with_file_name(format!("{}.secrets", snap.name(place)?)) } else { at }));
+                out.push((r.clone(), if r == MAIL_SERVER { at.with_file_name(format!("{}.secrets", snap.name(place)?)) } else { at }));
             }
         }
     }
@@ -1035,9 +1037,9 @@ pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
         .map(|l| from_canonical(l.as_bytes()).map_err(|r| format!("{}: {}", log.display(), r.0))).collect::<Result<_, _>>()?;
     let receipted: Vec<i64> = lines.iter().filter(|l| l.str_at(&["record"]) == Some("receipt")).map(|l| int(l.get("intent"))).collect();
     let all = places(snap, state)?;
-    let held: Vec<String> = all.iter().filter(|(r, _)| r == "local_place").flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
+    let held: Vec<String> = all.iter().filter(|(r, _)| r == LOCAL_PLACE).flat_map(|(_, p)| std::fs::read_to_string(p).unwrap_or_default().lines().map(String::from).collect::<Vec<_>>())
         .filter_map(|l| from_canonical(l.as_bytes()).ok()).filter_map(|v| v.str_at(&["key"]).map(String::from)).collect();
-    let mailboxes: Vec<&PathBuf> = all.iter().filter(|(r, _)| r == "mail_server").map(|(_, p)| p).collect();
+    let mailboxes: Vec<&PathBuf> = all.iter().filter(|(r, _)| r == MAIL_SERVER).map(|(_, p)| p).collect();
     let mut done = Vec::new();
     for (i, l) in lines.iter().enumerate() {
         let id = (i + 1) as i64;
@@ -1199,7 +1201,7 @@ fn sealed_types(snap: &Snapshot, ns: &str) -> Result<Vec<(String, String, String
     let mut out = Vec::new();
     for (id, a) in snap.artifacts.iter().filter(|(id, _)| id.starts_with(&prefix)) {
         let name = match a.str_at(&["envelope", "kind"]) {
-            Some("object_type") => a.str_at(&["declaration", "object"]),
+            Some("record_type") => a.str_at(&["declaration", "object"]),
             Some("link_type") => a.str_at(&["declaration", "link"]),
             _ => continue,
         };
@@ -1273,7 +1275,7 @@ fn field_shapes(snap: &Snapshot, id: &str) -> Vec<Value> {
 
 /// What activation does to one namespace's store, worked out without writing it.
 struct Activation {
-    /// Each state workflow call, as `(namespace, record type, outcome)`.
+    /// Each state operation call, as `(namespace, record type, outcome)`.
     calls: Vec<(String, String, String)>,
     /// The record types the store holds once the activation commits.
     types: Map,
@@ -1381,7 +1383,7 @@ fn plan_activation(snap: &Snapshot, ns: &str, store: &records::RecordStore) -> R
     Ok(Activation { calls, types, migrations })
 }
 
-/// The record type state workflow behind an activation outcome, or `no call` for a type already ready.
+/// The record type state operation behind an activation outcome, or `no call` for a type already ready.
 pub fn type_call(outcome: &str) -> &'static str {
     match outcome {
         "created" => "platform::PBSW_CREATE_RECORD_TYPE",
@@ -1507,7 +1509,7 @@ fn write_committed_views(snap: &Snapshot, ns: &str, store: &records::RecordStore
 fn write_views_of(snap: &Snapshot, ns: &str, store: &records::RecordStore, state: &Path, only: Option<&BTreeSet<String>>) -> Result<(), String> {
     let prefix = format!("{ns}::");
     let mut views: std::collections::BTreeMap<String, Vec<(String, Value)>> = Default::default();
-    for (id, a) in snap.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("object_type")) {
+    for (id, a) in snap.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("record_type")) {
         let key = a.str_at(&["declaration", "key"]);
         let object = a.str_at(&["declaration", "object"]).ok_or_else(|| format!("{id} names no object"))?;
         let sub = a.str_at(&["declaration", "subdomain"]).ok_or_else(|| format!("{id} names no subdomain"))?;
@@ -1641,7 +1643,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, path: PathBuf, workflow: &str
     store.focus(workflow_word(snap, workflow).as_deref());
     let account = match decl.and_then(|d| command_grant(d).and_then(|c| c.at(&["authorization", "account"]))) {
         Some(a) => {
-            let (object, _) = snap.object_type(a.str_at(&["object_type"]).ok_or("the account names no object type")?)?;
+            let (object, _) = snap.record_type(a.str_at(&["record_type"]).ok_or("the account names no record type")?)?;
             Some((object, a.str_at(&["field"]).ok_or("the account names no field")?.to_string()))
         }
         None => None,
@@ -1657,7 +1659,7 @@ fn owns_every_record(snap: &Snapshot, decl: &Value, scope: &records::Scope, requ
     }
     for r in command_grant(decl).and_then(|c| c.at(&["authorization", "on_record"])).map(Value::list).unwrap_or(&[]) {
         let input = r.str_at(&["input"]).ok_or("an on_record entry names no input")?;
-        let (object, _) = snap.object_type(r.str_at(&["object_type"]).ok_or("an on_record entry names no object type")?)?;
+        let (object, _) = snap.record_type(r.str_at(&["record_type"]).ok_or("an on_record entry names no record type")?)?;
         let Some(id) = request.get(input).and_then(Value::as_str) else { return Ok(false) };
         if !scope.reaches_record(&object, id) {
             return Ok(false);
@@ -1672,7 +1674,7 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
     let prefix = format!("{ns}::");
     let asks = snap.artifacts.iter().any(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("domain_profile")
         && a.at(&["declaration", "request_log"]).is_some());
-    let kept = snap.artifacts.values().any(|a| a.str_at(&["envelope", "kind"]) == Some("state_and_storage")
+    let kept = snap.artifacts.values().any(|a| a.str_at(&["envelope", "kind"]) == Some("storage")
         && list(a.get("declaration").unwrap_or(&Value::Int(0)), "stores").iter().any(|st| st.str_at(&["store"]) == Some("request_log")));
     if asks && !kept {
         return Err(format!("{ns} asks for a request log, and the platform keeps none"));
@@ -1686,7 +1688,7 @@ fn command_path(ingress: &Value) -> Option<&Value> {
     ingress.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command"))
 }
 
-/// The command grant of a security binding: the actors it admits and the authorization, with any
+/// The command grant of a grant set: the actors it admits and the authorization, with any
 /// account and record guard (U1).
 pub(crate) fn command_grant(binding: &Value) -> Option<&Value> {
     binding.at(&["declaration", "grants"]).map(Value::list).unwrap_or(&[]).iter().find_map(|g| g.get("command"))
@@ -1999,7 +2001,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 }
 
 #[allow(clippy::too_many_arguments)]
-/// What a state step gave: an outcome of its state workflow and its outputs, or a refusal by its guard.
+/// What a state step gave: an outcome of its state operation and its outputs, or a refusal by its guard.
 enum StateDone {
     Gave(String, Map),
     Guarded,
@@ -2217,7 +2219,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &str,
             // an update gives its revision, and never the stored record: only the egress decides what a caller sees (H5)
             Ok(gave("updated", vec![("revision", Value::Int(revision))]))
         }
-        other => Err(format!("a state step names the verb {other}, which no state workflow has")),
+        other => Err(format!("a state step names the verb {other}, which no state operation has")),
     }
 }
 
@@ -2278,7 +2280,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         if let (Some(of), Some(by)) = (intent.str_at(&["declaration", "intent", "inputs", name, "of"]), intent.str_at(&["declaration", "intent", "inputs", name, "by"])) {
             let given = request.get(name).and_then(Value::as_str).unwrap_or("").to_string();
             if !given.is_empty() {
-                let (object, _) = snap.object_type(of)?;
+                let (object, _) = snap.record_type(of)?;
                 let store = records::RecordStore::open(places_at.data.join(&ns).join("domain.db"))?;
                 let found = store.records_of(&object).0.into_iter().find(|(_, r)| r.str_at(&[by]) == Some(given.as_str())).map(|(id, _)| id);
                 if let Some(id) = found {
@@ -2339,7 +2341,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     // for its trigger admits it instead. A caller's command runs only through the command grant
     let auth = if cause.is_some() { 0 } else { security };
     if cause.is_none() && security == 0 {
-        let why = format!("{} has no security binding, so no grant starts it", ran.workflow);
+        let why = format!("{} has no grant set, so no grant starts it", ran.workflow);
         return Ok(stop(ran, None, why));
     }
     if let Some(c) = cause {
@@ -2359,7 +2361,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         // `role` needs a holding in the domain's store (design 2c §9.3)
         let (name, chosen) = split_caller(caller);
         let typed: Vec<(String, String)> = command_grant(decl).and_then(|c| c.get("actors")).map(Value::list).unwrap_or(&[]).iter()
-            .filter_map(|w| w.as_str().and_then(|w| snap.actor_kind(w))).collect();
+            .filter_map(|a| a.as_str().and_then(|a| snap.actor_kind(a))).collect();
         let actor = if typed.is_empty() {
             V::Map(Rc::new(vec![("name".into(), V::Str(caller.into()))]))
         } else {
@@ -2550,8 +2552,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             let outputs = if outcome == "passed" { inputs.clone() } else { Map::default() };
             (outcome, outputs)
         } else if handler.get("state").is_some() {
-            record.module = Some("the platform's state workflow".into());
-            // a run calls only the record state workflows; the record type ones run only in a release
+            record.module = Some("the platform's state operation".into());
+            // a run calls only the record state operations; the record type ones run only in a release
             if !["platform::PBSW_CREATE_RECORD", "platform::PBSW_READ_RECORD", "platform::PBSW_UPDATE_RECORD", "platform::PBSW_DELETE_RECORD"].contains(&contract_name.as_str()) {
                 return Ok(stop(ran, Some(record), format!("a run calls {contract_name}, and only a release changes a record type (decision 3)")));
             }
@@ -2582,7 +2584,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             record.component = Some(component.clone());
             let bound = handler.str_at(&["module"]).unwrap_or("").to_string();
             if bound.is_empty() && !overrides.contains_key(&component) {
-                return Ok(stop(ran, Some(record), format!("{component} has no runtime binding, so the plan names no component for it (3d §6)")));
+                return Ok(stop(ran, Some(record), format!("{component} has no realization binding, so the plan names no component for it (3d §6)")));
             }
             record.module = Some(if overrides.contains_key(&component) { format!("planted, in place of {bound}") } else { bound.clone() });
             // the step earns its fuel from the data it is handed (B1); the node's fuel is only a ceiling
@@ -2949,7 +2951,7 @@ mod tests {
     fn with_subdomains(mut artifacts: HashMap<String, Value>) -> HashMap<String, Value> {
         let mut spaces = std::collections::BTreeSet::new();
         for (id, a) in artifacts.iter_mut() {
-            if !matches!(a.str_at(&["envelope", "kind"]), Some("object_type") | Some("link_type")) || a.str_at(&["declaration", "subdomain"]).is_some() {
+            if !matches!(a.str_at(&["envelope", "kind"]), Some("record_type") | Some("link_type")) || a.str_at(&["declaration", "subdomain"]).is_some() {
                 continue;
             }
             let ns = id.split_once("::").map(|(n, _)| n.to_string()).unwrap_or_default();
@@ -3089,10 +3091,10 @@ mod tests {
         Value::Str(x.to_string())
     }
 
-    /// A trigger with no grant starts nothing: an operation whose plan entry names no security
-    /// binding admits no caller, and its run stops before any step.
+    /// A trigger with no grant starts nothing: an operation whose plan entry names no grant set
+    /// admits no caller, and its run stops before any step.
     #[test]
-    fn an_operation_with_no_security_binding_starts_no_run() {
+    fn an_operation_with_no_grant_set_starts_no_run() {
         let state = std::env::temp_dir().join(format!("pgc-ri2-nogrant-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         let snap = snap(plan(vec![step(STEP_A, vec![end(GO, DONE)])], STEP_A));
@@ -3100,7 +3102,79 @@ mod tests {
         let places = Places { data: state.clone(), ask: None };
         let r = run(&snap, &Host::default(), &places, "op", "ann", &Map::default(), 1_000_000, &HashMap::new()).unwrap();
         assert!(r.path.is_empty(), "no step runs");
-        assert!(r.failure.as_deref().is_some_and(|f| f.contains("has no security binding")), "{:?}", r.failure);
+        assert!(r.failure.as_deref().is_some_and(|f| f.contains("has no grant set")), "{:?}", r.failure);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A snapshot whose one operation `op` admits every caller and runs one step with this handler,
+    /// which routes only the outcome `go`.
+    fn one_step(handler: Value) -> Snapshot {
+        hand_built(&[(1, "d::DBWF_W"), (2, "d::DBTI_W"), (3, "d::DEGS_W"), (4, "d::DBCC_A"), (5, "d::DBCT_A")], &["a", "done", "go", "op"],
+            vec![("d::DEGS_W", grant_set("d::DBWF_W", vec![]))],
+            |w| {
+                let op = map(vec![("operation", w("op")), ("ingress", Value::Int(2)), ("egress", Value::Int(0)), ("workflow", Value::Int(1)),
+                    ("security", Value::Int(3)), ("actors", Value::List(vec![]))]);
+                let step = map(vec![("step", w("a")), ("contract", Value::Int(4)), ("inputs", Value::List(vec![])),
+                    ("on", Value::List(vec![map(vec![("outcome", w("go")), ("end", w("done"))])])), ("handler", handler.clone())]);
+                let wf = map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![])), ("first", w("a")), ("steps", Value::List(vec![step])), ("classes", Value::List(vec![]))]);
+                map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))])
+            })
+    }
+
+    /// Run the operation `op` of [`one_step`] once, in a data folder of its own.
+    fn run_one_step(name: &str, handler: Value) -> Ran {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let places = Places { data: state.clone(), ask: None };
+        let r = run(&one_step(handler), &Host::default(), &places, "op", "ann", &Map::default(), 1_000_000, &HashMap::new()).unwrap();
+        let _ = std::fs::remove_dir_all(&state);
+        r
+    }
+
+    /// The runtime routes only the outcomes a step names. Construction refuses a step that leaves one
+    /// out, and an outcome that still arrives with no route stops the run (EX-6).
+    #[test]
+    fn an_outcome_its_step_does_not_route_stops_the_run() {
+        let r = run_one_step("unrouted", map(vec![("check", Value::List(vec![]))]));
+        assert!(r.failure.as_deref().is_some_and(|f| f.contains("gave outcome passed, which its step does not route")), "{:?}", r.failure);
+        assert!(r.announced.is_empty() && r.run.is_none(), "a stopped run commits nothing");
+    }
+
+    /// The runtime loads a component only from the snapshot, by the digest its binding names. It
+    /// looks nowhere else for one the snapshot lacks, so the run stops.
+    #[test]
+    fn a_component_the_snapshot_lacks_stops_the_run() {
+        let handler = map(vec![("component", Value::Int(5)), ("binding", Value::Int(0)), ("module", s(&digest(b"no such component"))),
+            ("base", Value::Int(1)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]);
+        let r = run_one_step("lacking", handler);
+        assert!(r.failure.as_deref().is_some_and(|f| f.contains("the snapshot holds no component leaf for d::DBCT_A")), "{:?}", r.failure);
+    }
+
+    #[test]
+    fn an_operation_the_snapshot_does_not_declare_is_refused() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-undeclared-{}", std::process::id()));
+        let places = Places { data: state.clone(), ask: None };
+        let snap = one_step(map(vec![("check", Value::List(vec![]))]));
+        assert!(!snap.admits("other", "ann"));
+        let why = run(&snap, &Host::default(), &places, "other", "ann", &Map::default(), 1_000_000, &HashMap::new()).err().unwrap();
+        assert_eq!(why, "the plan serves no operation other");
+        assert!(!state.exists(), "nothing ran, so nothing was written");
+    }
+
+    /// Each run leaves one execution record: a run a rule refused, and a run that stopped at a step.
+    #[test]
+    fn every_run_leaves_its_record_a_refused_one_included() {
+        let state = two_accounts("records");
+        let evidence = state.join("evidence");
+        let (snap, places) = guarded(&state);
+        let mut seen = Vec::new();
+        for (caller, contact) in [("carol", "1"), ("ann", "1")] {
+            let request = Map(vec![("contact".into(), s(contact))]);
+            let (_, id) = serve_one(&snap, &Host::default(), &places, &evidence, "op", caller, &request, 1_000_000, &HashMap::new()).unwrap();
+            let record = from_canonical(&std::fs::read(evidence.join(format!("{id}.json"))).unwrap()).unwrap();
+            seen.push(record.at(&["determinative", "consequence"]).or_else(|| record.get("consequence")).and_then(Value::as_str).unwrap_or("").to_string());
+        }
+        assert_eq!(seen, ["refused_by_rule", "refused_closure_failure"]);
         let _ = std::fs::remove_dir_all(&state);
     }
 
@@ -3109,9 +3183,9 @@ mod tests {
     const CONTACT: i64 = 100_004;
 
     /// A snapshot whose one operation names a contact, under an ingress that checks the record.
-    /// The object type `contact` of the domain `d`, keyed by `email`, with that one field.
+    /// The record type `contact` of the domain `d`, keyed by `email`, with that one field.
     fn contact_keyed_by_email(required: bool) -> Value {
-        map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+        map(vec![("envelope", map(vec![("kind", s("record_type"))])), ("declaration", map(vec![
             ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")), ("key", s("email")),
             ("fields", Value::List(vec![map(vec![("name", s("email")), ("required", Value::Bool(required)), ("type", s("text"))])])),
         ]))])
@@ -3125,7 +3199,7 @@ mod tests {
         let state = std::env::temp_dir().join(format!("pgc-ri2-loosens-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         let (mut snap, _) = guarded(&state);
-        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(true));
+        snap.artifacts.insert("d::DPRT_CONTACT".into(), contact_keyed_by_email(true));
         activate_now(&snap, &state).unwrap();
         let path = state.join("d").join("domain.db");
         let mut store = records::RecordStore::open(path.clone()).unwrap();
@@ -3135,7 +3209,7 @@ mod tests {
         }
         store.commit().unwrap();
         drop(store);
-        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(false));
+        snap.artifacts.insert("d::DPRT_CONTACT".into(), contact_keyed_by_email(false));
         let calls = activate_now(&snap, &state).unwrap();
         assert!(calls.iter().any(|(_, k, o)| k == "contact" && o == "updated"));
         let mut store = records::RecordStore::open(path.clone()).unwrap();
@@ -3146,31 +3220,31 @@ mod tests {
         let view = std::fs::read_to_string(state.join("d").join("test.json")).unwrap();
         assert!(view.contains("ben@x.org") && !view.contains("ann@x.org"), "{view}");
         drop(store);
-        snap.artifacts.insert("d::DPOT_CONTACT".into(), contact_keyed_by_email(true));
+        snap.artifacts.insert("d::DPRT_CONTACT".into(), contact_keyed_by_email(true));
         assert!(activate_now(&snap, &state).unwrap_err().contains("becomes required"));
         let store = records::RecordStore::open(path).unwrap();
         assert!(write_views(&snap, "d", &store, &state).unwrap_err().contains("holds no `email`, its key"));
     }
 
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (6, "d::DESB_W"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (4, "d::DBTI_T"), (6, "d::DEGS_W"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
         let ot = |object: &str, owner: Option<&str>| {
             let mut d = vec![("object", s(object))];
             if let Some(o) = owner { d.push(("object_owner", s(o))); }
-            map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(d))])
+            map(vec![("envelope", map(vec![("kind", s("record_type"))])), ("declaration", map(d))])
         };
-        artifacts.insert("d::DPOT_ACCOUNT".into(), ot("account", None));
-        artifacts.insert("d::DPOT_CONTACT".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DESB_W".into(), map(vec![("envelope", map(vec![("kind", s("domain_security_binding"))])), ("declaration", map(vec![
+        artifacts.insert("d::DPRT_ACCOUNT".into(), ot("account", None));
+        artifacts.insert("d::DPRT_CONTACT".into(), ot("contact", Some("account")));
+        artifacts.insert("d::DEGS_W".into(), map(vec![("envelope", map(vec![("kind", s("grant_set"))])), ("declaration", map(vec![
             ("workflow", s("d::DBWF_W")),
             ("grants", Value::List(vec![map(vec![("grant", s("command")), ("command", map(vec![("authorization", map(vec![
             ("when", s("actor.name != ''")),
             ("refuses_with", s("Not authorized.")),
-            ("account", map(vec![("object_type", s("d::DPOT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
-            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("object_type", s("d::DPOT_CONTACT"))])])),
+            ("account", map(vec![("record_type", s("d::DPRT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
+            ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("record_type", s("d::DPRT_CONTACT"))])])),
         ]))]))])]))]))]));
         let op = map(vec![("operation", Value::Int(OP)), ("ingress", Value::Int(4)), ("egress", Value::Int(0)), ("workflow", Value::Int(WF)),
             ("security", Value::Int(6)), ("actors", Value::List(vec![]))]);
@@ -3194,21 +3268,21 @@ mod tests {
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         pgc_ri2_host::Records::call(&mut store, br#"{"op":"create","record":{"account":"1","name":"Carol"},"type":"contact"}"#).unwrap();
         store.commit().unwrap();
-        let with_field = |required: bool| map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+        let with_field = |required: bool| map(vec![("envelope", map(vec![("kind", s("record_type"))])), ("declaration", map(vec![
             ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")),
             ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(required)), ("type", s("text"))])])),
         ]))]);
         // a new required field needs a declared migration
-        snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(true));
+        snap.artifacts.insert("d::DPRT_CONTACT".into(), with_field(true));
         assert!(activate_now(&snap, &state).unwrap_err().contains("is required"));
         // a new optional field takes its empty value in every record
-        snap.artifacts.insert("d::DPOT_CONTACT".into(), with_field(false));
+        snap.artifacts.insert("d::DPRT_CONTACT".into(), with_field(false));
         assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account ready", "contact updated"]);
         let store = records::RecordStore::open(path.clone()).unwrap();
         assert_eq!(store.records_of("contact").get("1").and_then(|r| r.str_at(&["phone"])), Some(""));
         assert_eq!(store.part("types").get("contact").and_then(|t| t.get("revision").cloned()), Some(Value::Int(2)));
         // a type the snapshot no longer seals retires once no record of it remains
-        snap.artifacts.remove("d::DPOT_CONTACT");
+        snap.artifacts.remove("d::DPRT_CONTACT");
         assert!(activate_now(&snap, &state).unwrap_err().contains("1 of its records remain"));
         let mut store = records::RecordStore::open(path.clone()).unwrap();
         pgc_ri2_host::Records::call(&mut store, br#"{"id":"1","op":"remove","type":"contact"}"#).unwrap();
@@ -3216,7 +3290,7 @@ mod tests {
         assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account ready", "contact retired"]);
         assert!(records::RecordStore::open(path.clone()).unwrap().part("types").get("contact").is_none());
         // the last type retires too, and the domain's store then holds no type
-        snap.artifacts.remove("d::DPOT_ACCOUNT");
+        snap.artifacts.remove("d::DPRT_ACCOUNT");
         assert_eq!(outcomes(activate_now(&snap, &state).unwrap()), ["account retired"]);
         assert!(records::RecordStore::open(path).unwrap().part("types").0.is_empty());
     }
@@ -3228,7 +3302,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         let (mut snap, _) = guarded(&state);
         activate_now(&snap, &state).unwrap();
-        snap.artifacts.remove("d::DPOT_ACCOUNT");
+        snap.artifacts.remove("d::DPRT_ACCOUNT");
         assert!(activate_now(&snap, &state).unwrap_err().contains("still depends on it"));
     }
 
@@ -3247,7 +3321,7 @@ mod tests {
         let path = state.join("d").join("domain.db");
         let before = std::fs::read(&path).unwrap();
         let mut new = guarded(&state).0;
-        new.artifacts.insert("d::DPOT_CONTACT".into(), map(vec![("envelope", map(vec![("kind", s("object_type"))])), ("declaration", map(vec![
+        new.artifacts.insert("d::DPRT_CONTACT".into(), map(vec![("envelope", map(vec![("kind", s("record_type"))])), ("declaration", map(vec![
             ("object", s("contact")), ("object_owner", s("account")), ("subdomain", s("d::DPSD_TEST")),
             ("fields", Value::List(vec![map(vec![("name", s("phone")), ("required", Value::Bool(false)), ("type", s("text"))])])),
         ]))]));
@@ -3274,7 +3348,7 @@ mod tests {
         // READ_RECORD_TYPE answers with the definition and revision the store holds
         let (outcome, read) = read_record_type(&new, &state, "d", "contact", Some(2)).unwrap();
         assert_eq!((outcome.as_str(), read.get("revision")), ("found", Some(&Value::Int(2))));
-        assert_eq!(read.get("definition").and_then(|d| d.str_at(&["declared_by"])), Some("d::DPOT_CONTACT"));
+        assert_eq!(read.get("definition").and_then(|d| d.str_at(&["declared_by"])), Some("d::DPRT_CONTACT"));
         assert_eq!(read_record_type(&new, &state, "d", "contact", None).unwrap().0, "found");
         assert_eq!(read_record_type(&new, &state, "d", "contact", Some(1)).unwrap().0, "not_found");
         assert!(read_record_type(&new, &state, "d", "invoice", None).unwrap_err().contains("seals no such record type"));
@@ -3295,12 +3369,12 @@ mod tests {
         map(vec![("envelope", map(vec![("kind", s(kind))])), ("declaration", map(decl))])
     }
 
-    /// A security binding whose command grant admits every caller, with the grants given beside it.
-    fn security_binding(workflow: &str, grants: Vec<Value>) -> Value {
+    /// A grant set whose command grant admits every caller, with the grants given beside it.
+    fn grant_set(workflow: &str, grants: Vec<Value>) -> Value {
         let mut all = vec![map(vec![("grant", s("command")), ("command", map(vec![("authorization", map(vec![
             ("when", s("true")), ("refuses_with", s("Not authorized.")), ("checked", s("before_the_entries"))]))]))])];
         all.extend(grants);
-        artifact("domain_security_binding", vec![("workflow", s(workflow)), ("grants", Value::List(all))])
+        artifact("grant_set", vec![("workflow", s(workflow)), ("grants", Value::List(all))])
     }
 
     fn grant(name: &str, trigger: &str, fields: Vec<(&str, Value)>) -> Value {
@@ -3321,7 +3395,7 @@ mod tests {
     fn a_service_request_crosses_once_and_its_reply_settles_the_record() {
         let data = std::env::temp_dir().join(format!("pgc-ri2-request-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
-        let listener = || artifact("listener", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]);
+        let listener = || artifact("delivery", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]);
         let field = |n: &str| map(vec![("name", s(n)), ("required", Value::Bool(true)), ("type", s("text"))]);
         let txt = || map(vec![("holds", s("text"))]);
         let routes = |w: &dyn Fn(&str) -> Value, ok: &[&str], end: &str| Value::List(["created", "updated", "duplicate", "not_found", "out_of_state", "conflict", "refused"].iter()
@@ -3333,17 +3407,17 @@ mod tests {
 
         // the caller: `ask` creates an item waiting and asks p::DBSC_PING about it; `settle` takes the reply
         let caller = hand_built(&[(1, "c::DBWF_ASK"), (2, "c::DBWF_SETTLE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_UPDATE_RECORD"),
-            (5, "c::DBTI_ASK"), (6, "c::DBTI_SETTLE"), (7, "c::DPOT_ITEM"), (8, "c::DPCN_C"), (9, "platform::PPLS_LISTENER"), (10, "c::DESB_ASK"), (11, "c::DESB_SETTLE")], &words, vec![
-            ("c::DESB_ASK", security_binding("c::DBWF_ASK", vec![])),
-            ("c::DESB_SETTLE", security_binding("c::DBWF_SETTLE", vec![grant("reply_ping_pinged", "reply", vec![("contract", s("p::DBSC_PING")), ("outcome", s("pinged"))])])),
-            ("c::DPOT_ITEM", artifact("object_type", vec![("object", s("item")), ("fields", Value::List(vec![field("text")]))])),
-            ("c::DBWF_ASK", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
-                ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("to", s("waiting"))])]))])),
+            (5, "c::DBTI_ASK"), (6, "c::DBTI_SETTLE"), (7, "c::DPRT_ITEM"), (8, "c::DPCN_C"), (9, "platform::PPLS_LISTENER"), (10, "c::DEGS_ASK"), (11, "c::DEGS_SETTLE")], &words, vec![
+            ("c::DEGS_ASK", grant_set("c::DBWF_ASK", vec![])),
+            ("c::DEGS_SETTLE", grant_set("c::DBWF_SETTLE", vec![grant("reply_ping_pinged", "reply", vec![("contract", s("p::DBSC_PING")), ("outcome", s("pinged"))])])),
+            ("c::DPRT_ITEM", artifact("record_type", vec![("object", s("item")), ("fields", Value::List(vec![field("text")]))])),
+            ("c::DBWF_ASK", artifact("atomic_workflow", vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("to", s("waiting"))])]))])),
                 ("requests", Value::List(vec![map(vec![("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
                     ("takes", Value::List(vec![map(vec![("field", s("reference")), ("from", s("reference"))]), map(vec![("field", s("text")), ("from", s("text"))])]))])]))])),
-            ("c::DBWF_SETTLE", artifact("workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPOT_ITEM"))]))])), ("key", s("item")),
-                ("affects", Value::List(vec![map(vec![("target", s("c::DPOT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
-            ("c::DBTI_SETTLE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("reply", map(vec![
+            ("c::DBWF_SETTLE", artifact("atomic_workflow", vec![("ingress", s("c::DBTI_SETTLE")), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPRT_ITEM"))]))])), ("key", s("item")),
+                ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
+            ("c::DBTI_SETTLE", artifact("ingress", vec![("paths", Value::List(vec![map(vec![("reply", map(vec![
                 ("contract", s("p::DBSC_PING")), ("outcome", s("pinged")),
                 ("inputs", Value::List(vec![map(vec![("input", s("item")), ("from", s("about"))])])), ("when", map(vec![("in", Value::List(vec![s("waiting")]))]))]))])]))])),
             ("c::DPCN_C", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
@@ -3362,13 +3436,13 @@ mod tests {
             ]))]));
 
         // the provider: its service path takes p::DBSC_PING, and `ping` keeps a pong
-        let provider = hand_built(&[(1, "p::DBWF_PING"), (3, "platform::PBSW_CREATE_RECORD"), (5, "p::DBTI_PING"), (7, "p::DPOT_PONG"), (8, "p::DPCN_P"),
-            (9, "p::DBSC_PING"), (10, "platform::PPLS_LISTENER"), (11, "p::DESB_PING")], &words, vec![
-            ("p::DESB_PING", security_binding("p::DBWF_PING", vec![grant("request_ping", "service", vec![("contract", s("p::DBSC_PING")), ("from", s("c"))])])),
-            ("p::DPOT_PONG", artifact("object_type", vec![("object", s("pong")), ("fields", Value::List(vec![field("reference"), field("text")]))])),
-            ("p::DBWF_PING", artifact("workflow", vec![("ingress", s("p::DBTI_PING")), ("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
-                ("affects", Value::List(vec![map(vec![("target", s("p::DPOT_PONG")), ("to", s("kept"))])]))]))])),
-            ("p::DBTI_PING", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
+        let provider = hand_built(&[(1, "p::DBWF_PING"), (3, "platform::PBSW_CREATE_RECORD"), (5, "p::DBTI_PING"), (7, "p::DPRT_PONG"), (8, "p::DPCN_P"),
+            (9, "p::DBSC_PING"), (10, "platform::PPLS_LISTENER"), (11, "p::DEGS_PING")], &words, vec![
+            ("p::DEGS_PING", grant_set("p::DBWF_PING", vec![grant("request_ping", "service", vec![("contract", s("p::DBSC_PING")), ("from", s("c"))])])),
+            ("p::DPRT_PONG", artifact("record_type", vec![("object", s("pong")), ("fields", Value::List(vec![field("reference"), field("text")]))])),
+            ("p::DBWF_PING", artifact("atomic_workflow", vec![("ingress", s("p::DBTI_PING")), ("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("p::DPRT_PONG")), ("to", s("kept"))])]))]))])),
+            ("p::DBTI_PING", artifact("ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
                 ("contract", s("p::DBSC_PING")),
                 ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]))])]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
@@ -3429,7 +3503,7 @@ mod tests {
         assert!(deliver(&provider, &host, &places, &evidence, 1_000_000, &HashMap::new(), "p").unwrap().is_empty());
     }
 
-    /// A workflow calls one state workflow several times, each call a step of its own (F8). One run
+    /// A workflow calls one state operation several times, each call a step of its own (F8). One run
     /// creates two notes and a tag: each create gives its own identifier. When the last create finds
     /// its value in use, the run declines, and none of its creates stays: no record, no reservation
     /// and no event.
@@ -3437,7 +3511,7 @@ mod tests {
     fn several_creates_commit_together_or_not_at_all() {
         let state = std::env::temp_dir().join(format!("pgc-ri2-creates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
-        let ids = [(1, "d::DBWF_W"), (3, "platform::PBSW_CREATE_RECORD"), (4, "d::DBTI_T"), (6, "d::DPOT_NOTE"), (7, "d::DPOT_TAG"), (8, "d::DESB_W")];
+        let ids = [(1, "d::DBWF_W"), (3, "platform::PBSW_CREATE_RECORD"), (4, "d::DBTI_T"), (6, "d::DPRT_NOTE"), (7, "d::DPRT_TAG"), (8, "d::DEGS_W")];
         let words = ["accepted", "body", "create", "created", "duplicate", "label", "made", "make", "note_one", "note_two", "refused", "tag", "taken"];
         let w = |x: &str| Value::Int(WORDS + words.iter().position(|y| *y == x).unwrap() as i64);
         let mut names: HashMap<i64, String> = ids.iter().map(|(a, n)| (*a, n.to_string())).collect();
@@ -3448,15 +3522,15 @@ mod tests {
             if unique { f.push(("unique_within", s("service"))); }
             map(f)
         };
-        let ot = |object: &str, fields: Vec<Value>| map(vec![("envelope", map(vec![("kind", s("object_type"))])),
+        let ot = |object: &str, fields: Vec<Value>| map(vec![("envelope", map(vec![("kind", s("record_type"))])),
             ("declaration", map(vec![("object", s(object)), ("fields", Value::List(fields))]))]);
         let mut artifacts: HashMap<String, Value> = ids.iter().map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
-        artifacts.insert("d::DPOT_NOTE".into(), ot("note", vec![field("body", false)]));
-        artifacts.insert("d::DPOT_TAG".into(), ot("tag", vec![field("label", true)]));
-        artifacts.insert("d::DESB_W".into(), security_binding("d::DBWF_W", vec![]));
-        artifacts.insert("d::DBWF_W".into(), map(vec![("envelope", map(vec![("kind", s("workflow"))])), ("declaration", map(vec![("intent", map(vec![
+        artifacts.insert("d::DPRT_NOTE".into(), ot("note", vec![field("body", false)]));
+        artifacts.insert("d::DPRT_TAG".into(), ot("tag", vec![field("label", true)]));
+        artifacts.insert("d::DEGS_W".into(), grant_set("d::DBWF_W", vec![]));
+        artifacts.insert("d::DBWF_W".into(), map(vec![("envelope", map(vec![("kind", s("atomic_workflow"))])), ("declaration", map(vec![("intent", map(vec![
             ("inputs", map(vec![("body", map(vec![("holds", s("text"))])), ("label", map(vec![("holds", s("text"))]))])),
-            ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_NOTE")), ("to", s("made"))]), map(vec![("target", s("d::DPOT_TAG")), ("to", s("made"))])])),
+            ("affects", Value::List(vec![map(vec![("target", s("d::DPRT_NOTE")), ("to", s("made"))]), map(vec![("target", s("d::DPRT_TAG")), ("to", s("made"))])])),
         ]))]))]));
         let create = |rt: i64| map(vec![("state", w("create")), ("record_type", Value::Int(rt)), ("guard", Value::List(vec![])), ("erases", Value::List(vec![])),
             ("visible", Value::List(vec![])), ("at_most", Value::Int(0)), ("answers", Value::Int(0)), ("states", Value::List(vec![])), ("when_none", Value::Int(0))]);
@@ -3509,18 +3583,18 @@ mod tests {
         let _ = std::fs::remove_dir_all(&state);
         let words = ["accepted", "close", "closed", "conflict", "create", "create_wallet", "created", "duplicate", "not_found", "open", "opened", "out_of_state",
             "refused", "stage", "update", "update_wallet", "updated", "user"];
-        let owner = || map(vec![("user", map(vec![("holds", s("reference")), ("of", s("d::DPOT_USER"))]))]);
+        let owner = || map(vec![("user", map(vec![("holds", s("reference")), ("of", s("d::DPRT_USER"))]))]);
         let snap = hand_built(&[(1, "d::DBWF_OPEN"), (2, "d::DBWF_CLOSE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_UPDATE_RECORD"), (5, "d::DBTI_OPEN"),
-            (6, "d::DBTI_CLOSE"), (7, "d::DPOT_WALLET"), (8, "d::DESB_OPEN"), (9, "d::DESB_CLOSE")], &words, vec![
-            ("d::DESB_OPEN", security_binding("d::DBWF_OPEN", vec![])),
-            ("d::DESB_CLOSE", security_binding("d::DBWF_CLOSE", vec![])),
-            ("d::DPOT_WALLET", artifact("object_type", vec![("object", s("wallet")), ("fields", Value::List(vec![
-                map(vec![("name", s("user")), ("required", Value::Bool(true)), ("type", s("reference")), ("of", s("d::DPOT_USER"))]),
+            (6, "d::DBTI_CLOSE"), (7, "d::DPRT_WALLET"), (8, "d::DEGS_OPEN"), (9, "d::DEGS_CLOSE")], &words, vec![
+            ("d::DEGS_OPEN", grant_set("d::DBWF_OPEN", vec![])),
+            ("d::DEGS_CLOSE", grant_set("d::DBWF_CLOSE", vec![])),
+            ("d::DPRT_WALLET", artifact("record_type", vec![("object", s("wallet")), ("fields", Value::List(vec![
+                map(vec![("name", s("user")), ("required", Value::Bool(true)), ("type", s("reference")), ("of", s("d::DPRT_USER"))]),
                 map(vec![("name", s("stage")), ("required", Value::Bool(true)), ("role", s("lifecycle")), ("type", s("text"))])]))])),
-            ("d::DBWF_OPEN", artifact("workflow", vec![("intent", map(vec![("inputs", owner()),
-                ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_WALLET")), ("to", s("open"))])]))]))])),
-            ("d::DBWF_CLOSE", artifact("workflow", vec![("intent", map(vec![("inputs", owner()), ("key", s("user")),
-                ("affects", Value::List(vec![map(vec![("target", s("d::DPOT_WALLET")), ("from", s("open")), ("to", s("closed")), ("every", s("user"))])]))]))])),
+            ("d::DBWF_OPEN", artifact("atomic_workflow", vec![("intent", map(vec![("inputs", owner()),
+                ("affects", Value::List(vec![map(vec![("target", s("d::DPRT_WALLET")), ("to", s("open"))])]))]))])),
+            ("d::DBWF_CLOSE", artifact("atomic_workflow", vec![("intent", map(vec![("inputs", owner()), ("key", s("user")),
+                ("affects", Value::List(vec![map(vec![("target", s("d::DPRT_WALLET")), ("from", s("open")), ("to", s("closed")), ("every", s("user"))])]))]))])),
         ], |w| {
             let op = |name: &str, wf: i64, ing: i64, sec: i64| map(vec![("operation", w(name)), ("ingress", Value::Int(ing)), ("egress", Value::Int(0)),
                 ("workflow", Value::Int(wf)), ("security", Value::Int(sec)), ("actors", Value::List(vec![]))]);
@@ -3562,8 +3636,8 @@ mod tests {
         std::fs::create_dir_all(secret_path(&data, "c").parent().unwrap()).unwrap();
         std::fs::write(secret_path(&data, "c"), "11".repeat(32)).unwrap();
         let takes = |field: &str, from: &str| map(vec![("field", s(field)), ("from", s(from))]);
-        let snap = hand_built(&[(1, "c::DBWF_ASK")], &[], vec![("c::DBWF_ASK", artifact("workflow", vec![
-            ("intent", map(vec![("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("c::DPOT_CONTACT"))])), ("note", map(vec![("holds", s("text"))]))]))])),
+        let snap = hand_built(&[(1, "c::DBWF_ASK")], &[], vec![("c::DBWF_ASK", artifact("atomic_workflow", vec![
+            ("intent", map(vec![("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("c::DPRT_CONTACT"))])), ("note", map(vec![("holds", s("text"))]))]))])),
             ("requests", Value::List(vec![map(vec![("about", s("forget_request")), ("contract", s("p::DBSC_FORGET")), ("on", s("asked")),
                 ("takes", Value::List(vec![takes("note", "note"), takes("reference", "contact")]))])]))]))], |_| map(vec![]));
         let mut ran = ran_that(false);
@@ -3637,14 +3711,14 @@ mod tests {
     }
 
     fn refused_by(r: &Ran, rule: &str) -> bool {
-        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DESB_W#{rule}").as_str()) && r.path.is_empty()
+        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DEGS_W#{rule}").as_str()) && r.path.is_empty()
             && r.says.as_deref() == Some("Not authorized.")
     }
 
     #[test]
     fn the_owner_reaches_their_own_record() {
         let r = ask(&two_accounts("own"), "ann", "1");
-        assert!(r.rules.contains(&("d::DESB_W#on_record".to_string(), true)));
+        assert!(r.rules.contains(&("d::DEGS_W#on_record".to_string(), true)));
         assert!(r.refused_by.is_none(), "the run goes on to its first step");
     }
 
@@ -3664,11 +3738,11 @@ mod tests {
     }
 
     #[test]
-    fn a_plan_that_checks_records_of_no_object_type_is_refused() {
+    fn a_plan_that_checks_records_of_no_record_type_is_refused() {
         let (mut snap, _) = guarded(&two_accounts("plan"));
         assert!(snap.check_plan().is_ok());
-        snap.artifacts.remove("d::DPOT_CONTACT");
-        assert!(snap.check_plan().unwrap_err().contains("d::DPOT_CONTACT"));
+        snap.artifacts.remove("d::DPRT_CONTACT");
+        assert!(snap.check_plan().unwrap_err().contains("d::DPRT_CONTACT"));
     }
 
 
@@ -3790,9 +3864,9 @@ mod tests {
 
     fn snap_with_thing() -> Snapshot {
         let mut snap = snap(map(vec![]));
-        snap.artifacts.insert("d::DPOT_THING".into(), map(vec![("declaration", map(vec![("object", s("thing"))]))]));
+        snap.artifacts.insert("d::DPRT_THING".into(), map(vec![("declaration", map(vec![("object", s("thing"))]))]));
         snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing")),
-            ("carries", map(vec![("thing", map(vec![("of", s("d::DPOT_THING"))]))]))]))]));
+            ("carries", map(vec![("thing", map(vec![("of", s("d::DPRT_THING"))]))]))]))]));
         snap
     }
 
@@ -3823,11 +3897,11 @@ mod tests {
     fn a_deadline_takes_its_time_event_only_while_the_record_waits() {
         let snap = snap_with_thing();
         let deadline = |after: i64| Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), deadline: true, kind: "deadline",
-            path: map(vec![("record", s("d::DPOT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
+            path: map(vec![("record", s("d::DPRT_THING")), ("state", s("placed")), ("after", Value::Int(after))]) };
         let at = "2026-12-11T09:00:00.000Z";
-        let ev = time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap();
-        assert_eq!(ev, time_event("d::DPOT_THING", "1", "placed", at, 60).unwrap(), "the same facts give the same event");
-        assert_ne!(ev.str_at(&["event_id"]), time_event("d::DPOT_THING", "1", "placed", "2026-12-11T09:00:00.001Z", 60).unwrap().str_at(&["event_id"]));
+        let ev = time_event("d::DPRT_THING", "1", "placed", at, 60).unwrap();
+        assert_eq!(ev, time_event("d::DPRT_THING", "1", "placed", at, 60).unwrap(), "the same facts give the same event");
+        assert_ne!(ev.str_at(&["event_id"]), time_event("d::DPRT_THING", "1", "placed", "2026-12-11T09:00:00.001Z", 60).unwrap().str_at(&["event_id"]));
         let log = vec![map(vec![("at", s(at)), ("time_event", ev.clone())])];
         let (path, store) = store_with("deadline", "placed", at);
         let own = store.log();
@@ -3848,7 +3922,7 @@ mod tests {
     /// service path at once, under a permit, and takes the reply's fields into its run. The fields
     /// reach no public response, no trail, no store of the caller's and no evidence record. With no
     /// asker or no permit, the step ends in `no_reply`; nobody waits on a queued contract; and the
-    /// provider answers only a member its own security binding grants.
+    /// provider answers only a member its own grant set grants.
     #[test]
     fn an_interactive_request_answers_the_asking_run_and_leaves_no_trace() {
         let data = std::env::temp_dir().join(format!("pgc-ri2-ask-{}", std::process::id()));
@@ -3865,24 +3939,24 @@ mod tests {
 
         // the provider keeps contacts, and its service path answers p::DBSC_ADDRESS with a contact's record
         let provider = hand_built(&[(1, "p::DBWF_ADD"), (2, "p::DBWF_RESOLVE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_READ_RECORD"),
-            (5, "p::DBTI_ADD"), (6, "p::DBTI_RESOLVE"), (7, "p::DPOT_CONTACT"), (8, "p::DPCN_P"), (9, "p::DBSC_ADDRESS"), (10, "p::DBSC_QUEUED"),
-            (11, "platform::PPLS_LISTENER"), (12, "p::DBTE_RESOLVE"), (13, "p::DESB_ADD"), (14, "p::DESB_RESOLVE")], &words, vec![
-            ("p::DESB_ADD", security_binding("p::DBWF_ADD", vec![])),
-            ("p::DESB_RESOLVE", security_binding("p::DBWF_RESOLVE", vec![grant("request_address", "service", vec![("contract", s("p::DBSC_ADDRESS")), ("from", s("c"))])])),
-            ("p::DPOT_CONTACT", artifact("object_type", vec![("object", s("contact")), ("fields", Value::List(vec![field("address")]))])),
-            ("p::DBWF_ADD", artifact("workflow", vec![("intent", map(vec![("inputs", map(vec![("address", txt())])),
-                ("affects", Value::List(vec![map(vec![("target", s("p::DPOT_CONTACT")), ("to", s("kept"))])]))]))])),
-            ("p::DBWF_RESOLVE", artifact("workflow", vec![("ingress", s("p::DBTI_RESOLVE")), ("intent", map(vec![("operation", s("resolve")),
-                ("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("p::DPOT_CONTACT"))]))])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPOT_CONTACT")]))]))])),
-            ("p::DBTI_RESOLVE", artifact("transport_ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
+            (5, "p::DBTI_ADD"), (6, "p::DBTI_RESOLVE"), (7, "p::DPRT_CONTACT"), (8, "p::DPCN_P"), (9, "p::DBSC_ADDRESS"), (10, "p::DBSC_QUEUED"),
+            (11, "platform::PPLS_LISTENER"), (12, "p::DBTE_RESOLVE"), (13, "p::DEGS_ADD"), (14, "p::DEGS_RESOLVE")], &words, vec![
+            ("p::DEGS_ADD", grant_set("p::DBWF_ADD", vec![])),
+            ("p::DEGS_RESOLVE", grant_set("p::DBWF_RESOLVE", vec![grant("request_address", "service", vec![("contract", s("p::DBSC_ADDRESS")), ("from", s("c"))])])),
+            ("p::DPRT_CONTACT", artifact("record_type", vec![("object", s("contact")), ("fields", Value::List(vec![field("address")]))])),
+            ("p::DBWF_ADD", artifact("atomic_workflow", vec![("intent", map(vec![("inputs", map(vec![("address", txt())])),
+                ("affects", Value::List(vec![map(vec![("target", s("p::DPRT_CONTACT")), ("to", s("kept"))])]))]))])),
+            ("p::DBWF_RESOLVE", artifact("atomic_workflow", vec![("ingress", s("p::DBTI_RESOLVE")), ("intent", map(vec![("operation", s("resolve")),
+                ("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("p::DPRT_CONTACT"))]))])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPRT_CONTACT")]))]))])),
+            ("p::DBTI_RESOLVE", artifact("ingress", vec![("paths", Value::List(vec![map(vec![("service", map(vec![
                 ("contract", s("p::DBSC_ADDRESS")),
                 ("inputs", Value::List(vec![map(vec![("input", s("contact")), ("field", s("reference"))])]))]))])]))])),
-            ("p::DBTE_RESOLVE", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
+            ("p::DBTE_RESOLVE", artifact("egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
             ("p::DBSC_ADDRESS", artifact("service_contract", vec![("service", s("address")), ("delivery", s("interactive")), ("reply_within", Value::Int(30)),
                 ("replies", Value::List(vec![map(vec![("outcome", s("found_it")), ("gives", map(vec![("address", map(vec![("holds", s("text"))]))]))])]))])),
             ("p::DBSC_QUEUED", artifact("service_contract", vec![("delivery", s("queued")), ("reply_within", Value::Int(30)), ("replies", Value::List(vec![]))])),
-            ("platform::PPLS_LISTENER", artifact("listener", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))])),
+            ("platform::PPLS_LISTENER", artifact("delivery", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
             ("operations", Value::List(vec![op(w, "add", 1, 5, 0, 13), op(w, "resolve", 2, 6, 12, 14)])),
             ("workflows", Value::List(vec![
@@ -3899,10 +3973,10 @@ mod tests {
             ]))]));
 
         // the caller asks for the address in a step of its own run, and keeps nothing
-        let caller = hand_built(&[(1, "c::DBWF_NOTIFY"), (5, "c::DBTI_NOTIFY"), (6, "c::DBTE_NOTIFY"), (7, "c::DESB_NOTIFY")], &words, vec![
-            ("c::DESB_NOTIFY", security_binding("c::DBWF_NOTIFY", vec![])),
-            ("c::DBWF_NOTIFY", artifact("workflow", vec![("intent", map(vec![("operation", s("notify")), ("inputs", map(vec![("reference", txt())]))]))])),
-            ("c::DBTE_NOTIFY", artifact("transport_egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
+        let caller = hand_built(&[(1, "c::DBWF_NOTIFY"), (5, "c::DBTI_NOTIFY"), (6, "c::DBTE_NOTIFY"), (7, "c::DEGS_NOTIFY")], &words, vec![
+            ("c::DEGS_NOTIFY", grant_set("c::DBWF_NOTIFY", vec![])),
+            ("c::DBWF_NOTIFY", artifact("atomic_workflow", vec![("intent", map(vec![("operation", s("notify")), ("inputs", map(vec![("reference", txt())]))]))])),
+            ("c::DBTE_NOTIFY", artifact("egress", vec![("normalization", Value::List(vec![map(vec![("output", s("address"))])]))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
             ("operations", Value::List(vec![op(w, "notify", 1, 5, 6, 7)])),
             ("workflows", Value::List(vec![
@@ -3953,7 +4027,7 @@ mod tests {
         let (unpermitted, _) = serve(&caller, &host, &ask(vec![]), &evidence, "notify", "web", &request, 1_000_000, &HashMap::new()).unwrap();
         assert_eq!(unpermitted.outcome, "unreached");
         assert!(answer(&provider, &host, &alone, &evidence, 1_000_000, "p", "c", "p::DBSC_QUEUED", &request).is_err(), "nobody waits on a queued contract");
-        // a member no grant of the provider's security binding names gets no reply at all
+        // a member no grant of the provider's grant set names gets no reply at all
         assert!(answer(&provider, &host, &alone, &evidence, 1_000_000, "p", "x", "p::DBSC_ADDRESS", &request).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&data);
     }

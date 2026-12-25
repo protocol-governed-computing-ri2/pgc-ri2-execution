@@ -1,5 +1,4 @@
-//! The mailbox a side effect reaches when its `effect` names `reaches: mail_server` (platform
-//! ledger C6-3). It turns the platform doors' canonical JSON into calls on `pgc-ri2-mail`.
+//! The mailbox of a side effect that reaches the mail server (platform ledger C6-3). It turns the platform doors' canonical JSON into calls on `pgc-ri2-mail`.
 //!
 //! **A query** is `{"asks": "list" | "open", "request": {...}}`, from `PBCS_OBSERVE_EXTERNAL`. The
 //! answer is `{"outcome": ..., "outputs": {...}}`: `answered` with the outputs, or a failure word with

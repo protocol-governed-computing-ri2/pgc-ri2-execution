@@ -2,7 +2,7 @@
 //! read from a sealed snapshot. It writes one record, named by its digest. The record's consequence
 //! is `admitted` when every check holds, and `refused_by_rule` otherwise. The detail of each run is a
 //! captured input: the tool writes it to its own file in the evidence folder, named by its digest, and
-//! the record lists that digest (3e §5.3). The generator writes a runtime binding only from an
+//! the record lists that digest (3e §5.3). The generator writes a realization binding only from an
 //! admitted record, and construction never reads it (D20, AI-15).
 //!
 //! A transform runs every run case that reaches it: a case reaches it when it runs the transform's
@@ -10,7 +10,7 @@
 //! stores, through the platform capability that serves its import (D23):
 //!
 //! - **through the effect component** (`mutate_external`), against a scratch log and place;
-//! - **through either door to a mail server**, when its `effect` reaches `mail_server`, against a
+//! - **through either door to a mail server**, when its `effect` reaches one, against a
 //!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
 //!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
 //! - **through the keyed-hash component** (`keyed_hash`), with the stand-in secret, so the set states
@@ -42,6 +42,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 const USAGE: &str = "usage: check-component <snapshot> <workflow> <component> <component.wasm> <cases.json> \
 --fuel <units> --evidence <dir> [--planted <planted.json> <planted.wasm>] [--platform <identity> <effect.wasm> --inputs <input_sets.json>]";
+/// The outside system a side effect reaches when it sends or reads mail.
+const MAIL_SERVER: &str = "platform::PPOS_MAIL_SERVER";
 const CHECKS: [&str; 6] = ["interface", "imports", "budget", "determinism", "cases", "identity"];
 
 struct Args {
@@ -306,9 +308,9 @@ fn check() -> Result<bool, String> {
     let (kind, artifact_value) = artifact(&a.snapshot, &a.component)?;
     let kind = kind.unwrap_or_default();
     let side_effect = match kind.as_str() {
-        "domain_capability_transform" | "platform_capability_transform" => false,
-        "domain_capability_side_effect" if a.platform.is_some() && a.inputs.is_some() => true,
-        "domain_capability_side_effect" => return Err(format!("{} is a side effect: give --platform and --inputs", a.component)),
+        "transform" | "door" => false,
+        "side_effect" if a.platform.is_some() && a.inputs.is_some() => true,
+        "side_effect" => return Err(format!("{} is a side effect: give --platform and --inputs", a.component)),
         other => return Err(format!("{} is a {other}, which is no component", a.component)),
     };
     let (_, workflow) = artifact(&a.snapshot, &a.workflow)?;
@@ -337,7 +339,7 @@ fn check() -> Result<bool, String> {
         Some((identity, wasm)) => {
             let bytes = read_file(wasm)?;
             let (_, pbcs) = artifact(&a.snapshot, identity)?;
-            // The platform execution runtime binding names the component behind the capability (D41).
+            // The platform realization binding names the component behind the capability (D41).
             // Its identity carries the capability's name, and its `capability` field must agree.
             let perb = identity.replacen("::PBCS_", "::PERB_", 1);
             let (_, binding) = artifact(&a.snapshot, &perb)?;
@@ -352,11 +354,12 @@ fn check() -> Result<bool, String> {
     };
 
     let mut found = Found::default();
-    let allowed: Vec<String> = match declaration.get("imports") {
-        Some(Value::Str(x)) if x == "none" => Vec::new(),
-        Some(v) => v.strs().iter().map(|w| format!("pgc.{w}")).collect(),
-        None => Vec::new(),
-    };
+    // a component imports only the doors its declaration uses, each under the import that door serves
+    let mut allowed: Vec<String> = Vec::new();
+    for door in declaration.get("uses").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+        let (_, d) = artifact(&a.snapshot, door)?;
+        allowed.push(format!("pgc.{}", d.str_at(&["declaration", "serves"]).ok_or_else(|| format!("{door} serves no import"))?));
+    }
     let mut modules: Vec<(&str, &Component)> = vec![("the component", &component)];
     if let Some((_, d, c)) = &planted {
         modules.push(("the planted component", c));
@@ -386,7 +389,7 @@ fn check() -> Result<bool, String> {
     let (ran, of) = if side_effect && serves == "keyed_hash" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         keyed_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
-    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some("mail_server") {
+    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some(MAIL_SERVER) {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
     } else if side_effect {

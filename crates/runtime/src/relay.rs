@@ -4,7 +4,7 @@
 //! - **The manifest says what crosses.** The relay reads the manifest only from its sealed, accepted
 //!   snapshot, and copies only the events its subscriptions list.
 //! - **Each event enters the subscriber's trail in an entry of its own.** The subscriber's listener
-//!   then delivers it like any event, and the subscriber's own security binding grants the run.
+//!   then delivers it like any event, and the subscriber's own grant set grants the run.
 //! - **Relaying again copies nothing new.** The relay skips each event the subscriber's trail holds
 //!   already, by its `event_id`.
 
