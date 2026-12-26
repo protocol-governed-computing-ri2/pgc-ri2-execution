@@ -1869,10 +1869,13 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>) -> Result<Ran, String> {
     let started = Instant::now();
+    // what tells this run from an earlier one with the same interaction, settled once, so every attempt
+    // shares one effect key and a second attempt finds the first one's outside change (R7)
+    let before = log_lines(&places_at.data);
     for n in 1..=ATTEMPTS {
         // the last attempt holds its subdomain's lock from its start through its commit, so no other
         // commit slips in between and it cannot lose; the attempts before it hold nothing while they run
-        let once = || attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, evidence, started);
+        let once = || attempt(snap, host, places_at, public, caller, request, fuel, overrides, cause, delivery, id, evidence, started, before);
         let (mut ran, lost) = match (n == ATTEMPTS).then(|| run_lock(snap, places_at, public)).flatten() {
             Some(lock) => records::locked(lock, once)?,
             None => once()?,
@@ -1905,8 +1908,56 @@ pub fn racing<T>(between: Box<dyn FnOnce()>, f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// How many lines the platform's `intents_and_receipts` log holds.
+fn log_lines(state: &Path) -> i64 {
+    std::fs::read_to_string(state.join("platform").join("intents_and_receipts")).map(|t| t.lines().count()).unwrap_or(0) as i64
+}
+
 /// The rule a reused request identity breaks, after its ingress's identity.
 const REQUEST_IDENTITY: &str = "#request_identity";
+
+/// Whether a bound request identity has passed the time the platform keeps it good (C15-4). The
+/// platform never drops a binding, so a late repeat is refused and never runs as a new request.
+fn expired(snap: &Snapshot, bound: &Value) -> Result<bool, String> {
+    let lasts = snap.artifacts.values().find(|a| a.str_at(&["envelope", "kind"]) == Some("delivery")).and_then(|a| a.at(&["declaration", "identity_lasts"]));
+    let (Some(lasts), Some(at)) = (lasts, bound.str_at(&["bound_at"])) else { return Ok(false) };
+    let since = ms_of(at).ok_or_else(|| format!("a request identity is bound at {at}, which is no time"))?;
+    let now = ms_of(&now_ms()).ok_or("the clock gives no time")?;
+    Ok(now > since + int(Some(lasts)) * 1000)
+}
+
+/// Whether `value` holds what a declared output says it holds.
+pub fn fits_declared(value: &Value, declared: &Value) -> bool {
+    let one = |v: &Value, kind: Option<&str>| match kind {
+        Some("number") => matches!(v, Value::Int(_)),
+        Some("text") => matches!(v, Value::Str(_)),
+        Some("yes_no") => matches!(v, Value::Bool(_)),
+        Some("mapping") => matches!(v, Value::Map(_)),
+        _ => false,
+    };
+    match declared.str_at(&["holds"]) {
+        Some("list") => value.as_list().is_some_and(|l| l.iter().all(|v| one(v, declared.str_at(&["of"])))),
+        kind => one(value, kind),
+    }
+}
+
+/// How a component's answer breaks its contract: an outcome the contract does not name, an output it
+/// does not declare for that outcome, one that is missing, or one of another type (EX-17).
+fn breaks_contract(contract: Option<&Value>, outcome: &str, outputs: &Map) -> Option<String> {
+    let outcomes = contract?.at(&["declaration", "outcomes"])?.list();
+    let Some(declared) = outcomes.iter().find(|o| o.str_at(&["outcome"]) == Some(outcome)) else {
+        return Some(format!("the outcome {outcome}, which its contract does not name"));
+    };
+    let wanted = declared.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default();
+    for (name, d) in &wanted.0 {
+        match outputs.get(name) {
+            Some(v) if !fits_declared(v, d) => return Some(format!("an output {name} that does not hold what its contract declares")),
+            None if d.get("required") == Some(&Value::Bool(true)) => return Some(format!("no output {name}, which its contract requires")),
+            _ => {}
+        }
+    }
+    outputs.keys().find(|k| !wanted.contains(k)).map(|k| format!("an output {k}, which its contract does not declare for {outcome}"))
+}
 
 /// The outcome of an ask step that gets no reply within its contract's `reply_within` (S11).
 pub const NO_REPLY: &str = "no_reply";
@@ -1918,9 +1969,9 @@ const ATTEMPTS: usize = 3;
 /// wrote nothing and runs again.
 #[allow(clippy::too_many_arguments)]
 fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
-    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>, started: Instant) -> Result<(Ran, bool), String> {
+    cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>, started: Instant, before: i64) -> Result<(Ran, bool), String> {
     let slot = RefCell::new(None);
-    let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot, cause, id)?;
+    let mut ran = run_steps(snap, host, places_at, public, caller, request, fuel, overrides, &slot, cause, id, before)?;
     // a retry under a bound request identity, or a reuse of one, runs no step and changes nothing
     if ran.replay_of.is_some() || ran.refused_by.as_deref().is_some_and(|r| r.ends_with(REQUEST_IDENTITY)) {
         return Ok((ran, false));
@@ -2032,7 +2083,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     // the request identity binds the interaction to the outcome it committed; a closure failure
     // binds nothing, so a retry runs again
     if let (Some(id), None) = (id, &ran.failure) {
-        let mut entry = vec![("interaction", s(&ran.interaction_digest)), ("outcome", s(&ran.outcome)), ("result_class", s(&ran.result_class)), ("run", s(&run_id))];
+        let mut entry = vec![("bound_at", s(&now_ms())), ("interaction", s(&ran.interaction_digest)), ("outcome", s(&ran.outcome)), ("result_class", s(&ran.result_class)), ("run", s(&run_id))];
         if let Some(r) = &ran.refused_by {
             entry.push(("refused_by", s(r)));
         }
@@ -2327,7 +2378,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &Call
 }
 
 fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
-    slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>, cause: Option<&Cause>, id: Option<&str>) -> Result<Ran, String> {
+    slot: &RefCell<Option<Rc<RefCell<records::Scope>>>>, cause: Option<&Cause>, id: Option<&str>, before: i64) -> Result<Ran, String> {
     // the edge: the public name becomes its address
     let op = *snap.words.get(public).ok_or_else(|| format!("the plan serves no operation {public}"))?;
     let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("operation")) == op)
@@ -2365,12 +2416,11 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let interaction_digest = digest(&canonical_value(&interaction).map_err(|r| r.0)?);
     // the run's effect key (D131). A run under a cause or a request identity runs again after a
     // stop with the same key. A run with neither is new each time, so its key also counts the
-    // log's lines when it starts
-    let log_lines = || std::fs::read_to_string(places_at.data.join("platform").join("intents_and_receipts")).map(|t| t.lines().count()).unwrap_or(0);
+    // log's lines before its first attempt
     let keyed: Vec<(&str, Value)> = match (cause, id) {
         (Some(_), _) => vec![("interaction", s(&interaction_digest))],
         (None, Some(id)) => vec![("identity", s(&digest(id.as_bytes()))), ("interaction", s(&interaction_digest))],
-        (None, None) => vec![("interaction", s(&interaction_digest)), ("lines", Value::Int(log_lines() as i64))],
+        (None, None) => vec![("interaction", s(&interaction_digest)), ("lines", Value::Int(before))],
     };
     let effect_key = digest(&canonical_value(&map(keyed)).map_err(|r| r.0)?);
     let handed = Rc::new(std::cell::Cell::new(0u32));
@@ -2423,7 +2473,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         // the store reads this one binding, so runs under other identities commit beside it
         let held = slot.borrow().as_ref().and_then(|sc| sc.borrow().store.part_entry("requests", &digest(id.as_bytes())));
         if let Some(bound) = held.as_ref() {
-            if bound.str_at(&["interaction"]) == Some(ran.interaction_digest.as_str()) {
+            let expired = expired(snap, bound)?;
+            if !expired && bound.str_at(&["interaction"]) == Some(ran.interaction_digest.as_str()) {
                 ran.outcome = bound.str_at(&["outcome"]).unwrap_or("").to_string();
                 ran.result_class = bound.str_at(&["result_class"]).unwrap_or("").to_string();
                 ran.refused_by = bound.str_at(&["refused_by"]).map(String::from);
@@ -2436,7 +2487,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 ran.outcome = "refused".into();
                 ran.result_class = class_of("refused");
                 ran.refused_by = Some(rule);
-                ran.says = Some("This request identity already names another request.".into());
+                ran.says = Some(if expired { "This request identity has expired. Send a new request." } else { "This request identity already names another request." }.into());
             }
             return Ok(ran);
         }
@@ -2747,7 +2798,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                         Ok(r) => r,
                         Err(r) => return Ok(stop(ran, Some(record), format!("{component} replied with no canonical JSON: {}", r.0))),
                     };
-                    (reply.str_at(&["outcome"]).unwrap_or("").to_string(), reply.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default())
+                    let (outcome, outputs) = (reply.str_at(&["outcome"]).unwrap_or("").to_string(), reply.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default());
+                    // the platform holds the answer to the contract before the snapshot's routes take it (EX-17)
+                    if let Some(why) = breaks_contract(snap.artifacts.get(&contract_name), &outcome, &outputs) {
+                        return Ok(stop(ran, Some(record), format!("{component} gave {why}")));
+                    }
+                    (outcome, outputs)
                 }
                 Run::OutOfFuel => {
                     record.fuel = credit;
@@ -3255,6 +3311,73 @@ mod tests {
         let r = run_one_step("unrouted", map(vec![("check", Value::List(vec![]))]));
         assert!(r.failure.as_deref().is_some_and(|f| f.contains("gave outcome passed, which its step does not route")), "{:?}", r.failure);
         assert!(r.announced.is_empty() && r.run.is_none(), "a stopped run commits nothing");
+    }
+
+    /// A module that answers every request with `reply`.
+    fn replying(host: &Host, reply: &str) -> Component {
+        fn leb(mut n: i64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let b = (n & 0x7f) as u8;
+                n >>= 7;
+                if (n == 0 && b & 0x40 == 0) || (n == -1 && b & 0x40 != 0) {
+                    out.push(b);
+                    return out;
+                }
+                out.push(b | 0x80);
+            }
+        }
+        let section = |id: u8, body: Vec<u8>| [vec![id], uleb(body.len()), body].concat();
+        fn uleb(mut n: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            while n > 0x7f {
+                out.push((n & 0x7f) as u8 | 0x80);
+                n >>= 7;
+            }
+            out.push(n as u8);
+            out
+        }
+        let export = |name: &str, kind: u8, at: u8| [vec![name.len() as u8], name.as_bytes().to_vec(), vec![kind, at]].concat();
+        let body = |code: Vec<u8>| [uleb(code.len() + 2), vec![0x00], code, vec![0x0b]].concat();
+        let wasm = [b"\0asm\x01\0\0\0".to_vec(),
+            section(1, vec![2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, 2, 0x7f, 0x7f, 1, 0x7e]),
+            section(3, vec![2, 0, 1]),
+            section(5, vec![1, 0, 1]),
+            section(7, [vec![3], export("memory", 2, 0), export("alloc", 0, 0), export("run", 0, 1)].concat()),
+            section(10, [vec![2], body([vec![0x41], leb(32768)].concat()), body([vec![0x42], leb((1024i64 << 32) | reply.len() as i64)].concat())].concat()),
+            section(11, [vec![1, 0, 0x41], leb(1024), vec![0x0b], uleb(reply.len()), reply.as_bytes().to_vec()].concat())].concat();
+        host.load(&wasm).unwrap()
+    }
+
+    /// The runtime holds a component's answer to its contract before any route takes it (EX-17): the
+    /// outcome, and each output the contract declares for it.
+    #[test]
+    fn an_answer_that_breaks_its_contract_stops_the_run() {
+        let state = std::env::temp_dir().join(format!("pgc-ri2-judged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        keep_secret(&state, "d");
+        let mut snap = one_step(map(vec![("component", Value::Int(5)), ("binding", Value::Int(0)), ("module", s(&digest(b"planted"))),
+            ("base", Value::Int(100_000)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]));
+        let number = map(vec![("holds", s("number")), ("required", Value::Bool(true))]);
+        snap.artifacts.insert("d::DBCC_A".into(), artifact("component_contract", vec![("outcomes", Value::List(vec![
+            map(vec![("outcome", s("go")), ("outputs", map(vec![("n", number)]))])]))]));
+        let answer = |reply: &str| {
+            let places = Places { data: state.clone(), ask: None };
+            let host = Host::default();
+            let planted = HashMap::from([("d::DBCT_A".to_string(), replying(&host, reply))]);
+            run(&snap, &host, &places, "op", &by("ann"), &Map::default(), 1_000_000, &planted).unwrap()
+        };
+        let kept = answer(r#"{"outcome":"go","outputs":{"n":1}}"#);
+        assert_eq!((kept.failure.as_deref(), kept.outcome.as_str()), (None, "done"));
+        for (reply, why) in [(r#"{"outcome":"stay","outputs":{}}"#, "the outcome stay, which its contract does not name"),
+                             (r#"{"outcome":"go","outputs":{}}"#, "no output n, which its contract requires"),
+                             (r#"{"outcome":"go","outputs":{"n":"1"}}"#, "an output n that does not hold what its contract declares"),
+                             (r#"{"outcome":"go","outputs":{"m":1,"n":1}}"#, "an output m, which its contract does not declare for go")] {
+            let r = answer(reply);
+            assert!(r.failure.as_deref().is_some_and(|f| f.contains(why)), "{:?}", r.failure);
+            assert!(r.run.is_none() && r.announced.is_empty(), "a stopped run commits nothing");
+        }
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// The runtime loads a component only from the snapshot, by the digest its binding names. It
@@ -3985,6 +4108,56 @@ mod tests {
         let r = close(&snap, &alone, &keeper, "2");
         assert!(r.failure.as_deref().is_some_and(|f| f.contains("p::DBSC_NAME gave no answer")), "{:?}", r.failure);
         assert!(r.path.is_empty());
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// Another run commits first, and the platform's log of outside changes grows meanwhile. The second
+    /// attempt keeps the first one's effect key, so it would find a change the first one made (R7).
+    #[test]
+    fn every_attempt_of_a_run_shares_one_effect_key() {
+        let state = with_users("one-key", &["head keeper"]);
+        let (mut snap, places) = (separated(vec![]), names(&state));
+        // the domain keeps a request log, so this run has something to commit
+        snap.artifacts.insert("d::DPNP_D".into(), artifact("domain_profile", vec![("request_log", s("kept"))]));
+        snap.artifacts.insert("platform::PBST_TEST".into(), artifact("storage", vec![("stores", Value::List(vec![map(vec![("store", s("request_log"))])]))]));
+        let ann = Caller::signed_in("ann", Some("head keeper"));
+        let (store, log) = (state.join("d").join("domain.db"), state.join("platform").join("intents_and_receipts"));
+        let ran = racing(Box::new(move || {
+            std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+            std::fs::write(&log, "{}\n{}\n").unwrap();
+            let mut store = records::RecordStore::open(store).unwrap();
+            pgc_ri2_host::Records::call(&mut store, br#"{"id":"2","op":"remove","type":"user"}"#).unwrap();
+            store.commit().unwrap();
+        }), || close(&snap, &places, &ann, "2"));
+        assert_eq!((ran.failure.as_deref(), ran.outcome.as_str(), ran.refused_by.as_deref(), ran.attempts), (None, "refused", None, 2));
+        let settled = map(vec![("interaction", s(&ran.interaction_digest)), ("lines", Value::Int(0))]);
+        assert_eq!(ran.effect_key, digest(&canonical_value(&settled).map_err(|r| r.0).unwrap()));
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    /// A request identity stays good for as long as the platform declares. A repeat within that time
+    /// finds the first outcome, and a later one is refused and never runs as a new request (R6).
+    #[test]
+    fn a_request_identity_expires_and_its_repeat_is_refused() {
+        let state = with_users("expiry", &["head keeper"]);
+        let mut snap = separated(vec![]);
+        snap.artifacts.insert("platform::PBDY_TEST".into(), artifact("delivery", vec![("identity_lasts", Value::Int(60))]));
+        let (places, ann) = (names(&state), Caller::signed_in("ann", Some("head keeper")));
+        let ask = |id: &str| run_with(&snap, &Host::default(), &places, "close", &ann, &Map(vec![("user".into(), s("2"))]), 1_000_000, &HashMap::new(), None, None, Some(id), None).unwrap();
+        let first = ask("a");
+        assert!(first.refused_by.is_none() && first.replay_of.is_none(), "{:?}", first.refused_by);
+        assert_eq!(ask("a").replay_of, first.run);
+        let path = state.join("d").join("domain.db");
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        let mut bound = store.part_entry("requests", &digest(b"a")).unwrap().as_map().cloned().unwrap();
+        bound.insert("bound_at".into(), s("2026-01-01T00:00:00.000Z"));
+        store.set_part_entry("requests", &digest(b"a"), Value::Map(bound));
+        store.commit().unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let late = ask("a");
+        assert!(late.refused_by.as_deref().is_some_and(|r| r.ends_with(REQUEST_IDENTITY)));
+        assert_eq!(late.says.as_deref(), Some("This request identity has expired. Send a new request."));
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the repeat changed the store");
         let _ = std::fs::remove_dir_all(&state);
     }
 

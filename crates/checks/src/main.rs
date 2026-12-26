@@ -37,6 +37,8 @@ mod mail_sets;
 use pgc_ri2_host::{secret_from_hex, Component, Effects, Host, Keyed, Run, Target, STAND_IN_SECRET};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::path::{Path, PathBuf};
+use pgc_ri2_runtime::fits_declared;
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -161,21 +163,6 @@ fn step_of<'a>(steps: &'a [Value], contract: &str) -> Option<&'a Value> {
     steps.iter().find(|s| s.str_at(&["contract"]) == Some(contract))
 }
 
-/// Whether `value` holds what a declared output says it holds.
-fn holds(value: &Value, declared: &Value) -> bool {
-    let one = |v: &Value, kind: Option<&str>| match kind {
-        Some("number") => matches!(v, Value::Int(_)),
-        Some("text") => matches!(v, Value::Str(_)),
-        Some("yes_no") => matches!(v, Value::Bool(_)),
-        Some("mapping") => matches!(v, Value::Map(_)),
-        _ => false,
-    };
-    match declared.str_at(&["holds"]) {
-        Some("list") => value.as_list().is_some_and(|l| l.iter().all(|v| one(v, declared.str_at(&["of"])))),
-        kind => one(value, kind),
-    }
-}
-
 fn map(pairs: Vec<(&str, Value)>) -> Value {
     let mut m = Map::default();
     for (k, v) in pairs {
@@ -195,6 +182,18 @@ struct Found(Vec<(&'static str, String)>);
 impl Found {
     fn add(&mut self, check: &'static str, detail: String) {
         self.0.push((check, detail));
+    }
+}
+
+/// A place that takes an entry and never says whether it holds it.
+struct Silent;
+
+impl pgc_ri2_host::Outside for Silent {
+    fn observe(&mut self, _: &[u8]) -> Result<Vec<u8>, String> {
+        Err("a silent place answers no query".into())
+    }
+    fn mutate(&mut self, _: &[u8]) -> u32 {
+        2
     }
 }
 
@@ -231,7 +230,7 @@ fn judge_reply(found: &mut Found, label: &str, bytes: &[u8], outcomes: &[Value])
     let wanted = declared.get("outputs").map(Value::map).cloned().unwrap_or_default();
     for (name, d) in &wanted.0 {
         match outputs.get(name) {
-            Some(v) if !holds(v, d) => found.add("interface", format!("{label}: output `{name}` does not hold what the declaration says")),
+            Some(v) if !fits_declared(v, d) => found.add("interface", format!("{label}: output `{name}` does not hold what the declaration says")),
             None if d.get("required") == Some(&Value::Bool(true)) => found.add("interface", format!("{label}: required output `{name}` is missing")),
             _ => {}
         }
@@ -402,11 +401,11 @@ fn check() -> Result<bool, String> {
         for set in &sets {
             let name = set.str_at(&["name"]).unwrap_or("an input set").to_string();
             let request = canonical_value(set.get("inputs").unwrap_or(&Value::Map(Map::default()))).map_err(|r| format!("{name}: {}", r.0))?;
-            let refuses = set.str_at(&["place"]) == Some("refuses");
+            let (refuses, lost) = (set.str_at(&["place"]) == Some("refuses"), set.str_at(&["place"]) == Some("loses_the_answer"));
             let once = |request: &[u8]| -> Result<(Run, (Vec<u8>, Vec<u8>)), String> {
                 let dir = scratch()?;
                 let place = dir.join("place");
-                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: Target::File(place.clone()), target_refuses: refuses,
+                let effects = Effects { platform: platform.clone(), serves: serves.clone(), log: dir.join("intents_and_receipts"), target: if lost { Target::Outside(Rc::new(RefCell::new(Silent))) } else { Target::File(place.clone()) }, target_refuses: refuses,
                     key: pgc_ri2_snapshot_format::digest(name.as_bytes()), handed: Default::default() };
                 let run = host.run_effect(&component, request, a.fuel, &effects);
                 let stores = (read_file(&effects.log).unwrap_or_default(), read_file(&place).unwrap_or_default());
@@ -442,6 +441,14 @@ fn check() -> Result<bool, String> {
             // the intent keeps the entry's digest and key, never the entry itself (D131, SF-06)
             let intent_ok = log.first().and_then(|l| l.as_ref()).is_some_and(|l| l.str_at(&["record"]) == Some("intent")
                 && l.get("entry").is_none() && l.str_at(&["digest"]) == Some(digest(&request).as_str()));
+            // a lost answer leaves the intent open: no receipt says what nobody knows
+            if lost {
+                if log.len() != 1 || !intent_ok {
+                    found.add("cases", format!("{name}: the log does not hold the entry's intent alone"));
+                }
+                println!("{name}: {outcome}, no receipt, {fuel} fuel");
+                continue;
+            }
             let receipt = log.get(1).and_then(|l| l.as_ref()).filter(|l| l.str_at(&["record"]) == Some("receipt") && l.get("intent") == Some(&Value::Int(1)));
             if log.len() != 2 || !intent_ok || receipt.is_none() {
                 found.add("cases", format!("{name}: the log does not hold one intent for the entry and its receipt"));

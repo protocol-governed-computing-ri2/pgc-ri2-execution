@@ -344,7 +344,7 @@ fn platform_linker(engine: &Engine) -> Linker<Ctx> {
                 Ok(match &effects.target {
                     // a local place that already holds a line with the entry's key keeps it (D131)
                     Target::File(path) if holds_key(path, &line) => 3,
-                    Target::File(path) => if append(path, &line).is_some() { 0 } else { 1 },
+                    Target::File(path) => write_line(path, &line),
                     Target::Outside(o) => o.borrow_mut().mutate(&line),
                 })
             })
@@ -398,6 +398,17 @@ fn holds_key(path: &PathBuf, line: &[u8]) -> bool {
     let Some(at) = line.rfind(r#","key":""#) else { return false };
     let tail = &line[at..];
     std::fs::read_to_string(path).unwrap_or_default().lines().any(|l| l.ends_with(tail))
+}
+
+/// Hand `line` to the local place at `path`: 0 when the place holds it, 1 when the file did not open, so
+/// nothing was written, and 2 when a write began and failed, so nobody can say what the file holds.
+fn write_line(path: &PathBuf, line: &[u8]) -> u32 {
+    let opened = std::fs::OpenOptions::new().create(true).append(true).open(path);
+    match opened {
+        Err(_) => 1,
+        Ok(_) if line.contains(&b'\n') => 1,
+        Ok(mut f) => if f.write_all(&[line, b"\n"].concat()).is_ok() { 0 } else { 2 },
+    }
 }
 
 /// Append `line` and a newline to `path`. Gives the line's number, counting from 1.
