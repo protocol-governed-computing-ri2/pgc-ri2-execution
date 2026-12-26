@@ -83,3 +83,7 @@ Runbook sections 7 and 9f give each command in full, with the planted-defect and
 | `rustls`, `webpki-roots` | TLS to a mail server, and the roots that check its certificate |
 
 The web edge uses the standard library's TCP listener.
+
+## Licence
+
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
