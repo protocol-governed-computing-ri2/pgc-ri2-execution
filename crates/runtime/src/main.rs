@@ -5,11 +5,13 @@
 //! the sealed manifest that pins the snapshot: an ask step then reaches each interactive service the
 //! manifest permits, and with no manifest every ask step ends in `no_reply`. `--role` names the role the
 //! caller acts in, which a grant whose actors declare a kind admits only while the caller holds it.
-//! `--signed-in` names a person by the address they signed in with, and the run reaches the member as
-//! a page would: under the member's own reference for them, which `--federation` lets it ask for.
+//! `--signed-in` names a person by the address they signed in with. The operator who runs this command
+//! on the node speaks for them, so the run takes the address as proved, and reaches the member as a
+//! page would: under the member's own reference for them, which `--federation` lets it ask for.
+//! `--caller` only states a name, which proves nothing.
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{federated, recover, serve_identified, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{federated, person_at, recover, serve_identified, Caller, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -57,14 +59,15 @@ fn go() -> Result<i32, String> {
         println!("{line}");
     }
     // a person who signed in reaches a member as the member knows them, as through a page (D138)
+    let role = flags.get("role").map(String::as_str);
     let caller = match (flags.get("caller"), flags.get("signed-in")) {
-        (Some(c), None) => c.clone(),
+        (Some(name), None) => Caller::declared(name, role),
         // a role names the person by the address they proved, a person by the member's reference
-        (None, Some(s)) if flags.contains_key("role") => s.clone(),
-        (None, Some(s)) => pgc_ri2_runtime::person_at(&snap, &places, s),
+        (None, Some(address)) if role.is_some() => Caller::signed_in(address, role),
+        (None, Some(address)) => person_at(&snap, &places, address),
         _ => return Err(format!("give --caller or --signed-in, and not both. {USAGE}")),
     };
-    let ((ran, record), delivered) = serve_identified(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &match flags.get("role") { Some(r) => pgc_ri2_runtime::acting_as(&caller, r), None => caller.clone() }, &request, fuel, &HashMap::new(),
+    let ((ran, record), delivered) = serve_identified(&snap, &Host::default(), &places, &PathBuf::from(flag("evidence")?), &operation, &caller, &request, fuel, &HashMap::new(),
         flags.get("request").map(String::as_str))?;
     print_run(&ran, &record);
     for (ran, record) in &delivered {

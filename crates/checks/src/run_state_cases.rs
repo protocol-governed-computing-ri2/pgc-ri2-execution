@@ -3,9 +3,12 @@
 //!
 //! A case lists `steps`, then what it `expect`s of the store. A step is one of:
 //! - `{"ready": "<outcome>"}`: readiness runs, and each of its `CREATE_RECORD_TYPE` calls gives the outcome;
-//! - `{"assign": "<role>", "by": "<owner>", "principal": "<person>"}`: the owner gives a person a role;
+//! - `{"assign": "<role>", "by": "<owner>", "principal": "<person>"}`: the owner gives a person a role, or
+//!   is refused when the step expects `refused`;
 //! - a request: its `caller`, `operation`, `request` and the outcome it must `expect`. It may name
-//!   `role`, the role its caller acts in; `as`, to keep the identifier its run gives for later
+//!   `role`, the role its caller acts in; `path`, for a caller who is another member, the path its
+//!   request or reply starts the run through; `proves: "nothing"`, for a caller who only states a
+//!   name; `known_as`, the reference the member that signs people in gives for the caller; `as`, to keep the identifier its run gives for later
 //!   `@name`s; `request_id`, its request identity; `replay: true`, when its run must return an earlier
 //!   run's committed outcome; `unchanged: true`, when the store's records must stay as they were;
 //!   `response`, the exact public response; `refused_by`, the rule that must refuse the run;
@@ -39,7 +42,7 @@ mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{activate, racing, readiness, serve_identified, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, racing, readiness, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -93,8 +96,8 @@ fn serve(snap: &Snapshot, cx: &Ctx, step: &Value, ids: &HashMap<String, String>)
         Value::Map(m) => m,
         _ => return Err("a step's request is not a mapping".into()),
     };
-    let places = Places { data: cx.data.clone(), ask: None };
-    Ok(serve_identified(snap, &Host::default(), &places, &cx.evidence, public, &given::acting(caller, step), &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
+    let places = Places { data: cx.data.clone(), ask: given::sign_in_stand_in(snap, step) };
+    Ok(given::send(snap, &Host::default(), &places, &cx.evidence, public, caller, step, &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
 }
 
 /// What a request step's run gave, against what the step expects.
@@ -189,7 +192,11 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
             continue;
         }
         if step.str_at(&["assign"]).is_some() {
-            given::assign(snap, &cx.data, &cx.evidence, ns, step).map_err(|e| format!("step {n}: {e}"))?;
+            match (given::assign(snap, &cx.data, &cx.evidence, ns, step), step.str_at(&["expect"])) {
+                (Err(_), Some("refused")) => {}
+                (Ok(_), Some("refused")) => wrong.push(format!("step {n} assigns the role, and expects a refusal")),
+                (done, _) => { done.map_err(|e| format!("step {n}: {e}"))?; }
+            }
             continue;
         }
         if let Some(name) = step.str_at(&["block"]) {

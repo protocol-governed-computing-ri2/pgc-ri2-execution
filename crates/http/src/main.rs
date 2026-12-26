@@ -15,7 +15,8 @@
 //!   sent. An optional guide shows operator-supplied text.
 //! - **The splash page** lists each domain the server serves, with the first sentence its profile
 //!   states, and anyone may read it.
-//! - **A domain's page** lists each of its operations whose command grant admits that name.
+//! - **A domain's page** lists each of its operations whose command grant admits that person. An
+//!   operation only another member starts has no command grant, so no page offers it.
 //! - **An operation's form** draws a control per entry the intent declares: a yes or no entry is a
 //!   Yes/No choice set to its declared default, a required entry is marked, and each carries the
 //!   ingress's description.
@@ -30,13 +31,12 @@
 //! what the manifest permits between the members it serves, raises each member's due time events and
 //! delivers each member's trail, so one server runs the whole federation (decision 9, D139).
 //!
-//! **A person signs in once** (D138). A member whose actor declares `signs_in_through`, another
-//! member's service, signs people in through it. When a person opens that member's pages, the server
-//! asks that service with the person's sign-in name, on the member's behalf and under the manifest's
-//! permit, and the member sees the person only under the reference the reply gives: its own reference
-//! for them. A person the
-//! service does not know reaches the member with no name. A name an actor of the member declares
-//! reaches it unchanged.
+//! **A person signs in once** (D138). A member may identify its people through another member's
+//! service, as its identification says. When a person opens that member's pages, the server asks that
+//! service about the address the person proved, on the member's behalf and under the manifest's
+//! permit. The member sees the person only under the reference the reply gives: its own reference
+//! for them. A person the service does not know reaches the member with no name and nothing proved,
+//! so they start nothing there.
 //!
 //! **A person acts in each role they hold.** For a domain that declares roles, the server reads the
 //! roles the signed-in person holds from the domain's store, as the owner assigned them with
@@ -488,16 +488,6 @@ fn federation(edge: &Edge, link: &Link, path: &str, head: &str, body: &str) -> A
     }
 }
 
-/// What the server does between requests on a link: it raises the member's due time events,
-/// delivers its trail, and offers each outbox item a peer has not taken yet.
-/// The name a member sees for a signed-in person (D138). A member whose actor signs people in
-/// through another member's service sees a person only under the reference that service gives it,
-/// and a person the service does not know under no name. A name the member's actors declare reaches
-/// it as given.
-fn caller_at(edge: &Edge, snap: &Snapshot, signed_in: &str) -> String {
-    pgc_ri2_runtime::person_at(snap, &edge.places, signed_in)
-}
-
 /// One server under a manifest runs every member it serves: it relays what the manifest permits,
 /// then raises each member's due time events and delivers each member's trail (D139).
 fn pump_all(edge: &Edge) {
@@ -519,6 +509,8 @@ fn pump_all(edge: &Edge) {
     }
 }
 
+/// What the server does between requests on a link: it raises the member's due time events,
+/// delivers its trail, and offers each outbox item a peer has not taken yet.
 fn pump(edge: &Edge, link: &Link) {
     let snap = &edge.domains[0];
     let _ = raise_due(snap, &edge.places, &link.me, clock_ms());

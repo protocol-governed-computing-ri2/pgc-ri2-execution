@@ -7,8 +7,11 @@
 //! runtime's own door, so it leaves its execution record in the evidence folder, and the scheduler
 //! then delivers the events the step's run announced.
 //!
-//! The owner assigns each role first. An `assign` step has the owner, `by`, give `principal` the role
-//! it names, before any request acts in it. A step's `role` names the role its caller acts in.
+//! Each caller has signed in. The owner assigns each role first. An `assign` step has the owner, `by`,
+//! give `principal` the role it names, before any request acts in it. A step's `role` names the role
+//! its caller acts in. A step that names a `path` comes from another member, whose request or reply
+//! starts the run through that path. `known_as` is the reference that the member which signs people in
+//! gives for the caller.
 //!
 //! A step that names `time` lets time pass instead: `+<seconds>` past the clock. The scheduler raises
 //! each time event due by then, and the listener delivers it. A step that names `delivers` lists the
@@ -31,7 +34,7 @@ mod given;
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{activate, clock_ms, deliver, raise_due, recover, serve_all, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, clock_ms, deliver, raise_due, recover, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -136,7 +139,8 @@ fn go() -> Result<bool, String> {
             Value::Map(m) => m,
             _ => return Err(format!("step {n}: its request is not a mapping")),
         };
-        let ((ran, record), delivered) = serve_all(&snap, &Host::default(), &places, &evidence, public, &given::acting(caller, s), &request, fuel, &HashMap::new())?;
+        let places = Places { data: places.data.clone(), ask: given::sign_in_stand_in(&snap, s) };
+        let ((ran, record), delivered) = given::send(&snap, &Host::default(), &places, &evidence, public, caller, s, &request, fuel, &HashMap::new(), None)?;
         let who = given::shown(caller, s);
         println!("step {n}: {public} by {who}: {} ({}) · record {record}", ran.outcome, ran.result_class);
         let sent: Vec<String> = request.0.iter().map(|(k, v)| format!("{k}={}", v.as_str().unwrap_or(""))).collect();

@@ -27,6 +27,11 @@
 //! **Every case runs with the stand-in secret** (`pgc_ri2_host::STAND_IN_SECRET`) as its domain's
 //! secret, so a keyed-hash side effect gives the exact hash its case states (C14).
 //!
+//! **Each caller has signed in,** and commands the operation, acting in the role `acting_as` names. A
+//! case or an earlier request that names a `path` comes from another member instead: the run starts
+//! through that path, as the member's request or reply starts it (U2). Where the domain signs its
+//! people in through another member, a stand-in for that member knows the caller by `known_as`.
+//!
 //! **A domain that keeps a request log** leaves one entry for each run that reached it. The case's
 //! entry names the case's operation and outcome, exactly the records the case changed, and exactly
 //! the events its run announced. The log holds no content.
@@ -54,7 +59,7 @@ use given::stand_in_secret;
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{acting_as, activate, captured_input, roles, deliver, reconcile, serve, serve_all, serve_one, Places, Ran, Snapshot};
+use pgc_ri2_runtime::{activate, captured_input, roles, deliver, reconcile, Caller, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -188,7 +193,7 @@ fn go() -> Result<bool, String> {
             let owner = snap.owner(&domain).unwrap_or_default();
             roles::revoke(&snap, &state, &evidence, &domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
         }
-        let places = Places { data: state.clone(), ask: None };
+        let places = Places { data: state.clone(), ask: given::sign_in_stand_in(&snap, case) };
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -201,10 +206,7 @@ fn go() -> Result<bool, String> {
             None => None,
         };
         reconcile(&snap, &state)?;
-        let caller = caller_of(case);
-        let caller = caller.as_str();
-        let public = case.str_at(&["public_name"]).unwrap_or("");
-        let result = serve(&snap, &host, &places, &evidence, public, caller, &request, fuel, &overrides);
+        let result = given::send(&snap, &host, &places, &evidence, text(case, "public_name"), text(case, "caller"), case, &request, fuel, &overrides, None).map(|(own, _)| own);
         let lines = kept(&state);
         let _ = std::fs::remove_dir_all(&state);
         let (ran, record) = match result {
@@ -387,13 +389,8 @@ fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, ca
     Ok(revoked)
 }
 
-/// The caller a case or an earlier request sends: its person, acting in the role it names.
-fn caller_of(v: &Value) -> String {
-    let name = v.str_at(&["caller"]).unwrap_or("");
-    match v.str_at(&["acting_as"]) {
-        Some(role) => acting_as(name, role),
-        None => name.to_string(),
-    }
+fn text<'a>(v: &'a Value, key: &str) -> &'a str {
+    v.str_at(&[key]).unwrap_or("")
 }
 
 fn records(state: &Path, domain: &str) -> Result<Map, String> {
@@ -436,7 +433,7 @@ fn holds_word(text: &str, value: &str) -> bool {
 
 /// What an execution record shows of content: each value the run was sent, or the caller's name,
 /// that its bytes hold, and each entry its `captured_inputs` fail to name by digest.
-fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
+fn content_in(evidence: &Path, record: &str, caller: &Caller, sent: &Map, ran: &Ran, values: &[String]) -> Result<Vec<String>, String> {
     let bytes = std::fs::read(evidence.join(format!("{record}.json"))).map_err(|e| e.to_string())?;
     let text = String::from_utf8_lossy(&bytes);
     // every record names its run's outcome, its result class and the role it acted in, each a word
@@ -445,7 +442,7 @@ fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran
     let mut wrong: Vec<String> = values.iter().filter(|v| !named(v) && holds_word(&text, v)).map(|v| format!("record {} holds the content {v:?}", &record[..12])).collect();
     let parsed = from_canonical(&bytes).map_err(|r| r.0)?;
     let captured: Vec<&str> = parsed.at(&["determinative", "captured_inputs"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
-    let mut want = vec![captured_input("caller", &Value::Str(caller.to_string()))?];
+    let mut want = vec![captured_input("caller", &Value::Str(caller.text()))?];
     for (k, v) in &sent.0 {
         want.push(captured_input(k, v)?);
     }
@@ -460,9 +457,10 @@ fn content_in(evidence: &Path, record: &str, caller: &str, sent: &Map, ran: &Ran
     Ok(wrong)
 }
 
-/// The values a case sends that are content: every entry that is no record identifier, and every
-/// caller's name. Blank and very short values say nothing, so the check skips them.
-fn content_of(case: &Value) -> Vec<String> {
+/// The values a case sends that are content: every entry that is no record identifier, and the name of
+/// every person who calls. The names a domain's actors declare are public, a member's among them. Blank
+/// and very short values say nothing, so the check skips them.
+fn content_of(snap: &Snapshot, case: &Value) -> Vec<String> {
     let mut out = Vec::new();
     let mut add = |v: &str| {
         let t = v.trim();
@@ -470,9 +468,10 @@ fn content_of(case: &Value) -> Vec<String> {
             out.push(t.to_string());
         }
     };
-    add(case.str_at(&["caller"]).unwrap_or(""));
     for r in std::iter::once(case).chain(case.get("given").map(Value::list).unwrap_or(&[]).iter()) {
-        add(r.str_at(&["caller"]).unwrap_or(""));
+        if !snap.declares_actor(text(r, "caller")) {
+            add(text(r, "caller"));
+        }
         for (_, v) in &r.get("request").and_then(Value::as_map).cloned().unwrap_or_default().0 {
             add(v.as_str().unwrap_or(""));
         }
@@ -494,20 +493,19 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     activate(snap, &state, &HashMap::new())?;
     let revoked = set_holdings(snap, &state, evidence, domain, case).map_err(|e| format!("case {number}: {e}"))?;
     let owner = snap.owner(domain).unwrap_or_default();
-    let places = Places { data: state.clone(), ask: None };
+    let places = Places { data: state.clone(), ask: given::sign_in_stand_in(snap, case) };
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
-    let content = content_of(case);
+    let content = content_of(snap, case);
     let mut reached = 0;
     let strings = |v: Option<&Value>, ids: &HashMap<String, String>| -> Map {
         Map(resolve(v.unwrap_or(&Value::Map(Map::default())), ids).as_map().cloned().unwrap_or_default().0.into_iter().filter(|(_, v)| matches!(v, Value::Str(_) | Value::Bool(_))).collect())
     };
     for (i, g) in case.get("given").map(Value::list).unwrap_or(&[]).iter().enumerate() {
-        let (caller, public) = (caller_of(g), g.str_at(&["public_name"]).unwrap_or(""));
-        let caller = caller.as_str();
+        let (caller, public) = (text(g, "caller"), text(g, "public_name"));
         let sent = strings(g.get("request"), &ids);
-        let ((ran, given_record), delivered) = serve_all(snap, host, &places, evidence, public, caller, &sent, fuel, &HashMap::new())?;
-        wrong.extend(content_in(evidence, &given_record, caller, &sent, &ran, &content)?);
+        let ((ran, given_record), delivered) = given::send(snap, host, &places, evidence, public, caller, g, &sent, fuel, &HashMap::new(), None)?;
+        wrong.extend(content_in(evidence, &given_record, &given::acting(caller, g), &sent, &ran, &content)?);
         // each run an earlier request's event started also reached the domain's log
         reached += usize::from(!ran.path.is_empty()) + delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
         let want = g.str_at(&["expect"]).unwrap_or("");
@@ -532,14 +530,14 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
         roles::revoke(snap, &state, evidence, domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
     }
     let before = records(&state, domain)?;
-    let (caller, public) = (caller_of(case), case.str_at(&["public_name"]).unwrap_or(""));
-    let caller = caller.as_str();
+    let (name, public) = (text(case, "caller"), text(case, "public_name"));
+    let caller = given::acting(name, case);
     let sent = strings(case.get("request"), &ids);
     // the case checks its own run; the earlier requests above let the scheduler deliver, so the
     // state the case starts from holds what their events started. A case that names `delivers` also
     // lets the scheduler deliver its own events, and checks the outcome of each run they start
     let delivers = expect.get("delivers").map(Value::list);
-    let (ran, record) = serve_one(snap, host, &places, evidence, public, caller, &sent, fuel, overrides)?;
+    let (ran, record) = given::send_one(snap, host, &places, evidence, public, name, case, &sent, fuel, overrides)?;
     // the case's changes are its own run's, so the store is read before the scheduler delivers
     let after = records(&state, domain)?;
     let delivered = match delivers {
@@ -554,7 +552,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
         }
     }
     let after_own = delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
-    wrong.extend(content_in(evidence, &record, caller, &sent, &ran, &content)?);
+    wrong.extend(content_in(evidence, &record, &caller, &sent, &ran, &content)?);
     let (log, log_text) = log_of(&state, domain)?;
     let _ = std::fs::remove_dir_all(&state);
     let keeps_log = keeps;
@@ -578,8 +576,12 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             if last.str_at(&["operation"]) != Some(public) || last.str_at(&["outcome"]) != Some(ran.outcome.as_str()) {
                 wrong.push("the last log entry names another operation or outcome".into());
             }
-            if last.get("account").is_none() && last.str_at(&["caller"]) != Some(pgc_ri2_runtime::captured_input("caller", &Value::Str(caller.into()))?.as_str()) {
-                wrong.push("the last log entry names neither an account nor the caller who asked".into());
+            // a run a member starts names the request or reply that started it, and any other names who asked
+            let named = if case.str_at(&["path"]).is_some() { last.str_at(&["event"]).is_some_and(|e| !e.is_empty()) } else {
+                last.get("account").is_some() || last.str_at(&["caller"]) == Some(captured_input("caller", &Value::Str(caller.text()))?.as_str())
+            };
+            if !named {
+                wrong.push("the last log entry names no account, no caller who asked and no event that started the run".into());
             }
             let mut named: Vec<(String, String, String)> = last.get("changed").map(Value::list).unwrap_or(&[]).iter()
                 .map(|c| (c.str_at(&["type"]).unwrap_or("").into(), c.str_at(&["id"]).unwrap_or("").into(), c.str_at(&["change"]).unwrap_or("").into())).collect();

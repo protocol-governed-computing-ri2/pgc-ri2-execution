@@ -4,7 +4,7 @@
 //!
 //! - **Only the domain owner assigns or revokes.** The domain's authority names its owner (B-2).
 //! - **A role is one the domain declares,** an actor of kind `role` (B-4).
-//! - **A principal never holds two roles kept apart** (`apart_from`).
+//! - **A principal never holds two roles the domain's constitution keeps apart** (B-9).
 //! - **Each change, admitted or refused, writes a `role_change` record** into the evidence: who,
 //!   which role, by whom, and what it found. A holding lasts until revoked.
 
@@ -60,14 +60,15 @@ fn change(snap: &Snapshot, data: &Path, evidence: &Path, ns: &str, by: &str, pri
     }
     let mut apart_ok = true;
     if role_ok && assign {
-        let apart: Vec<&String> = declared.iter().filter(|(r, a)| (r == role) || a.contains(&role.to_string()))
-            .flat_map(|(r, a)| if r == role { a.iter().collect::<Vec<_>>() } else { vec![r] }).collect();
-        for other in apart {
-            if other != role && roles.get(&holding_key(data, ns, principal, other)?).is_some() {
-                apart_ok = false;
+        // each row of the constitution that keeps this role apart from another the principal holds
+        for row in snap.separations(ns).into_iter().filter(|r| r.roles.iter().any(|r| r == role)) {
+            let mut row_ok = true;
+            for other in row.roles.iter().filter(|o| *o != role) {
+                row_ok &= roles.get(&holding_key(data, ns, principal, other)?).is_none();
             }
+            results.push((row.rule, row_ok));
+            apart_ok &= row_ok;
         }
-        results.push((format!("{authority}#apart_from"), apart_ok));
     }
     let admitted = owner_ok && role_ok && apart_ok;
     let (outcome, says) = if !owner_ok {

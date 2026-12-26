@@ -1,11 +1,11 @@
 //! Server-rendered pages. Navigation never signs a person into another member,
 //! reads its store or runs an operation just to construct a menu.
 use super::{
-    Answer, Edge, Map, Snapshot, Value, caller_at, encode, esc, form, namespace_of, param,
+    Answer, Edge, Map, Snapshot, Value, encode, esc, form, namespace_of, param,
     redirect, serve, words,
 };
 use crate::web::{self, forms, layout, tables, title};
-use pgc_ri2_runtime::Operation;
+use pgc_ri2_runtime::{Caller, Operation};
 
 fn services(edge: &Edge) -> Vec<web::Service<'_>> {
     edge.domains
@@ -201,15 +201,15 @@ pub(super) fn route(
         return missing();
     };
     let ns = &ops[0].namespace;
-    // a person acts under their own name first, then in each role the domain's store says they
-    // hold (design 2c §9.3); a role run names the person by their sign-in name
-    let person = caller_at(edge, snap, name);
+    // a person acts as themselves first, then in each role the domain's store says they hold
+    // (design 2c §9.3); a role run names the person by the address they proved
+    let person = pgc_ri2_runtime::person_at(snap, &edge.places, name.trim());
     let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
         Vec::new()
     } else {
         pgc_ri2_runtime::roles::held(snap, &edge.places.data, ns, name.trim()).unwrap_or_default()
     };
-    let acting: Vec<String> = held.iter().map(|r| pgc_ri2_runtime::acting_as(name.trim(), r)).collect();
+    let acting: Vec<Caller> = held.iter().map(|r| Caller::signed_in(name.trim(), Some(r))).collect();
     let acts_as = |operation: &str| {
         std::iter::once(&person).chain(acting.iter()).find(|c| snap.admits(operation, c)).cloned()
     };
@@ -273,12 +273,8 @@ pub(super) fn route(
             let caller = acts_as(&public);
             let admitted = caller.is_some();
             let caller = caller.unwrap_or_else(|| person.clone());
-            let acting = if admitted && caller != person {
-                let (_, role) = pgc_ri2_runtime::split_caller(&caller);
-                format!(r#"<p class="lead">Acting as {}</p>"#, esc(role.unwrap_or(&caller)))
-            } else {
-                String::new()
-            };
+            let acting = caller.role.as_ref().filter(|_| admitted)
+                .map(|role| format!(r#"<p class="lead">Acting as {}</p>"#, esc(role))).unwrap_or_default();
             let content = if method == "POST" {
                 // Even a direct, unauthorized POST goes to the runtime for its recorded decision.
                 acting + &run(edge, snap, &caller, op, &fields, admitted)
@@ -295,7 +291,7 @@ pub(super) fn route(
 fn run(
     edge: &Edge,
     snap: &Snapshot,
-    caller: &str,
+    caller: &Caller,
     op: &Operation,
     fields: &[(String, String)],
     admitted: bool,

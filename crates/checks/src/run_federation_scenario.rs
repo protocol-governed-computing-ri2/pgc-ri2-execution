@@ -16,7 +16,7 @@
 //!   keeps the step's `id` output, and `@<name>` in a later request gives it back. `role` names the
 //!   role the caller acts in. `signed_in`, in place of `caller`, names a person by the address they
 //!   signed in with, and the step reaches the member under the member's own reference for them, as a
-//!   page does.
+//!   page does. A `caller` is a person whom the member knows by that same address.
 //! - **The owner assigns each role first.** An `assign` step has the owner, `by`, give `principal`
 //!   the role it names in `domain`, before any request acts in it.
 //! - **The data folder starts empty.** The tool refuses a data folder that holds records. It then
@@ -31,7 +31,7 @@ mod given;
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{activate, clock_ms, deliver, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Places, Snapshot};
+use pgc_ri2_runtime::{activate, clock_ms, deliver, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Caller, Places, Snapshot};
 use pgc_ri2_snapshot_format::{names, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -153,11 +153,11 @@ fn go() -> Result<bool, String> {
         }
         // a person who signed in reaches a member as the member knows them (D138)
         let caller = match (step.str_at(&["signed_in"]), step.str_at(&["role"])) {
-            (Some(s), Some(_)) => s.to_string(),
+            (Some(s), Some(role)) => Caller::signed_in(s, Some(role)),
             (Some(s), None) => person_at(snap, at, s),
-            (None, _) => text(step, "caller"),
+            (None, _) => given::acting(&text(step, "caller"), step),
         };
-        let ((ran, record), _) = serve_identified(snap, &host, at, &evidence, &operation, &given::acting(&caller, step), &request, fuel, &HashMap::new(), None)?;
+        let ((ran, record), _) = serve_identified(snap, &host, at, &evidence, &operation, &caller, &request, fuel, &HashMap::new(), None)?;
         let who = given::shown(&step.str_at(&["signed_in"]).map(String::from).unwrap_or_else(|| text(step, "caller")), step);
         rows.push(row([&n.to_string(), &who, &format!("`{operation}`"), &ran.outcome], &record, &link));
         if ran.outcome != text(step, "expect") {
