@@ -2237,7 +2237,15 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &Call
             caller_is && field && in_state
         })
     };
-    // a create or a selection has no record to test, so its guard tests only the caller (H6)
+    // a create has no record yet: its guard may compare the caller with a value it is about to store,
+    // before the search for a value in use, so its refusal says nothing about anybody else's value (S10)
+    let new_record_holds = |sc: &records::Scope| -> Result<bool, String> {
+        if guard.iter().any(|alt| alt.get("in_state").is_some()) {
+            return Err(format!("{workflow} guards a create with a state, and the record does not exist yet"));
+        }
+        Ok(guard_holds(sc, "", &Value::Map(inputs.clone())))
+    };
+    // a selection has no record to test, so its guard tests only the caller (H6)
     let caller_holds = || -> Result<bool, String> {
         if guard.iter().any(|alt| alt.get("field").is_some() || alt.get("in_state").is_some()) {
             return Err(format!("{workflow} guards a {verb} with a record test, which only a step on one record may hold"));
@@ -2264,7 +2272,7 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &Call
     };
     match verb.as_str() {
         "create" => {
-            if !caller_holds()? {
+            if !new_record_holds(&sc)? {
                 return Ok(StateDone::Guarded);
             }
             if let Some(f) = duplicate(&sc, None) {
