@@ -2975,7 +2975,9 @@ fn determinative(snap: &Snapshot, ran: &Ran, caller: &Caller, cause: Option<&Cau
         (Some(_), None) => "nothing_proceeded".to_string(),
         (None, _) => format!("ended:{}:{}", ran.outcome, ran.result_class),
     };
-    let closure = ran.closure.iter().map(|e| map(vec![("element", s(e)), ("authority", s(&snap.authority(e)))])).collect();
+    // each element whose rule decided governs the run too, such as the constitution that keeps two roles apart
+    let governing: BTreeSet<&str> = ran.closure.iter().map(String::as_str).chain(ran.rules.iter().map(|(r, _)| r.split('#').next().unwrap_or(r))).collect();
+    let closure = governing.into_iter().map(|e| map(vec![("element", s(e)), ("authority", s(&snap.authority(e)))])).collect();
     // every entry the run read, and the caller, by digest; never by value
     let mut captured = vec![s(&captured_input("caller", &s(&caller.text()))?)];
     for (k, v) in &ran.request.0 {
@@ -4216,6 +4218,33 @@ mod tests {
         assert_eq!(cursors, Some(map(vec![("d::DBWF_ACT#0#domain", Value::Int(1)), ("d::DBWF_ACT#0#people", Value::Int(2))])));
         assert!(store.whole().get("listener").is_none(), "the domain's own place keeps no listener part for a subdomain's workflow");
         store.commit().unwrap();
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    /// A workflow with two start paths takes each event of a trail in the trail's order, whichever path
+    /// it reaches, and skips none. A released event runs through the path it reaches.
+    #[test]
+    fn a_workflow_with_two_paths_takes_every_event_in_trail_order() {
+        let snap = snap(map(vec![]));
+        let on = |name: &str, contract: &str| Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), name: name.into(),
+            path: map(vec![("contract", s(contract)), ("outcome", s("settled"))]), deadline: false, kind: "reply" };
+        let ls = vec![on("first", "p::DBSC_ONE"), on("second", "q::DBSC_TWO")];
+        let reply = |id: &str, contract: &str| map(vec![("relayed_reply", map(vec![("event_id", s(id)), ("contract", s(contract)), ("outcome", s("settled")), ("reply_to", s(id))]))]);
+        let trails = vec![(records::DOMAIN.to_string(), vec![reply("e1", "q::DBSC_TWO"), reply("e2", "p::DBSC_ONE"), reply("e3", "q::DBSC_TWO")])];
+        let path = std::env::temp_dir().join(format!("pgc-ri2-two-paths-{}", std::process::id())).join("domain.db");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        let mut order = Vec::new();
+        while let Some((l, _, d)) = next_delivery(&snap, &ls, &trails, &|_| store.listener(), 1, 1).unwrap() {
+            order.push((d.event_id.clone(), l.name.clone()));
+            settle_delivery(&mut store, &d, &ran_that(false), "r");
+        }
+        let want: Vec<(String, String)> = [("e1", "second"), ("e2", "first"), ("e3", "second")].iter().map(|(e, l)| (e.to_string(), l.to_string())).collect();
+        assert_eq!(order, want);
+        let mut part = store.listener();
+        part.insert("retry".into(), map(vec![("d::DBWF_ACT", Value::List(vec![s("e1")]))]));
+        let (l, _, _) = next_delivery(&snap, &ls, &trails, &|_| part.clone(), 1, 1).unwrap().unwrap();
+        assert_eq!(l.name, "second", "a released event runs through the path it reaches");
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

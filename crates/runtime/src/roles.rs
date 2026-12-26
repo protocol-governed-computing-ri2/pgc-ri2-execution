@@ -98,13 +98,17 @@ fn change(snap: &Snapshot, data: &Path, evidence: &Path, ns: &str, by: &str, pri
     // a record names the role as one word in what it decided about and what followed (EV-5), and `role`
     // keeps the name the domain declares
     let word = role.replace(' ', "_");
+    // the domain's authority assigns its roles, and each element whose rule decided governs the change too
+    let mut closure = vec![map(vec![("element", s(&authority)), ("authority", s("platform::PPAU_DOMAINS"))])];
+    let deciding: std::collections::BTreeSet<&str> = results.iter().map(|(r, _)| r.split('#').next().unwrap_or(r)).filter(|e| *e != authority).collect();
+    closure.extend(deciding.into_iter().map(|e| map(vec![("element", s(e)), ("authority", s(&snap.authority(e)))])));
     let determinative = map(vec![
         ("record_type", s("role_change")),
         ("consequence", s(if admitted { "admitted" } else { "refused_by_rule" })),
         ("governing_ref", s(&snap.claimed)),
         ("subject_ref", s(&key.replace(' ', "_"))),
         ("input_ref", s(&format!("{input_digest}@{}", snap.identity))),
-        ("closure", Value::List(vec![map(vec![("element", s(&authority)), ("authority", s("platform::PPAU_DOMAINS"))])])),
+        ("closure", Value::List(closure)),
         ("rules_supplied", Value::List(results.iter().map(|(r, _)| s(r)).collect())),
         ("results", Value::List(results.iter().map(|(r, ok)| map(vec![("result", s(if *ok { "holds" } else { "violated" })), ("rule", s(r)), ("violations", Value::List(vec![]))])).collect())),
         ("resulting_state", s(&format!("{outcome}:{word}"))),

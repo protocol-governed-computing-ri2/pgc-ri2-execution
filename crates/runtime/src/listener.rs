@@ -448,7 +448,9 @@ pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Res
 pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(String, Vec<Value>)], part_of: &dyn Fn(&Listener) -> Map, partitions: i64, attempts: i64)
     -> Result<Option<(&'a Listener, Value, Delivery)>, String> {
     let find = |id: &str| trails.iter().flat_map(|(_, log)| log.iter().flat_map(events_in)).find(|ev| ev.str_at(&["event_id"]) == Some(id));
-    for l in ls {
+    // the paths of one workflow share a cursor, so one scan takes each event for whichever path it reaches
+    for paths in ls.chunk_by(|a, b| a.workflow == b.workflow) {
+        let l = &paths[0];
         let part = part_of(l);
         let deliveries = list_of(&part, "deliveries");
         let parked = list_of(&part, "parked");
@@ -458,6 +460,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(
         if let Some(id) = released.first().and_then(Value::as_str) {
             let ev = find(id).ok_or_else(|| format!("the operator released {id}, which no trail holds"))?.clone();
             let key = key_of(snap, &ev);
+            let l = paths.iter().find(|l| reaches(l, &ev)).ok_or_else(|| format!("the operator released {id}, and no path of {} takes it", l.workflow))?;
             return Ok(Some((l, ev, Delivery { workflow: l.workflow.clone(), event_id: id.to_string(), partition: partition_of(&key, partitions), key,
                 cursor_to: None, attempt: of(id, &["stopped", "parked"]) + 1, attempts, held: Vec::new() })));
         }
@@ -468,7 +471,8 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(
                 let cursor = int(cursors.get(&cursor_key(&l.workflow, p, source))).max(0) as usize;
                 let mut held = Vec::new();
                 for (idx, entry) in log.iter().enumerate().skip(cursor) {
-                    for ev in events_in(entry).into_iter().filter(|e| reaches(l, e)) {
+                    for ev in events_in(entry) {
+                        let Some(l) = paths.iter().find(|l| reaches(l, &ev)) else { continue };
                         let (id, key) = (ev.str_at(&["event_id"]).unwrap_or("").to_string(), key_of(snap, &ev));
                         if partition_of(&key, partitions) != p || of(&id, &["completed", "not_taken", "parked"]) > 0 {
                             continue;

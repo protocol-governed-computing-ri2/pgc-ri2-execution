@@ -1,4 +1,4 @@
-//! `run-federation-scenario <manifest snapshot> <scenario.json> --data <dir> --evidence <dir> --fuel <units>`:
+//! `run-federation-scenario <manifest snapshot> <scenario.json> --data <dir> --evidence <dir> --fuel <units> [--vary <way>]`:
 //! replay a federation's scenario across its members, in one process, and write its report.
 //!
 //! - **The manifest names every member.** The tool reads the manifest from its sealed, accepted
@@ -22,6 +22,18 @@
 //! - **The data folder starts empty.** The tool refuses a data folder that holds records. It then
 //!   activates each member's release on its empty store, as a release does (decision 7).
 //!
+//! **`--vary` changes only what the runtime chooses for itself,** so the same story has to leave the same
+//! records (RT-5). After the last step it lets a long time pass, so each open deadline comes due. The ways:
+//!
+//! | Way | What changes |
+//! |---|---|
+//! | `plain` | Nothing. The other ways are held against it |
+//! | `turned` | The members take their deliveries in the opposite order |
+//! | `repeated` | Every relay runs twice, and every event a trail holds is delivered again after each round |
+//! | `late` | One member alone takes its deliveries in each round, and the clock notices each deadline days later |
+//!
+//! It then prints `final records: <digest>`, over every record each member's store holds.
+//!
 //! It writes `<data>/SCENARIO_REPORT.md`, one row per step and one per delivery, each with its
 //! execution record. The report is a view. The records in the evidence folder stay the truth. It
 //! prints `<n> steps, <m> deliveries, every expectation met`, and exits 1 at the first expectation a
@@ -31,12 +43,14 @@ mod given;
 mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{activate, clock_ms, deliver, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Caller, Places, Snapshot};
-use pgc_ri2_snapshot_format::{names, Map, Value};
+use pgc_ri2_runtime::records::RecordStore;
+use pgc_ri2_runtime::{activate, clock_ms, deliver, deliver_again, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Caller, Places, Snapshot};
+use pgc_ri2_snapshot_format::{canonical_value, digest, names, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: run-federation-scenario <manifest snapshot> <scenario.json> --data <dir> --evidence <dir> --fuel <units>";
+const USAGE: &str = "usage: run-federation-scenario <manifest snapshot> <scenario.json> --data <dir> --evidence <dir> --fuel <units> [--vary plain|turned|repeated|late]";
+const DAY: i64 = 86_400_000;
 
 fn main() {
     std::process::exit(match go() {
@@ -67,6 +81,22 @@ fn row(cells: [&str; 4], record: &str, link: &str) -> String {
     format!("| {} | {} | {} | {} | [{}…]({link}/{record}.json) |", cells[0], cells[1], cells[2], cells[3], &record[..record.len().min(12)])
 }
 
+/// The identity of every event a trail entry holds, at any depth.
+fn event_ids(v: &Value, out: &mut BTreeSet<String>) {
+    match v {
+        Value::Map(m) => {
+            for (k, x) in &m.0 {
+                match x {
+                    Value::Str(id) if k == "event_id" => { out.insert(id.clone()); }
+                    _ => event_ids(x, out),
+                }
+            }
+        }
+        Value::List(l) => l.iter().for_each(|x| event_ids(x, out)),
+        _ => (),
+    }
+}
+
 fn go() -> Result<bool, String> {
     let a: Vec<String> = pgc_ri2_runtime::take_trust(std::env::args().skip(1).collect())?;
     let (mut plain, mut flags) = (Vec::new(), HashMap::new());
@@ -80,13 +110,17 @@ fn go() -> Result<bool, String> {
             i += 1;
         }
     }
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "vary"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run-federation-scenario. {USAGE}"));
     }
     let [manifest, scenario] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let (manifest, data, evidence) = (PathBuf::from(manifest), PathBuf::from(flag("data")?), PathBuf::from(flag("evidence")?));
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
+    let vary = flags.get("vary").map(String::as_str);
+    if vary.is_some_and(|w| !["plain", "turned", "repeated", "late"].contains(&w)) {
+        return Err(format!("--vary names no way. {USAGE}"));
+    }
     let story = json::read(&std::fs::read_to_string(&scenario).map_err(|e| format!("{scenario}: {e}"))?).map_err(|e| format!("{scenario}: {e}"))?;
     let holds = std::fs::read_dir(&data).into_iter().flatten().flatten().any(|e| e.path().join("domain.db").exists());
     if holds {
@@ -115,7 +149,48 @@ fn go() -> Result<bool, String> {
         subscribers.insert(text(r, "contract").split("::").next().unwrap_or("").to_string());
     }
 
+    let mut order: Vec<&String> = subscribers.iter().collect();
+    if vary == Some("turned") {
+        order.reverse();
+    }
     let host = Host::default();
+    // what crosses at `now`: relay, then deliver to each member the manifest names, until quiet
+    let settle = |now: i64| -> Result<Vec<(String, String, String)>, String> {
+        let (late, twice) = (vary == Some("late"), vary == Some("repeated"));
+        // a late member waits its turn, so quiet means that each has had one
+        let turn = if late { order.len().max(1) } else { 1 };
+        let (mut got, mut quiet) = (Vec::new(), 0);
+        for round in 0..5 * turn {
+            for _ in 0..if twice { 2 } else { 1 } {
+                relay(&manifest, &Places { data: data.clone(), ask: None }, now)?;
+            }
+            let before = got.len();
+            for (_, sub) in order.iter().enumerate().filter(|(i, _)| !late || round % turn == *i) {
+                let (Some(snap), Some(at)) = (members.get(*sub), places.get(*sub)) else { return Err(format!("the manifest names {sub}, which is no member")) };
+                raise_due(snap, at, sub, now)?;
+                for (ran, record) in deliver(snap, &host, at, &evidence, fuel, &HashMap::new(), sub)? {
+                    let op = format!("{sub}.{}", ran.workflow.split_once("::DBWF_").map(|(_, w)| w.to_lowercase()).unwrap_or_default());
+                    got.push((op, ran.outcome.clone(), record));
+                }
+                if twice {
+                    let mut ids = BTreeSet::new();
+                    RecordStore::open(data.join(sub).join("domain.db"))?.every_entry().iter().for_each(|e| event_ids(e, &mut ids));
+                    for id in ids {
+                        // an identity an entry only cites belongs to another member's trail
+                        match deliver_again(snap, at, sub, &id) {
+                            Err(e) if !e.starts_with("no trail holds") => return Err(e),
+                            _ => (),
+                        }
+                    }
+                }
+            }
+            quiet = if got.len() == before { quiet + 1 } else { 0 };
+            if quiet == turn {
+                break;
+            }
+        }
+        Ok(got)
+    };
     let link = relative(&data, &evidence);
     let (mut kept, mut rows, mut crossed) = (HashMap::new(), Vec::new(), 0);
     let steps = story.at(&["steps"]).map(Value::list).unwrap_or(&[]);
@@ -171,23 +246,10 @@ fn go() -> Result<bool, String> {
             };
             kept.insert(name.to_string(), id.to_string());
         }
-        // what crosses after the step: relay, then deliver to each member the manifest names, until quiet
         let mut got: Vec<(String, String)> = Vec::new();
-        for _ in 0..5 {
-            relay(&manifest, &Places { data: data.clone(), ask: None }, clock_ms())?;
-            let before = got.len();
-            for sub in &subscribers {
-                let (Some(snap), Some(at)) = (members.get(sub), places.get(sub)) else { return Err(format!("the manifest names {sub}, which is no member")) };
-                raise_due(snap, at, sub, clock_ms())?;
-                for (ran, record) in deliver(snap, &host, at, &evidence, fuel, &HashMap::new(), sub)? {
-                    let op = format!("{sub}.{}", ran.workflow.split_once("::DBWF_").map(|(_, w)| w.to_lowercase()).unwrap_or_default());
-                    rows.push(row(["", "relayed", &format!("`{op}`"), &ran.outcome], &record, &link));
-                    got.push((op, ran.outcome.clone()));
-                }
-            }
-            if got.len() == before {
-                break;
-            }
+        for (op, outcome, record) in settle(clock_ms())? {
+            rows.push(row(["", "relayed", &format!("`{op}`"), &outcome], &record, &link));
+            got.push((op, outcome));
         }
         crossed += got.len();
         let mut want: Vec<(String, String)> = step.get("then").map(Value::list).unwrap_or(&[]).iter().map(|t| (text(t, "operation"), text(t, "outcome"))).collect();
@@ -203,5 +265,16 @@ fn go() -> Result<bool, String> {
         text(&story, "federation"), text(&story, "about"), rows.join("\n"));
     std::fs::write(data.join("SCENARIO_REPORT.md"), report).map_err(|e| e.to_string())?;
     println!("{} steps, {crossed} deliveries, every expectation met", steps.len());
+    if vary.is_some() {
+        let after = settle(clock_ms() + if vary == Some("late") { 47 } else { 40 } * DAY)?;
+        println!("{} deadlines and what followed them: {}", after.len(), after.iter().map(|(op, outcome, _)| format!("{op} {outcome}")).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "));
+        let mut held = Map::default();
+        for m in members.keys() {
+            held.insert(m.clone(), Value::Map(RecordStore::open(data.join(m).join("domain.db"))?.part("records")));
+        }
+        let bytes = canonical_value(&Value::Map(held)).map_err(|r| r.0)?;
+        std::fs::write(data.join("FINAL_RECORDS.json"), &bytes).map_err(|e| e.to_string())?;
+        println!("final records: {}", digest(&bytes));
+    }
     Ok(true)
 }
