@@ -95,16 +95,19 @@ fn change(snap: &Snapshot, data: &Path, evidence: &Path, ns: &str, by: &str, pri
     let input = map(vec![("assign", Value::Bool(assign)), ("by", s(&reference(data, ns, "principal", by)?)),
         ("principal", s(&reference(data, ns, "principal", principal)?)), ("role", s(role))]);
     let input_digest = digest(&canonical(&input).map_err(|r| r.0)?);
+    // a record names the role as one word in what it decided about and what followed (EV-5), and `role`
+    // keeps the name the domain declares
+    let word = role.replace(' ', "_");
     let determinative = map(vec![
         ("record_type", s("role_change")),
         ("consequence", s(if admitted { "admitted" } else { "refused_by_rule" })),
         ("governing_ref", s(&snap.claimed)),
-        ("subject_ref", s(&key)),
+        ("subject_ref", s(&key.replace(' ', "_"))),
         ("input_ref", s(&format!("{input_digest}@{}", snap.identity))),
         ("closure", Value::List(vec![map(vec![("element", s(&authority)), ("authority", s("platform::PPAU_DOMAINS"))])])),
         ("rules_supplied", Value::List(results.iter().map(|(r, _)| s(r)).collect())),
         ("results", Value::List(results.iter().map(|(r, ok)| map(vec![("result", s(if *ok { "holds" } else { "violated" })), ("rule", s(r)), ("violations", Value::List(vec![]))])).collect())),
-        ("resulting_state", s(&format!("{outcome}:{role}"))),
+        ("resulting_state", s(&format!("{outcome}:{word}"))),
         ("captured_inputs", Value::List(vec![s(&input_digest)])),
         ("principal", s(&reference(data, ns, "principal", by)?)),
         ("role", s(role)),

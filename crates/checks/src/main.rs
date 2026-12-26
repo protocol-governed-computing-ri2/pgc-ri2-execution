@@ -14,11 +14,7 @@
 //!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
 //!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
 //! - **through the keyed-hash component** (`keyed_hash`), with the stand-in secret, so the set states
-//!   the exact hashes it expects. No reply may hold the secret (C14);
-//! - **through the store component** (`store_records`), against a scratch record store that holds the
-//!   set's `store`, for the set's `caller`, in the scope a run gives that caller. The run commits when
-//!   its reply names a declared outcome, and the store must then hold exactly the set's `after`. A set
-//!   that names `outputs` must get exactly those outputs.
+//!   the exact hashes it expects. No reply may hold the secret (C14).
 //!
 //! The six checks:
 //!
@@ -28,7 +24,7 @@
 //! | imports | The component imports only what its declaration names, each as `pgc.<name>`. `none` allows nothing |
 //! | budget | Every run replies before its fuel runs out |
 //! | determinism | A deterministic component gives identical bytes, and writes identical lines, when run twice on one request |
-//! | cases | Every run gives the outcome its case or input set expects. An effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated`. A store side effect leaves exactly the store its set expects |
+//! | cases | Every run gives the outcome its case or input set expects. An effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated`. |
 //! | identity | The record names the component by its digest, a planted component differs from it, and the platform's component is the one its `PBCS` binds |
 
 mod json;

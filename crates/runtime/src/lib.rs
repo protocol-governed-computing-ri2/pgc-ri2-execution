@@ -24,9 +24,8 @@
 //!   refusal as another account's record.
 //! - **A role never acts on its holder's own record where the constitution refuses it** (G8). The runtime
 //!   reads the fields that name a person on each record the request names, before any rule runs.
-//! - **A store side effect reaches the domain's records only through the platform's store component,**
-//!   and through the run's [`records::Scope`]: the caller's records, and only the declared types and
-//!   fields. The run keeps one store in `<state>/<namespace>/`, named by its `domain.db`. It commits its record
+//! - **A state step reaches the domain's records only through a state operation** (D104), and through the
+//!   run's [`records::Scope`]: the caller's records, and only the declared types and fields. The run keeps one store in `<state>/<namespace>/`, named by its `domain.db`. It commits its record
 //!   changes when the run ends in an accepted outcome. A refusal, a declining outcome or a closure
 //!   failure commits none of them.
 //! - **A check step** evaluates the domain constitution's rules the plan lists, in the shared
@@ -3044,13 +3043,14 @@ fn publish_held(state: &Path, evidence: &Path, ns: &str, place: &str, determinat
 }
 
 /// Publish each execution record a place's last commit owes and its chain does not hold, marked
-/// `restored`, under the chain head's lock, and give their identities (SF-19).
+/// `restored`, under the chain head's lock, and give their identities (SF-19). The process that ran it
+/// stopped before it could note how long the run took, so the record says `unknown`.
 fn publish_owed(state: &Path, evidence: &Path, ns: &str, place: &str, owed: &Map) -> Result<Vec<String>, String> {
     records::locked(chain_head(state, ns, place).with_extension("lock"), || {
         let mut done = Vec::new();
         for (run, det) in owed.0.iter() {
             if !chain_holds(state, evidence, ns, place, run) {
-                done.push(publish_held(state, evidence, ns, place, det.clone(), vec![("occurred_at", s(&now_ms())), ("restored", Value::Bool(true))])?);
+                done.push(publish_held(state, evidence, ns, place, det.clone(), vec![("occurred_at", s(&now_ms())), ("duration", s("unknown")), ("restored", Value::Bool(true))])?);
             }
         }
         Ok(done)

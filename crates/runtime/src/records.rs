@@ -57,8 +57,7 @@
 //!   next whole number, from 1, among the records of its type that hold the same values in the key
 //!   fields. A component never writes the field.
 //!
-//! The platform's store component reaches the store through the host's `pgc.record`, one command at a
-//! time. A command is canonical JSON with an `op`:
+//! A state operation reaches the store one command at a time. A command is canonical JSON with an `op`:
 //!
 //! | `op` | Takes | Replies |
 //! |---|---|---|
@@ -70,7 +69,7 @@
 //! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
 //! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
 //!
-//! A malformed command is an error, which stops the component with a trap.
+//! A malformed command is an error, which stops the run.
 //!
 //! **A run reaches the store only through a [`Scope`],** which the runtime builds from the domain's
 //! declared object and link types and the caller's account:
