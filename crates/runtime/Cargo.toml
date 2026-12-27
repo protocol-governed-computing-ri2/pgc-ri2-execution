@@ -36,6 +36,9 @@ pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
 pgc-ri2-conditions = { path = "../../../pgc-ri2-snapshot/crates/conditions" }
 # Declared need: each store is a SQLite database (slice 3 decision 4). `bundled` builds one pinned
 # SQLite from source, so every machine runs the same engine.
+# Declared need: members on different nodes talk only over an encrypted link (platform ledger B-7). The
+# standard library has no TLS. Each end shows a raw public key, so the link needs no certificate.
+rustls = { version = "=0.23.31", default-features = false, features = ["ring", "std"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [[bin]]

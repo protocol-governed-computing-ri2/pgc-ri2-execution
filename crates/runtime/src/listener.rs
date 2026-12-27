@@ -863,6 +863,21 @@ pub fn manifest_of(manifest: &Path) -> Result<Value, String> {
         .and_then(|a| a.get("declaration").cloned()).ok_or_else(|| "the snapshot holds no manifest".to_string())
 }
 
+/// The part of a manifest's declaration that joins only `members` to one another, for a node that relays
+/// between the members it runs. What crosses to another node goes over the link.
+pub fn narrowed(decl: &Value, members: &[String]) -> Value {
+    let runs = |v: Option<&str>| v.is_some_and(|m| members.iter().any(|x| x == m));
+    let mut out = decl.as_map().cloned().unwrap_or_default();
+    let mut keep = |key: &str, both: &dyn Fn(&Value) -> bool| {
+        let kept = decl.at(&[key]).map(Value::list).unwrap_or(&[]).iter().filter(|v| both(v)).cloned().collect();
+        out.insert(key.to_string(), Value::List(kept));
+    };
+    keep("members", &|m| runs(m.str_at(&["domain"])));
+    keep("subscriptions", &|s| runs(s.str_at(&["publisher"])) && runs(s.str_at(&["subscriber"])));
+    keep("requests", &|r| runs(r.str_at(&["caller"])) && runs(r.str_at(&["contract"]).and_then(|c| c.split("::").next())));
+    Value::Map(out)
+}
+
 /// Each entry of `log` under `key` whose contract is `contract`, one entry or a list of them.
 fn entries_of(log: &[Value], key: &str, contract: &str) -> Vec<Value> {
     log.iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())

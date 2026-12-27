@@ -201,8 +201,8 @@ pub(super) fn route(
         return missing();
     };
     let ns = &ops[0].namespace;
-    // a person acts as themselves first, then in each role the domain's store says they hold
-    // (`3g` §5); a role run names the person by the address they proved
+    // a person may act as themselves and in each role the domain's store says they hold
+    // (`3g` §5), and picks when an operation takes several; a role run names the person by the address they proved
     let person = pgc_ri2_runtime::person_at(snap, &edge.places, name.trim());
     let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
         Vec::new()
@@ -210,12 +210,12 @@ pub(super) fn route(
         pgc_ri2_runtime::roles::held(snap, &edge.places.data, ns, name.trim()).unwrap_or_default()
     };
     let acting: Vec<Caller> = held.iter().map(|r| Caller::signed_in(name.trim(), Some(r))).collect();
-    let acts_as = |operation: &str| {
-        std::iter::once(&person).chain(acting.iter()).find(|c| snap.admits(operation, c)).cloned()
+    let acts_as = |operation: &str| -> Vec<Caller> {
+        std::iter::once(&person).chain(acting.iter()).filter(|c| snap.admits(operation, c)).cloned().collect()
     };
     let allowed: Vec<_> = ops
         .iter()
-        .filter(|o| acts_as(&o.operation).is_some())
+        .filter(|o| !acts_as(&o.operation).is_empty())
         .collect();
     // the roles that may use this service, named on an empty page
     let members: Vec<String> = edge.domains.iter().filter_map(crate::namespace_of).collect();
@@ -270,16 +270,26 @@ pub(super) fn route(
             let Some(op) = ops.iter().find(|o| o.operation == public) else {
                 return missing();
             };
-            let caller = acts_as(&public);
+            let may = acts_as(&public);
+            let ways: Vec<String> = may.iter().map(|c| c.role.clone().unwrap_or_default()).collect();
+            // the person's pick, or the first way when the request names none. The runtime judges a pick the person does not hold
+            let picked = fields.iter().find(|(k, _)| k == "as").map(|(_, v)| v.as_str());
+            let caller = match picked {
+                None => may.first().cloned(),
+                Some(p) => may.iter().find(|c| c.role.as_deref().unwrap_or_default() == p).cloned(),
+            };
             let admitted = caller.is_some();
-            let caller = caller.unwrap_or_else(|| person.clone());
-            let acting = caller.role.as_ref().filter(|_| admitted)
+            let caller = caller.unwrap_or_else(|| match picked {
+                Some(p) if !p.is_empty() => Caller::signed_in(name.trim(), Some(p)),
+                _ => person.clone(),
+            });
+            let acting = caller.role.as_ref().filter(|_| admitted && (method == "POST" || ways.len() == 1))
                 .map(|role| format!(r#"<p class="lead">Acting as {}</p>"#, esc(role))).unwrap_or_default();
             let content = if method == "POST" {
                 // Even a direct, unauthorized POST goes to the runtime for its recorded decision.
-                acting + &run(edge, snap, &caller, op, &fields, admitted)
-            } else if admitted {
-                acting + &forms::operation(op, &[])
+                acting + &run(edge, snap, &caller, op, &fields, admitted, &ways)
+            } else if !ways.is_empty() {
+                acting + &forms::operation(op, &[], &ways)
             } else {
                 "<p class=\"bad\">Your name may not call this operation.</p>".into()
             };
@@ -295,6 +305,7 @@ fn run(
     op: &Operation,
     fields: &[(String, String)],
     admitted: bool,
+    ways: &[String],
 ) -> String {
     let mut request = Map::default();
     for (k, v) in fields {
@@ -320,7 +331,7 @@ fn run(
                 && !op.fields.is_empty()
                 && ran.replay_of.is_none()
             {
-                html.push_str(&forms::operation(op, fields));
+                html.push_str(&forms::operation(op, fields, ways));
             } else {
                 html.push_str(&format!(
                     r#"<a class="back" href="/domain?ns={}">Back to {}</a>"#,

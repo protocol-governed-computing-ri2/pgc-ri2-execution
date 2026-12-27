@@ -303,6 +303,7 @@ instructions.
 - **The relay** carries events, requests and replies between the members of a federation, as the sealed
   manifest permits. A request carries the caller's own reference for its record, never the record's
   identity.
+- **The link** carries the same items between members on different nodes. Section 9 describes it.
 - **An interactive request** asks another member inside a run. The answer reaches the later steps of that
   run, and no trail, response or record keeps it (D123).
 - **The asker comes from the sealed manifest.** The runtime refuses a release the manifest does not pin.
@@ -423,9 +424,30 @@ catch it.
 its record store, listener, scheduler and relay, the mail client, and the web interface.
 
 **The web interface is one server for every release it is given,** on this host only (D122). A person
-signs in by opening a link mailed to their address. The page offers each operation they may start, says
-which role acted, and shows the egress's message. An owner assigns and revokes roles on a page of its own
+signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
+may act in several ways picks one (D203). The page says which role acted, and shows the egress's message. An owner assigns and revokes roles on a page of its own
 (D154). The server draws every page from the declarations, and the runtime judges every request.
+
+### A deployment, its nodes and the link
+
+One snapshot runs on one node or on many. The operator's deployment file says where, and it stays outside every
+snapshot (D202). It names each node, and gives the node its roles, its members, its folders, the address of its pages and the
+address of its link. The manifest pins the releases, so the file names none.
+
+```sh
+serve --deployment pgc-ri2-conformance/web/deployment/TWO_NODES.json --node front
+```
+
+A node opens its members by the seals the manifest pins. It refuses a file that it cannot follow whole: a member that no node
+runs or two nodes run, a role the platform does not declare, or a node that shows pages without the boundary role.
+
+**Members on different nodes talk over TLS 1.3.** Each member holds a key pair of its own, in its node's
+`platform/links/`. The first start makes the keys, and the operator copies each `.pub` file to the other nodes. Both ends of
+a connection prove their keys, so a stranger never gets past the handshake. The receiver then checks each item against the manifest.
+
+**The pages carry no encryption,** so a node shows them on its own machine alone. A person signs in on each node.
+
+**A member moves whole,** with its records, its secret, its keys and its evidence. RI-2 has no tool for the move yet.
 
 ### Sign-in by link
 
@@ -500,8 +522,8 @@ crates/
                  relay      what a manifest permits, between members' trails
                  roles      assign, revoke and list role holdings
     checks/      check-component, run-cases, run-state-cases, run-scenario,
-                 run-federation-scenario, stand-in
-    http/        serve      the web interface on 127.0.0.1
+                 run-federation-scenario, stand-in, send-link
+    http/        serve      one node: its pages on 127.0.0.1, and its end of the link
 ```
 
 ## 12. Rules this repo enforces

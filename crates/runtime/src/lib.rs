@@ -53,13 +53,15 @@
 //! lines to the platform debug log (D18), which is never evidence, and one execution record.
 
 pub mod address;
+pub mod deployment;
+pub mod link;
 pub mod listener;
 pub mod outside;
 pub mod promises;
 pub mod records;
 pub mod roles;
 
-pub use listener::{answer, asker, deliver, federated, deliver_again, inbox, manifest_of, outbox, raise_due, relay, relay_with, release, start_as_member, Cause, Delivery};
+pub use listener::{answer, asker, deliver, federated, deliver_again, inbox, manifest_of, narrowed, outbox, raise_due, relay, relay_with, release, start_as_member, Cause, Delivery};
 use listener::{settle_delivery, standing_policy};
 
 use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx, Env, V};
@@ -69,6 +71,15 @@ use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_c
 /// The public key file `--trust` names, and the key it holds. With no `--trust`, a node finds the key
 /// at its fixed place beside the store (`signature::trusted_key`).
 static TRUST: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
+
+/// The node of a deployment this process runs as, which each record it writes names. A process that
+/// no deployment started runs on `local`.
+static NODE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Name the node this process runs as.
+pub fn runs_as(node: &str) -> Result<(), String> {
+    NODE.set(node.to_string()).map_err(|_| "a process runs one node".to_string())
+}
 
 /// Take `--trust <public key file>` out of a binary's arguments, and trust the key it holds. Each
 /// binary calls it first, and parses the rest as before.
@@ -306,6 +317,8 @@ pub struct Ran {
     pub says: Option<String>,
     /// Why the run could not go on, for a closure failure (EN-9).
     pub failure: Option<String>,
+    /// What the run lacked when no step of its path lacked it: `STORE`, a store that takes its commit.
+    pub lacked: Option<&'static str>,
     pub rules: Vec<(String, bool)>,
     pub path: Vec<Step>,
     pub workflow: String,
@@ -1157,7 +1170,6 @@ fn from_states(a: &Value) -> Option<Vec<String>> {
     }
 }
 
-/// End a run with a closure failure: the step it stopped at, and why (EN-9).
 /// A conformance case's stop point (SF-02, SF-03, SF-19). With `PGC_STOP_AT=<point>@<operation>`,
 /// the process exits at once when a run of that operation reaches the point, as a crash would:
 /// `before_effect`, before the step's side effect and its intent; `after_effect`, after the
@@ -1171,6 +1183,17 @@ fn stop_point(point: &str, public: &str) {
     }
 }
 
+/// What a run lacked when its steps passed and its store took no commit.
+pub const STORE: &str = "a_store_that_commits";
+
+/// End a run whose store took no commit. The reason names the store's place in the data folder, and never
+/// the folder's own, so the record says the same on every machine.
+fn stop_at_store(ran: Ran, data: &Path, why: String) -> Ran {
+    let why = why.replace(&format!("{}/", data.display()), "");
+    Ran { lacked: Some(STORE), ..stop(ran, None, why) }
+}
+
+/// End a run with a closure failure: the step it stopped at, and why (EN-9).
 fn stop(mut ran: Ran, step: Option<Step>, why: String) -> Ran {
     if let Some(mut step) = step {
         step.stopped = Some(why.clone());
@@ -1894,7 +1917,7 @@ fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, call
         if n == ATTEMPTS {
             // the run committed nothing, so its record names no run
             ran.run = None;
-            return Ok(stop(ran, None, format!("each of {ATTEMPTS} attempts lost the revision check at commit: {}", records::LOST)));
+            return Ok(stop_at_store(ran, &places_at.data, format!("each of {ATTEMPTS} attempts lost the revision check at commit: {}", records::LOST)));
         }
     }
     unreachable!("the loop returns at its last attempt")
@@ -1993,7 +2016,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     if ((reached && log) || delivery.is_some() || id.is_some()) && scope.is_none() {
         match open_scope(snap, None, &places_at.data, &ran.workflow, caller) {
             Ok(s) => scope = Some(Rc::new(RefCell::new(s))),
-            Err(e) => return Ok((stop(ran, None, format!("the request log: {e}")), false)),
+            Err(e) => return Ok((stop_at_store(ran, &places_at.data, format!("the request log: {e}")), false)),
         }
     }
     // a domain that keeps no records announces only the events that carry nothing
@@ -2013,7 +2036,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     // only when the whole store keeps every rule
     if ran.failure.is_none() && ran.refused_by.is_none() {
         if let Err(e) = sc.check() {
-            ran = stop(ran, None, format!("the record store breaks a declared rule: {e}"));
+            ran = stop_at_store(ran, &places_at.data, format!("the record store breaks a declared rule: {e}"));
         }
     }
     if ran.failure.is_some() || ran.refused_by.is_some() {
@@ -2157,7 +2180,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
         Err(e) => {
             drop(sc);
             ran.run = None;
-            ran = stop(ran, None, format!("the record store did not commit: {e}"));
+            ran = stop_at_store(ran, &places_at.data, format!("the record store did not commit: {e}"));
         }
     }
     Ok((ran, false))
@@ -2439,7 +2462,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     };
     let effect_key = digest(&canonical_value(&map(keyed)).map_err(|r| r.0)?);
     let handed = Rc::new(std::cell::Cell::new(0u32));
-    let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None,
+    let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None, lacked: None,
         rules: Vec::new(), path: Vec::new(), workflow: snap.name(wf_addr)?.to_string(), closure: BTreeSet::from([ingress.clone(), snap.name(wf_addr)?.to_string()]),
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
         effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None };
@@ -3014,6 +3037,12 @@ fn determinative(snap: &Snapshot, ran: &Ran, caller: &Caller, cause: Option<&Cau
         .chain(ran.role.as_ref().map(|r| ("role", s(r))))
         // a retry under a bound request identity names the run whose outcome it returns
         .chain(ran.replay_of.as_ref().map(|r| ("replay_of", s(r))))
+        // a run that could not go on names what it lacked, and why the runtime found it missing (EN-8)
+        .chain(ran.failure.as_ref().map(|why| ("missing", map(vec![
+            ("prerequisite", s(ran.lacked.or(ran.path.last().filter(|p| p.stopped.is_some()).map(|p| p.contract.as_str()))
+                .or(Some(ran.workflow.as_str()).filter(|w| !w.is_empty())).unwrap_or(&ran.operation))),
+            ("basis", s(why)),
+        ]))))
         .chain((!ran.announced.is_empty()).then(|| ("announced", Value::List(ran.announced.clone())))).collect()))
 }
 
@@ -3034,7 +3063,7 @@ fn publish_held(state: &Path, evidence: &Path, ns: &str, place: &str, determinat
     let record = map(vec![
         ("determinative", determinative),
         ("observational", map(observed.into_iter().chain(vec![
-            ("node", s("local")),
+            ("node", s(NODE.get().map_or("local", |n| n))),
             ("recorder", s("runtime")),
             ("environment_readings", Value::List(vec![s(&evaluator())])),
         ]).chain(previous.map(|p| ("previous", s(&p)))).collect())),
@@ -4197,7 +4226,7 @@ mod tests {
 
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
-            failure: stopped.then(|| "a step ran out of fuel".to_string()), rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
+            failure: stopped.then(|| "a step ran out of fuel".to_string()), lacked: None, rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
             closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None }
     }
 

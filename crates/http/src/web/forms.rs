@@ -12,8 +12,16 @@ pub(crate) fn sign_in(next: &str, outbox: bool) -> String {
     )
 }
 
-pub(crate) fn operation(op: &Operation, given: &[(String, String)]) -> String {
+/// An operation's form. `ways` lists each way the person may act here: a role, or an empty name for
+/// themselves. With more than one, the person picks.
+pub(crate) fn operation(op: &Operation, given: &[(String, String)], ways: &[String]) -> String {
     let mut fields = String::new();
+    if ways.len() > 1 {
+        let prior = given.iter().find(|(k, _)| k == "as").map(|(_, v)| v.as_str());
+        let options: String = ways.iter().map(|w| format!(r#"<option value="{}"{}>{}</option>"#, esc(w), if prior == Some(w) { " selected" } else { "" },
+            if w.is_empty() { "Yourself".into() } else { esc(&words(w)) })).collect();
+        fields.push_str(&format!(r#"<label>Act as<select name="as">{options}</select></label>"#));
+    }
     for f in &op.fields {
         let key = format!("in.{}", f.name);
         let prior = given

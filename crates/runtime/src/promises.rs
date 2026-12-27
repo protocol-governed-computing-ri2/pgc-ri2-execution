@@ -5,8 +5,8 @@
 //! |---|---|
 //! | the worker role never reads the signing key | no signing key sits beside the public key the worker trusts |
 //! | the worker role adds evidence, and never changes or removes it | every record on each chain of the worker's domains is there, and its bytes still give its name |
-//! | only the boundary role accepts connections from outside | `serve` listens beyond this machine only as the boundary, never as a member on a link |
-//! | roles on different nodes talk only over an encrypted link | `serve` names no peer on another node while the link carries no encryption |
+//! | only the boundary role accepts connections from outside | a node shows pages only with the boundary role. The link takes only a caller whose key the node holds |
+//! | roles on different nodes talk only over an encrypted link | the node holds the key of every member on another node. The link has no way to talk without TLS |
 //!
 //! A process that finds a promise broken refuses to start, and names the promise. A platform whose
 //! profile makes no such promise gets no check.
@@ -92,26 +92,24 @@ fn whole(head: &Path, evidence: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Where a server may listen. An address beyond this machine lets connections in from outside, so
-/// only the boundary role takes one, and a member on a link never does. The boundary's pages carry
-/// no encryption yet, so it stays on this machine too.
-pub fn listens(snap: &Snapshot, address: std::net::IpAddr, on_a_link: bool) -> Result<(), String> {
-    if address.is_loopback() {
-        return Ok(());
+/// Where a node may show pages. Only the boundary role takes connections from outside, so a node without it
+/// shows none. The pages carry no encryption yet, so they stay on the node itself.
+pub fn pages(snap: &Snapshot, node: &crate::deployment::Node) -> Result<(), String> {
+    let boundary = node.roles.iter().any(|r| r == "boundary");
+    match &node.pages {
+        Some(p) if !boundary => {
+            let why = format!("node {} would show pages at {} without the boundary role", node.name, p.address);
+            Err(if snap.promises(ONLY_BOUNDARY_OUTSIDE) { broken(ONLY_BOUNDARY_OUTSIDE, why) } else { why })
+        }
+        Some(p) if !p.address.ip().is_loopback() => Err(format!("node {} would show pages at {}, beyond the node, and its pages carry no encryption", node.name, p.address)),
+        None if boundary => Err(format!("node {} takes the boundary role and shows no pages", node.name)),
+        _ => Ok(()),
     }
-    if on_a_link && snap.promises(ONLY_BOUNDARY_OUTSIDE) {
-        return Err(broken(ONLY_BOUNDARY_OUTSIDE, format!("a member on a link would listen on {address}")));
-    }
-    Err(format!("the server would listen on {address}, beyond this machine, and its pages carry no encryption"))
 }
 
-/// Where a peer may be. The link signs each message and encrypts none, so a peer sits on this machine.
-pub fn reaches(snap: &Snapshot, peer: &str, address: std::net::IpAddr) -> Result<(), String> {
-    if address.is_loopback() {
-        return Ok(());
-    }
-    let why = format!("the link to {peer} at {address} carries no encryption");
-    Err(if snap.promises(ENCRYPTED_BETWEEN_NODES) { broken(ENCRYPTED_BETWEEN_NODES, why) } else { why })
+/// Why a start stops when a node lacks a key the link needs. Without the key, no encrypted link reaches the member.
+pub fn no_key(snap: &Snapshot, why: &str) -> String {
+    if snap.promises(ENCRYPTED_BETWEEN_NODES) { broken(ENCRYPTED_BETWEEN_NODES, why.to_string()) } else { why.to_string() }
 }
 
 #[cfg(test)]

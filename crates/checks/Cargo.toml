@@ -26,6 +26,10 @@ name = "run-state-cases"
 path = "src/run_state_cases.rs"
 
 [[bin]]
+name = "send-link"
+path = "src/send_link.rs"
+
+[[bin]]
 name = "stand-in"
 path = "src/stand_in.rs"
 
