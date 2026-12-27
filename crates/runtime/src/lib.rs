@@ -55,6 +55,7 @@
 pub mod address;
 pub mod listener;
 pub mod outside;
+pub mod promises;
 pub mod records;
 pub mod roles;
 
@@ -65,8 +66,9 @@ use pgc_ri2_conditions::{eval, evaluator, from_value, parse, text_of, truth, Ctx
 use pgc_ri2_host::{secret_from_hex, Component, Effects, Host, Keyed, Run, Target};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, signature, Map, Value};
 
-/// The operator's public key this node trusts, from `--trust <public key file>`.
-static TRUST: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// The public key file `--trust` names, and the key it holds. With no `--trust`, a node finds the key
+/// at its fixed place beside the store (`signature::trusted_key`).
+static TRUST: std::sync::OnceLock<(PathBuf, String)> = std::sync::OnceLock::new();
 
 /// Take `--trust <public key file>` out of a binary's arguments, and trust the key it holds. Each
 /// binary calls it first, and parses the rest as before.
@@ -77,7 +79,7 @@ pub fn take_trust(args: Vec<String>) -> Result<Vec<String>, String> {
         if a == "--trust" {
             let file = it.next().ok_or("--trust needs a public key file")?;
             let key = signature::read_public(Path::new(&file))?;
-            TRUST.set(key).map_err(|_| "--trust is given twice".to_string())?;
+            TRUST.set((PathBuf::from(&file), key)).map_err(|_| "--trust is given twice".to_string())?;
         } else {
             rest.push(a);
         }
@@ -90,8 +92,11 @@ pub fn take_trust(args: Vec<String>) -> Result<Vec<String>, String> {
 pub fn verified(dir: &Path) -> Result<accept::Checked, String> {
     let checked = accept::check(dir)?;
     if signature::required(&checked.profile) {
-        let trusted = TRUST.get().ok_or_else(|| format!("{} asks for a signed snapshot: give --trust <public key file>", checked.claimed))?;
-        signature::verify(dir, trusted)?;
+        let trusted = match TRUST.get() {
+            Some((_, key)) => key.clone(),
+            None => signature::trusted_beside(dir, &checked.claimed)?,
+        };
+        signature::verify(dir, &trusted)?;
     }
     Ok(checked)
 }
@@ -392,6 +397,7 @@ impl Snapshot {
         let snap = Snapshot { identity: checked.identity, dir: dir.to_path_buf(), claimed: checked.claimed, artifacts, plan, names, words };
         snap.check_plan().map_err(|e| format!("the execution plan does not hold: {e}"))?;
         snap.requirements_met(&Host::default())?;
+        promises::no_signing_key(&snap)?;
         Ok(snap)
     }
 
@@ -1131,9 +1137,11 @@ pub fn reconcile(snap: &Snapshot, state: &Path) -> Result<Vec<i64>, String> {
     Ok(done)
 }
 
-/// What a process does when it starts, before any run (C6-2, SF-19): it reconciles every intent
-/// without a receipt, then publishes every execution record a commit owes. It gives one line for each.
+/// What a process does when it starts, before any run (C6-2, SF-19): it checks that the evidence it
+/// adds to is whole (B-4), reconciles every intent without a receipt, then publishes every execution
+/// record a commit owes. It gives one line for each.
 pub fn recover(snap: &Snapshot, state: &Path, evidence: &Path) -> Result<Vec<String>, String> {
+    promises::evidence_whole(snap, state, evidence)?;
     let mut said: Vec<String> = reconcile(snap, state)?.into_iter().map(|id| format!("reconciled intent {id}")).collect();
     said.extend(restore(snap, state, evidence)?.into_iter().map(|id| format!("restored execution record {id}")));
     Ok(said)

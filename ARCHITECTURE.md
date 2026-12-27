@@ -194,7 +194,7 @@ cases, and one registration on a fresh store:
 ```sh
 W=~/protocol-governed-computing-ri2
 X=$W/pgc-ri2-execution/target/release
-S=$W/snapshots/local_unsigned.0
+S=$W/snapshots/signed_federated.0
 Q=$(mktemp -d)
 mkdir -p "$Q/data/platform/secrets"
 cp "$W/data/platform/secrets/web_contacts.secret" "$Q/data/platform/secrets/"

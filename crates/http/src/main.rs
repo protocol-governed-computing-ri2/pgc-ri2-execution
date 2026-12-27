@@ -51,10 +51,11 @@
 //! member's own data folder, signs every post and every answer with HMAC-SHA-256; the server refuses
 //! any post without a valid signature, and any item the manifest does not permit between the two.
 //! Between requests the server raises its due time events, delivers its trail, and offers each
-//! outbox item a peer has not taken. The link carries no TLS, so it stays on this host.
+//! outbox item a peer has not taken. The link carries no TLS, so it stays on this host: the server
+//! refuses a peer on another node, and refuses to listen beyond this host (`promises`).
 //!
 //! The runtime judges every request: the page only offers what the declarations allow. The server
-//! listens on 127.0.0.1 only (`reach: this_host_only`), answers only a request whose `Host` names
+//! listens on this host only, answers only a request whose `Host` names
 //! it, and takes a post only when its `Origin`, if any, is this server. The page loads nothing from
 //! the network and runs no script.
 
@@ -68,7 +69,7 @@ use std::time::Duration;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_host::keyed_hash;
-use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, outbox, raise_due, readiness, recover, relay_with, serve, Places, Snapshot};
+use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, outbox, promises, raise_due, readiness, recover, relay_with, serve, Places, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 
 #[path = "../../checks/src/json.rs"]
@@ -78,7 +79,7 @@ mod people;
 mod signin;
 mod web;
 
-const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--guide <text file>] [--signin-mail <mailbox secrets> [--outbox <sent file>]] [--federation <manifest snapshot> [--peers <member>=<port>,...]]";
+const USAGE: &str = "usage: serve <snapshot>... --data <dir> --evidence <dir> --fuel <units> [--port <n>] [--listen <address>] [--guide <text file>] [--signin-mail <mailbox secrets> [--outbox <sent file>]] [--federation <manifest snapshot> [--peers <member>=[<address>:]<port>,...]]";
 
 struct Edge {
     port: u16,
@@ -140,7 +141,7 @@ fn go() -> Result<(), String> {
         return Err(USAGE.into());
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
-    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "federation", "peers", "guide", "signin-mail", "outbox"].contains(&k.as_str())) {
+    if let Some(k) = flags.keys().find(|k| !["data", "evidence", "fuel", "port", "listen", "federation", "peers", "guide", "signin-mail", "outbox"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
@@ -181,13 +182,17 @@ fn go() -> Result<(), String> {
         (None, Some(_)) => return Err(format!("--peers needs --federation. {USAGE}")),
         (None, None) => {}
     }
+    let listen: std::net::IpAddr = flags.get("listen").map(|a| a.parse().map_err(|e| format!("--listen {a}: {e}"))).transpose()?.unwrap_or(std::net::Ipv4Addr::LOCALHOST.into());
+    for snap in &domains {
+        promises::listens(snap, listen, link.is_some())?;
+    }
     let door = match (flags.get("signin-mail"), flags.get("outbox")) {
         (Some(m), outbox) => Some(signin::Door::open(&PathBuf::from(m), port, outbox.map(PathBuf::from))?),
         (None, Some(_)) => return Err(format!("--outbox needs --signin-mail. {USAGE}")),
         (None, None) => None,
     };
     let edge = Edge { port, guide, domains, host: Host::default(), places, evidence, fuel, link, manifest, door };
-    let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("cannot listen on 127.0.0.1:{port}: {e}"))?;
+    let listener = TcpListener::bind((listen, port)).map_err(|e| format!("cannot listen on {listen}:{port}: {e}"))?;
     println!("at http://127.0.0.1:{port}/");
     if edge.link.is_none() && edge.manifest.is_none() {
         for stream in listener.incoming().flatten() {
@@ -396,6 +401,14 @@ impl Link {
         let mut out = Vec::new();
         for p in peers.split(',').filter(|p| !p.is_empty()) {
             let (ns, port) = p.split_once('=').ok_or_else(|| format!("--peers takes <member>=<port>, and got {p}"))?;
+            // a peer on another node is named with its address, and the link has to be fit to reach it
+            let port = match port.rsplit_once(':') {
+                Some((address, port)) => {
+                    promises::reaches(snap, ns, address.parse().map_err(|e| format!("--peers {p}: {e}"))?)?;
+                    port
+                }
+                None => port,
+            };
             let port: u16 = port.parse().map_err(|e| format!("--peers {p}: {e}"))?;
             let path = data.join("platform").join("links").join(format!("{ns}.key"));
             let key = std::fs::read_to_string(&path).map_err(|e| format!("the link key {}: {e}", path.display()))
