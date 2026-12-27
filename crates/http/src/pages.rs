@@ -202,7 +202,7 @@ pub(super) fn route(
     };
     let ns = &ops[0].namespace;
     // a person acts as themselves first, then in each role the domain's store says they hold
-    // (design 2c §9.3); a role run names the person by the address they proved
+    // (`3g` §5); a role run names the person by the address they proved
     let person = pgc_ri2_runtime::person_at(snap, &edge.places, name.trim());
     let held: Vec<String> = if snap.roles(ns).is_empty() || name.trim().is_empty() {
         Vec::new()

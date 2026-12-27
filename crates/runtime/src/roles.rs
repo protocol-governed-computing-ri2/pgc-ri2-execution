@@ -1,4 +1,4 @@
-//! The holdings of a domain's roles (design 2c §9.4). The platform keeps
+//! The holdings of a domain's roles (`2e` §3.8). The platform keeps
 //! them beside the domain's records, in the store's `roles` part: one entry per principal and role,
 //! keyed by the domain's own reference for the principal, so the store holds no name.
 //!

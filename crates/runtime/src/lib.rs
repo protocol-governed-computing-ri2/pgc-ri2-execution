@@ -246,7 +246,7 @@ fn known_as(places: &Places, ns: &str, contract: &str, address: &str) -> Option<
 /// Where a run keeps its data. Components come only from the snapshot's component leaves.
 pub struct Places {
     pub data: PathBuf,
-    /// How an ask step reaches another member's interactive service (design 2a §7.4). None reaches
+    /// How an ask step reaches another member's interactive service (`2g` §7.3). None reaches
     /// nobody, so every ask step ends in `no_reply`.
     pub ask: Option<Asker>,
 }
@@ -337,7 +337,7 @@ pub struct Ran {
     /// The run's identity, once its commit holds (H10). Its execution record names it.
     pub run: Option<String>,
     /// For a run a command started: who acted, as the domain's own reference for them, and the role
-    /// they acted in (design 2c §9).
+    /// they acted in (`2e` §3.8).
     pub principal: Option<String>,
     pub role: Option<String>,
 }
@@ -516,16 +516,16 @@ impl Snapshot {
         Ok(grant)
     }
 
-    /// Each event `workflow` names in `announces`, by identity, with the identifier of each record
-    /// it carries, from the records the run changed. An event announces only when the run changed
-    /// a record of every state it carries. An event that carries nothing announces only when the run
-    /// ends in the outcome of its own name, the workflow's success (PGSpec-RI1 D-33, D-77).
     /// What a domain's profile says the domain serves (P-2), for a page that names the domain.
     pub fn subjects(&self, ns: &str) -> Option<&str> {
         self.artifacts.iter().find(|(id, a)| id.starts_with(&format!("{ns}::")) && a.str_at(&["envelope", "kind"]) == Some("domain_profile"))
             .and_then(|(_, a)| a.str_at(&["declaration", "subjects"]))
     }
 
+    /// Each event `workflow` names in `announces`, by identity, with the identifier of each record
+    /// it carries, from the records the run changed. An event announces only when the run changed
+    /// a record of every state it carries. An event that carries nothing announces only when the run
+    /// ends in the outcome of its own name, the workflow's success (D53, D64).
     fn announced(&self, workflow: &str, outcome: &str, changed: &[Value]) -> Vec<Value> {
         let mut events: Vec<&str> = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"]))
             .map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).collect();
@@ -712,7 +712,7 @@ impl Snapshot {
                             word(int(Some(&g)), &sat)?;
                         }
                     }
-                    // a state step calls one of the platform's eight state operations (design 3b, D104)
+                    // a state step calls one of the platform's eight state operations (D104)
                     (None, None) if handler.get("state").is_some() => {
                         word(num(handler, "state", &sat)?, &sat)?;
                         identity(num(handler, "record_type", &sat)?, &sat)?;
@@ -1465,7 +1465,7 @@ pub fn type_call(outcome: &str) -> &'static str {
     }
 }
 
-/// `READ_RECORD_TYPE` (design 3b §3.1): the definition and revision the store holds for one record
+/// `READ_RECORD_TYPE` (`pgc-ri2-execution/ARCHITECTURE.md` §4): the definition and revision the store holds for one record
 /// type the snapshot seals. `found` gives `definition` and `revision`. A type the store has not
 /// established, or a `revision` the store does not hold, gives `not_found`. A type the snapshot does
 /// not seal is refused (`sealed_record_type`). It writes nothing.
@@ -1634,7 +1634,7 @@ pub fn reference(data: &Path, ns: &str, member: &str, record: &str) -> Result<St
     Ok(digest(&bytes))
 }
 
-/// The service requests a run makes (design 2a §7.4): one entry for each request its workflow names
+/// The service requests a run makes (`2g` §7.3): one entry for each request its workflow names
 /// on the run's outcome. The entry names the contract, its provider, the request identity, the
 /// record the request is about and the fields it takes. A field taken as `reference` holds the
 /// provider's own reference for that record. A field taken from an input that names a record holds the
@@ -1807,7 +1807,7 @@ fn principals_named(snap: &Snapshot, intent: &Value, request: &Map, store: &reco
 }
 
 /// Each event the run announced, inside the envelope the platform declares in its evidence policy
-/// (design 3c §4). Each carried record keeps the fields its event names, as they stand at
+/// (`pgc-ri2-execution/ARCHITECTURE.md` §6). Each carried record keeps the fields its event names, as they stand at
 /// commit. A request causes the event of a run it starts, and the run correlates it. An event that
 /// starts a run causes that run's event, which keeps the first event's actor and correlation.
 fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str, cause: Option<&Cause>) -> Result<Vec<Value>, String> {
@@ -1871,7 +1871,7 @@ pub fn run(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
 }
 
 /// [`run`], for a request or for an event. A run an event starts commits its delivery record and
-/// its cursor with its records and its log entry, whatever its outcome (design 3c §7.3).
+/// its cursor with its records and its log entry, whatever its outcome (`pgc-ri2-execution/ARCHITECTURE.md` §6).
 #[allow(clippy::too_many_arguments)]
 fn run_with(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     cause: Option<&Cause>, delivery: Option<&Delivery>, id: Option<&str>, evidence: Option<&Path>) -> Result<Ran, String> {
@@ -2025,7 +2025,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             sc.store.discard();
         }
         ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());
-        // each changed record carries its record envelope (design 3b §2.3)
+        // each changed record carries its record envelope (`pgc-ri2-execution/ARCHITECTURE.md` §4)
         let affects: Vec<Value> = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "intent", "affects"]))
             .map(|l| l.list().to_vec()).unwrap_or_default();
         let state_of = |kind: &str| affects.iter()
@@ -2043,7 +2043,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
             outbox.push(("requested", Value::List(requested)));
         }
     }
-    // an interactive request replies to the run that asked, and never through the trail (design 2a §7.4)
+    // an interactive request replies to the run that asked, and never through the trail (`2g` §7.3)
     if let Some(c) = cause.filter(|c| c.event.get("request").is_some() && c.event.get("interactive").is_none()) {
         if ran.failure.is_none() {
             outbox.push(("replied", reply_of(snap, &ran, c)?));
@@ -2170,7 +2170,7 @@ enum StateDone {
     Guarded,
 }
 
-/// One state step (design 3b §3.2, D104): the platform's own `CREATE_RECORD`, `READ_RECORD`,
+/// One state step (`pgc-ri2-execution/ARCHITECTURE.md` §4, D104): the platform's own `CREATE_RECORD`, `READ_RECORD`,
 /// `UPDATE_RECORD` or `DELETE_RECORD` on the run's scope of the record store. The record's identity
 /// comes from the intent's `key`, never from a component. A guard tests the caller's name, a field of
 /// the record against the caller, or its state. A value already in use ends in `duplicate`, a record
@@ -2533,7 +2533,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             }
             ran.rules.push((rule, true));
         }
-        // the actor the caller acts as. A `role` needs a holding in the domain's store (design 2c §9.3).
+        // the actor the caller acts as. A `role` needs a holding in the domain's store (`3g` §5).
         // A workflow with no command grant takes no command, whoever sends it (U2)
         let rule = format!("{binding}#role");
         let actors = grant.map(|g| snap.commanders(g)).unwrap_or_default();
@@ -2643,7 +2643,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let steps = list(workflow, "steps");
     let mut results: HashMap<i64, Map> = HashMap::new();
     // the values an ask step's reply gave: they reach later steps, and never the public response,
-    // which a request binding keeps (design 2a §7.4)
+    // which a request binding keeps (`2g` §7.3)
     let mut transient: Vec<Value> = Vec::new();
     let mut at = int(workflow.get("first"));
     for _ in 0..=steps.len() {
@@ -2892,8 +2892,8 @@ pub fn captured_input(input: &str, value: &Value) -> Result<String, String> {
 
 /// Run one request end to end: debug log, the run, and its execution record. Gives the run and
 /// the record's identity. Every run writes a record, whether it ends, is refused or stops. The
-/// platform scheduler then delivers each event the domain's trail owes a listener (design 3c
-/// §7), each delivery a run with its own record.
+/// platform scheduler then delivers each event the domain's trail owes a listener (`3g` §7),
+/// each delivery a run with its own record.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>) -> Result<(Ran, String), String> {
     Ok(serve_all(snap, host, places_at, evidence, public, caller, request, fuel, overrides)?.0)
@@ -2914,7 +2914,7 @@ pub fn serve_all(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Pa
 }
 
 /// [`serve_all`] under a request identity, when `id` names one: the identity binds the caller, the
-/// operation and the input to the outcome the run commits (design 3b §7.3).
+/// operation and the input to the outcome the run commits (`3f` §6).
 #[allow(clippy::too_many_arguments)]
 pub fn serve_identified(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, public: &str, caller: &Caller, request: &Map, fuel: u64, overrides: &HashMap<String, Component>,
     id: Option<&str>) -> Result<((Ran, String), Vec<(Ran, String)>), String> {
@@ -4203,7 +4203,7 @@ mod tests {
 
     /// The listener keeps one cursor per source trail: an event in the domain's own trail and the
     /// events in a subdomain's trail each move only their own trail's cursor, and the listener part
-    /// sits in the listening workflow's subdomain (design 3c §7).
+    /// sits in the listening workflow's subdomain (`3g` §7).
     #[test]
     fn each_trail_has_its_own_cursor_in_the_listening_subdomain() {
         let mut snap = snap(map(vec![]));

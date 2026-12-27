@@ -22,7 +22,7 @@
 //! People read the views beside the databases, and open any database with `sqlite3`;
 //! `tools/evidence/show_store.py` prints a whole store.
 //!
-//! **Each stored record carries its record envelope** (design 3b §2.3), kept beside its
+//! **Each stored record carries its record envelope** (`pgc-ri2-execution/ARCHITECTURE.md` §4), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
 //! `state`; `written_by`, the workflow and the run, by its interaction digest; and the `snapshot` the
 //! run executed under. The runtime stamps the envelopes of a run's changes before it commits. A
@@ -33,7 +33,7 @@
 //!   one SQLite transaction. A run writes only its subdomain's database. A run that never commits
 //!   leaves every database as it was (SM-7a).
 //! - **A commit takes the lock of each database it writes, checks their revisions, and writes**
-//!   (decision 8, design 3b §7.1). Each lock is a file beside its database, `<subdomain>.lock` or
+//!   (decision 8, `3f` §6). Each lock is a file beside its database, `<subdomain>.lock` or
 //!   `domain.lock`, that one commit creates and removes, so the views and the execution records follow
 //!   each subdomain's commits in order. Under the locks, the commit compares each database it writes
 //!   or read from with the one the run opened. When another run committed to one in between, the
@@ -774,7 +774,7 @@ impl RecordStore {
         self.table(kind)
     }
 
-    /// Stamp the record envelope of each record the run changed (design 3b §2.3). `state_of`
+    /// Stamp the record envelope of each record the run changed (`pgc-ri2-execution/ARCHITECTURE.md` §4). `state_of`
     /// gives the lifecycle state the run's workflow moves a type to, when it names one; otherwise a
     /// record keeps the state its envelope held. A removed record's envelope goes with it.
     pub fn stamp(&mut self, workflow: &str, run: &str, snapshot: &str, state_of: impl Fn(&str) -> Option<String>) {
@@ -858,7 +858,7 @@ impl RecordStore {
         entries
     }
 
-    /// The listener's part of the focused subdomain (design 3c §7): `cursors`, by workflow,
+    /// The listener's part of the focused subdomain (`3g` §7): `cursors`, by workflow,
     /// partition and source trail; `deliveries`, one per attempt; `parked`, each with the events it
     /// holds; and `retry`, the events an operator released, by workflow, in order. A component never
     /// reaches it.
@@ -1163,7 +1163,7 @@ impl Scope {
         Ok(Scope { store, types, account, caller: caller.to_string(), account_id, grant, returned: 0, repeat: 1, stretch: 1 })
     }
 
-    /// The fields of `kind` that are unique within the service (design 3b §7.4).
+    /// The fields of `kind` that are unique within the service (`3f` §5).
     pub fn unique_fields(&self, kind: &str) -> Vec<String> {
         self.types.get(kind).map(|t| t.unique.iter().filter(|(_, w)| w == "service").map(|(f, _)| f.clone()).collect()).unwrap_or_default()
     }
@@ -1484,7 +1484,7 @@ fn check_rules(types: &HashMap<String, RecordType>, data: &Value) -> Result<(), 
 const KEYED: [&str; 2] = ["next", "requests"];
 
 /// `mine`, a run's store, placed on `current`, the store another run committed since `opened`. None
-/// when something the run read or changed has moved (design 3b §7.1):
+/// when something the run read or changed has moved (`3f` §6):
 ///
 /// - a record it read or changed, or any record of a type it read whole;
 /// - an entry of a keyed part it read or changed: a counter, or a request identity's binding;

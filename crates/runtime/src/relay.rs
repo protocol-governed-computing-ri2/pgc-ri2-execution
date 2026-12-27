@@ -1,5 +1,5 @@
 //! `relay <manifest snapshot> --data <dir> [--now <time>]`: the platform's relay between the members
-//! of a federation (design 2a §7).
+//! of a federation (`2g` §7).
 //!
 //! - **The manifest says what crosses.** The relay reads the manifest only from its sealed, accepted
 //!   snapshot, and copies only the events its subscriptions list.

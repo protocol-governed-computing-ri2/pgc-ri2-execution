@@ -1,4 +1,4 @@
-//! The listener (design 3c §5 to §7): what a run an event starts needs, and the platform
+//! The listener (`3g` §7): what a run an event starts needs, and the platform
 //! scheduler that delivers a domain's events to the operations they start.
 //!
 //! - **A grant admits each run an event starts.** The workflow's grant set holds one grant for each
@@ -14,16 +14,16 @@
 //!   same record wait behind it. The operator's release delivers them in order.
 //! - **A repeat drops by its delivery key,** the workflow and the `event_id`, and a delivery record
 //!   says so.
-//! - **A join takes an event only when its record stands in a listed state** (design 3d §3).
+//! - **A join takes an event only when its record stands in a listed state** (`3g` §8).
 //!   The listener reads the state from the store at delivery. Any other state settles the delivery
 //!   as `not_taken`, with a delivery record and no run.
-//! - **Time enters only as a time event the scheduler raises** (design 3d §2.4). Each deadline
+//! - **Time enters only as a time event the scheduler raises** (`3g` §8.3). Each deadline
 //!   path waits for records of one type in one state. When a record has stood there for the path's
 //!   seconds, the scheduler adds a time event to the trail, in an entry of its own. Its identity is
 //!   the digest of the record type, the record, the state, the time the record entered the state and
 //!   the seconds, so raising it again adds nothing. The listener delivers it like any event, and
 //!   settles it as `not_taken` when the record has moved on since.
-//! - **Another member's event enters only as a relayed event** (design 2a §7). The relay
+//! - **Another member's event enters only as a relayed event** (`2g` §7). The relay
 //!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
 //!   entry of its own. A member event path takes it like any event, and the subscriber's own
 //!   grant set grants the run.
@@ -38,8 +38,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-/// The event that starts a run, and the event path its ingress takes it through (design 3d
-/// §2.2).
+/// The event that starts a run, and the event path its ingress takes it through (`3g` §4).
 pub struct Cause {
     /// The event as the trail holds it, inside its envelope.
     pub event: Value,
@@ -56,7 +55,7 @@ impl Cause {
     }
 }
 
-/// What a delivery commits beside its run (design 3c §7.3).
+/// What a delivery commits beside its run (`pgc-ri2-execution/ARCHITECTURE.md` §6).
 pub struct Delivery {
     pub workflow: String,
     pub event_id: String,
@@ -149,8 +148,8 @@ pub(crate) fn map_of(m: &Map, key: &str) -> Map {
     m.get(key).and_then(Value::as_map).cloned().unwrap_or_default()
 }
 
-/// The listener's bookkeeping for one delivery, staged in its run's own commit (design 3c
-/// §7.3). A declared outcome, a refusal included, completes the delivery and moves the cursor past
+/// The listener's bookkeeping for one delivery, staged in its run's own commit (`3g` §7).
+/// A declared outcome, a refusal included, completes the delivery and moves the cursor past
 /// the event. A run that stops is a failed attempt. Within the platform's bound the cursor stays,
 /// so the listener tries again. At the bound the listener parks the event and moves the cursor past
 /// it. The events the cursor passes that wait behind a parked event join that event's holds.
@@ -259,7 +258,7 @@ pub(crate) fn listener_settings(snap: &Snapshot) -> Result<(i64, i64), String> {
     Ok((p, a))
 }
 
-/// The partition key of an event (design 3c §7.1): the identifier of the record its event
+/// The partition key of an event (`pgc-ri2-execution/ARCHITECTURE.md` §6): the identifier of the record its event
 /// names as `subject`, or its own `event_id` when it names none. A time event's key is its record.
 pub(crate) fn key_of(snap: &Snapshot, ev: &Value) -> String {
     if ev.get("entered_at").is_some() {
@@ -405,7 +404,7 @@ pub(crate) fn time_event(record_type: &str, record: &str, state: &str, entered_a
     Ok(map(facts.into_iter().chain([("event_id", s(&event_id))]).collect()))
 }
 
-/// The platform scheduler's clock (design 3d §2.4). At `now`, in milliseconds, it raises each
+/// The platform scheduler's clock (`3g` §8.3). At `now`, in milliseconds, it raises each
 /// time event that has come due and that the trail does not hold yet, each in a log entry of its own,
 /// committed alone. Only the scheduler reads the clock. Gives the number of events raised.
 pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Result<usize, String> {
@@ -492,7 +491,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(
     Ok(None)
 }
 
-/// The platform scheduler's listener (design 3c §7). It delivers every event the domain's
+/// The platform scheduler's listener (`3g` §7). It delivers every event the domain's
 /// trails hold to each operation whose ingress listens for it, one delivery at a time, until it owes
 /// none. Each delivery is a run with its own execution record. Gives each run and its record.
 #[allow(clippy::too_many_arguments)]
@@ -628,7 +627,7 @@ pub fn start_as_member(snap: &Snapshot, host: &Host, places_at: &Places, evidenc
     serve_with(snap, host, places_at, evidence, public, &Caller::declared(from, None), request, fuel, overrides, Some(&cause), None, None)
 }
 
-/// An interactive request (design 2a §7.4): the provider runs its service path for `contract` at
+/// An interactive request (`2g` §7.3): the provider runs its service path for `contract` at
 /// once, for the member `from`, and the run gives its reply to the asking step alone. The provider's
 /// own grant set grants the run, as for a queued request. The run writes no reply entry, no
 /// request binding and no relay envelope, and its execution record keeps its outcome and never the
@@ -705,7 +704,7 @@ pub(crate) fn resolved(snap: &Snapshot, places_at: &Places, ns: &str, workflow: 
     Ok(request)
 }
 
-/// The platform's asker for one host (design 2a §7.4): it lets a caller ask a provider's
+/// The platform's asker for one host (`2g` §7.3): it lets a caller ask a provider's
 /// interactive service only when a permit names the caller and the contract, as the federation
 /// manifest's `requests` do, and runs the provider's service path with [`answer`]. Any other ask,
 /// and any ask whose provider stops, gets no reply.
@@ -722,7 +721,7 @@ pub fn asker(providers: Vec<(String, Snapshot)>, data: PathBuf, evidence: PathBu
     })
 }
 
-/// The asker a sealed manifest feeds (design 2a §7.4). It reads the manifest only from
+/// The asker a sealed manifest feeds (`2g` §7.3). It reads the manifest only from
 /// its sealed, accepted snapshot, and refuses a caller whose seal the manifest does not pin, so only
 /// the pinned release of a member may ask. It opens each provider a permit names from the manifest's
 /// own store, by the seal the manifest pins, and lets [`asker`] admit only the manifest's `requests`.
@@ -762,7 +761,7 @@ pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {
     Ok(Value::Map(out))
 }
 
-/// The platform's relay (design 2a §7): it reads the manifest only from its sealed,
+/// The platform's relay (`2g` §7): it reads the manifest only from its sealed,
 /// accepted snapshot, and carries what [`relay_with`] says.
 pub fn relay(manifest: &Path, places_at: &Places, now: i64) -> Result<Vec<(String, String)>, String> {
     use pgc_ri2_snapshot_format::accept;

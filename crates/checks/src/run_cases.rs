@@ -344,7 +344,7 @@ fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
         Ok(store) => {
             let log = store.request_log();
             // a carried field is the one value an entry may hold, since its event declares it and a
-            // ledger law keeps personal data out of it (design 3c §4); the text leaves it out
+            // ledger law keeps personal data out of it (`pgc-ri2-execution/ARCHITECTURE.md` §6); the text leaves it out
             let bare: Vec<Value> = log.iter().map(without_carried_fields).collect();
             Ok((log, String::from_utf8_lossy(&canonical(&Value::List(bare)).map_err(|r| r.0)?).into_owned()))
         }
@@ -373,7 +373,7 @@ fn members_named(log: &[Value]) -> Vec<String> {
 
 /// The records a domain's store holds, by type and identifier.
 /// The owner assigns each role the case's callers hold when it starts, and each role the case says
-/// they lost (design 2c §9.3). Gives the roles lost, for the owner to revoke before
+/// they lost (`3g` §5). Gives the roles lost, for the owner to revoke before
 /// the case's request.
 fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, case: &Value) -> Result<Vec<(String, String)>, String> {
     let holding = |h: &Value| (h.str_at(&["principal"]).unwrap_or("").to_string(), h.str_at(&["role"]).unwrap_or("").to_string());

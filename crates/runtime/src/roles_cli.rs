@@ -1,6 +1,6 @@
 //! `roles assign|revoke <snapshot> --data <dir> --evidence <dir> --by <owner> <principal> <role>` and
 //! `roles held <snapshot> --data <dir> <principal>`: the holdings of a domain's roles
-//! (design 2c §9.4). Only the domain owner its authority names assigns or
+//! (`2e` §3.8). Only the domain owner its authority names assigns or
 //! revokes a role. Each change writes a `role_change` record and prints its outcome and the record.
 
 use pgc_ri2_runtime::{roles, Snapshot};

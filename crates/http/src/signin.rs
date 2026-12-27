@@ -1,4 +1,4 @@
-//! Sign-in by link (design 2c §9.2). A person gives their email address, the server
+//! Sign-in by link (`pgc-ri2-execution/ARCHITECTURE.md` §9). A person gives their email address, the server
 //! mails a one-time link to it through the mailbox `--signin-mail` names, and only opening the link
 //! starts a session. A link works once, within fifteen minutes. A session lasts until the person
 //! signs out or the server stops, and the browser holds only its random identifier.
