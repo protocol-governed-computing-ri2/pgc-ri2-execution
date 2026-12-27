@@ -72,7 +72,7 @@
 //! A malformed command is an error, which stops the run.
 //!
 //! **A run reaches the store only through a [`Scope`],** which the runtime builds from the domain's
-//! declared object and link types and the caller's account:
+//! declared object and relation types and the caller's account:
 //!
 //! - **It knows only the declared types and fields.** A command that names another type, or writes a
 //!   field its type does not declare, is an error.

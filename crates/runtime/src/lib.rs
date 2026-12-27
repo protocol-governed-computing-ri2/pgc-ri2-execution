@@ -422,7 +422,7 @@ impl Snapshot {
         Ok((object.to_string(), a.str_at(&["declaration", "object_owner"]).map(String::from)))
     }
 
-    /// Every record type the namespace declares: its record types and its link types.
+    /// Every record type the namespace declares: its record types and its relation types.
     fn record_types(&self, ns: &str) -> Result<HashMap<String, records::RecordType>, String> {
         let mut out = HashMap::new();
         let prefix = format!("{ns}::");
@@ -448,7 +448,7 @@ impl Snapshot {
                     let held_in = declared.iter().filter_map(|f| Some((name(f)?, f.get("held_in")?.list().iter().filter_map(Value::as_str).map(String::from).collect()))).collect();
                     out.insert(object, records::RecordType { fields, owner, ends: None, required, unique, identity, loose, cardinality: None, keyed, numbered, reserves, kinds, held_in });
                 }
-                Some("link_type") => {
+                Some("relation_type") => {
                     let link = a.str_at(&["declaration", "link"]).ok_or_else(|| format!("{id} names no link"))?;
                     let end = |k: &str| a.str_at(&["declaration", k]).ok_or_else(|| format!("{id} names no {k}")).and_then(|t| self.record_type(t)).map(|(o, _)| o);
                     let (from, to) = (end("from")?, end("to")?);
@@ -465,7 +465,7 @@ impl Snapshot {
     /// The changes a run of `workflow` may make (K2, K5), from the `affects` of its intent. A record type
     /// changes by its declared transition: one with no `from` creates a record, one that keeps its
     /// state updates it, and one into a final state removes it. A record that keeps its lifecycle in
-    /// a field stays, and a transition into a final state updates it. A link type is created when the
+    /// a field stays, and a transition into a final state updates it. A relation type is created when the
     /// intent `adds` it, and removed when the intent `ends` it. An intent with no `affects` grants
     /// nothing, so its run only reads. A run reads each type its intent affects or `reads`, and no
     /// other (M5).
@@ -494,12 +494,12 @@ impl Snapshot {
                         Some(_) => "update",
                     }
                 }
-                Some("link_type") => match a.str_at(&["link"]) {
+                Some("relation_type") => match a.str_at(&["link"]) {
                     Some("adds") => "create",
                     Some("ends") => "remove",
                     _ => return Err(format!("{intent} changes the link {target}, and says neither adds nor ends")),
                 },
-                _ => return Err(format!("{intent} affects {target}, which is no object or link type")),
+                _ => return Err(format!("{intent} affects {target}, which is no object or relation type")),
             };
             let name = t.str_at(&["declaration", "object"]).or_else(|| t.str_at(&["declaration", "link"]))
                 .ok_or_else(|| format!("{target} names no record type"))?;
@@ -1274,7 +1274,7 @@ fn sealed_types(snap: &Snapshot, ns: &str) -> Result<Vec<(String, String, String
     for (id, a) in snap.artifacts.iter().filter(|(id, _)| id.starts_with(&prefix)) {
         let name = match a.str_at(&["envelope", "kind"]) {
             Some("record_type") => a.str_at(&["declaration", "object"]),
-            Some("link_type") => a.str_at(&["declaration", "link"]),
+            Some("relation_type") => a.str_at(&["declaration", "link"]),
             _ => continue,
         };
         let name = name.ok_or_else(|| format!("{id} names no record type"))?;
@@ -3114,7 +3114,7 @@ mod tests {
     fn with_subdomains(mut artifacts: HashMap<String, Value>) -> HashMap<String, Value> {
         let mut spaces = std::collections::BTreeSet::new();
         for (id, a) in artifacts.iter_mut() {
-            if !matches!(a.str_at(&["envelope", "kind"]), Some("record_type") | Some("link_type")) || a.str_at(&["declaration", "subdomain"]).is_some() {
+            if !matches!(a.str_at(&["envelope", "kind"]), Some("record_type") | Some("relation_type")) || a.str_at(&["declaration", "subdomain"]).is_some() {
                 continue;
             }
             let ns = id.split_once("::").map(|(n, _)| n.to_string()).unwrap_or_default();
