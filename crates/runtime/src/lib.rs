@@ -4285,6 +4285,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// One event reaches two workflows. The first commits. The second stops, and the listener tries it
+    /// again. Each attempt keeps a record of its own, the retry leaves the first workflow's delivery as it
+    /// stands, and a handled event comes to neither workflow again (IA-8, IA-13).
+    #[test]
+    fn each_attempt_at_a_delivery_leaves_its_own_record() {
+        let mut snap = snap(map(vec![]));
+        snap.artifacts.insert("d::DBEV_CHANGED".into(), map(vec![("declaration", map(vec![("subject", s("thing"))]))]));
+        let on = |workflow: &str| Listener { workflow: workflow.into(), word: None, public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBEV_CHANGED"))]), deadline: false, kind: "event" };
+        let ls = vec![on("d::DBWF_ACT"), on("d::DBWF_TELL")];
+        let trails = vec![(records::DOMAIN.to_string(), vec![map(vec![("announced", Value::List(vec![event_about("e1", "1")]))])])];
+        let path = std::env::temp_dir().join(format!("pgc-ri2-attempts-{}", std::process::id())).join("domain.db");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+        let mut store = records::RecordStore::open(path.clone()).unwrap();
+        let mut runs = 0;
+        while let Some((l, _, d)) = next_delivery(&snap, &ls, &trails, &|_| store.listener(), 1, 3).unwrap() {
+            runs += 1;
+            assert!(runs <= 3, "the listener delivers a handled event again");
+            settle_delivery(&mut store, &d, &ran_that(l.workflow == "d::DBWF_TELL" && d.attempt == 1), &format!("r{runs}"));
+        }
+        let kept: Vec<String> = list_of(&store.listener(), "deliveries").iter().map(|d| format!("{} {} {} {}", d.str_at(&["workflow"]).unwrap(),
+            int(d.get("attempt")), d.str_at(&["outcome"]).unwrap(), d.str_at(&["run"]).unwrap())).collect();
+        assert_eq!(kept, ["d::DBWF_ACT 1 completed r1", "d::DBWF_TELL 1 stopped r2", "d::DBWF_TELL 2 completed r3"]);
+        assert!(list_of(&store.listener(), "parked").is_empty(), "a delivery that succeeds in time never parks");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
     #[test]
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
