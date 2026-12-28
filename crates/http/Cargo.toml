@@ -1,0 +1,20 @@
+[package]
+name = "pgc-ri2-http"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 interaction boundary over HTTP: a web page that runs each operation through the runtime"
+publish = false
+
+[[bin]]
+name = "serve"
+path = "src/main.rs"
+
+[dependencies]
+# Declared need: the runtime that runs each request, and writes its execution record.
+pgc-ri2-runtime = { path = "../runtime" }
+# Declared need: the host the runtime runs modules in.
+pgc-ri2-host = { path = "../host" }
+# Declared need: the value model a request and a reply are written in.
+pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
+# Declared need: the mail door that carries each sign-in link (`pgc-ri2-execution/ARCHITECTURE.md` §9).
+pgc-ri2-mail = { path = "../mail" }

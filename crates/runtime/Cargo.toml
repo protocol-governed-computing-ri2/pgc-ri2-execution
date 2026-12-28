@@ -1,0 +1,46 @@
+[package]
+name = "pgc-ri2-runtime"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 runtime: runs a request through a sealed snapshot's workflow and writes an execution record"
+publish = false
+
+[[bin]]
+name = "run"
+path = "src/main.rs"
+
+[[bin]]
+name = "ready"
+path = "src/ready.rs"
+
+[[bin]]
+name = "activate"
+path = "src/activate.rs"
+
+[[bin]]
+name = "deliver"
+path = "src/deliver.rs"
+
+[[bin]]
+name = "relay"
+path = "src/relay.rs"
+
+[dependencies]
+# Declared need: the host that runs each bound module under fuel, and side effects through the platform.
+pgc-ri2-host = { path = "../host" }
+# Declared need: a side effect whose place is a mail server reaches it through the mail crate (C6-3).
+pgc-ri2-mail = { path = "../mail" }
+# Declared need: the runtime reads a sealed snapshot after acceptance, and writes canonical records.
+pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
+# Declared need: the condition language a domain's rules and an ingress's authorization are written in.
+pgc-ri2-conditions = { path = "../../../pgc-ri2-snapshot/crates/conditions" }
+# Declared need: each store is a SQLite database (slice 3 decision 4). `bundled` builds one pinned
+# SQLite from source, so every machine runs the same engine.
+# Declared need: members on different nodes talk only over an encrypted link (platform ledger B-7). The
+# standard library has no TLS. Each end shows a raw public key, so the link needs no certificate.
+rustls = { version = "=0.23.31", default-features = false, features = ["ring", "std"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
+
+[[bin]]
+name = "roles"
+path = "src/roles_cli.rs"

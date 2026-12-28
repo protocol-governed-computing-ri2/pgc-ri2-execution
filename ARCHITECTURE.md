@@ -1,0 +1,556 @@
+# Architecture — `pgc-ri2-execution`
+
+This document describes what this repository is, what it owns, and what it never does. Read it
+before any code. It assumes no prior familiarity with Protocol-Governed Computing.
+
+For how the RI-2 repositories compose, see `.github/ARCHITECTURE.md`.
+
+---
+
+## 1. What this repo is
+
+This is **what runs a sealed snapshot.** It checks each component before a binding may name it, runs
+each request through the snapshot's execution plan, and writes a record of every run, including every
+refusal and every run that stops.
+
+> The runtime decides nothing the snapshot did not seal. It reads the plan, runs the steps the plan
+> names, and records what happened.
+
+**What this repo is not.** It holds no content: no rule, no workflow, no component source. Component
+source lives beside its owner, in `pgc-ri2-platforms` and `pgc-ri2-conformance`. It never changes a
+snapshot.
+
+## 2. Where it sits
+
+```
+   implementation/<component>  ──build──▶  component.wasm
+   (a platform or domain folder)              │
+                                              ▼
+                         ┌───────────────────────────────────────────┐
+   snapshots/<name> ────▶│  execution                ← YOU ARE HERE  │
+                         │                                           │
+                         │  checks    a component against its        │──▶ evidence/  check records
+                         │            declaration and run cases      │
+                         │  runtime   a request through the plan     │──▶ evidence/  execution records
+                         │  host      each component, under fuel     │──▶ data/      what runs keep
+                         │  mail      a mail server, over TLS        │
+                         │  http      the web interface on 127.0.0.1 │
+                         └───────────────────────────────────────────┘
+                                              ▲
+      the snapshot's component leaves ────────┘   checked against the digest a binding names
+```
+
+Notice the order. **A component is checked before any binding names it**, and the runtime loads it only
+by the digest the sealed binding names. Construction never reads a check record. The generator reads
+it, and writes the binding.
+
+## 3. The central idea: the plan is sealed, the runtime reads it
+
+Construction seals an `execution_plan` into every snapshot. The plan holds every operation, workflow,
+step, input, rule, component and route as integer addresses. The runtime dispatches by address, and
+reads names only at the edges: the request's fields, a rule's text and the record.
+
+**The runtime checks the plan when it opens the snapshot.** It refuses a plan with a missing field, an
+unknown address, a route to no step, or a step no route reaches.
+
+**A command passes these checks in order:**
+
+1. **The caller.** The grant names the facts it needs, and the platform must have proved each one. A
+   caller who only states a name starts nothing.
+2. **The role.** The caller acts as a person, or in a role they hold.
+3. **The request.** Every input the intent declares is present, and no other.
+4. **The account and the records.** The caller's name finds their account, and each record the request
+   names belongs to it.
+5. **The separations.** The constitution may keep a role's holder from acting on their own record.
+6. **The rules.** A check step evaluates the constitution's rules in the condition language.
+7. **The guard.** A state operation tests its guard before it answers anything about the record.
+
+**Each step then routes one outcome,** to a later step or to the end of the run. A run that cannot go on
+stops with a closure failure, never a guess. Examples are a trap, a component out of fuel, and an
+outcome or an output its contract does not give.
+
+**The runtime writes one record for every run,** and a refusal's record is as full as a success's.
+
+## 4. State: the eight state operations
+
+**Only the platform's state operations read and change records** (D104). No component reaches a record,
+and the host offers no import that does. The record store lives in `crates/runtime/src/records.rs`.
+
+- **Each subdomain has a SQLite database of its own,** `data/<domain>/<subdomain>.db`. It holds the
+  records, the trail, the commit sequence and the request bindings. `domain.db` holds the record types,
+  the role holdings and the domain's own trail (D157).
+- **A run commits everything or nothing,** in its subdomain's database. Its records, its event, its
+  delivery record and its outcome go together.
+- **A run makes only the changes its intent declares.** The store checks every required field, unique
+  value and link before it commits.
+- **A commit checks what the run relied on.** When another run changed any of it, the run decides again,
+  up to three attempts.
+- **The store opens only as its last commit left it.** Each commit records the digest of its database, so
+  a store changed outside the runtime never runs.
+- **A request identity makes a repeat safe.** A repeat finds the first outcome for 30 days, and the
+  runtime refuses it after that.
+- **Readiness and activation are separate.** `ready` reports what a release needs of a store and changes
+  nothing. `activate` makes the safe changes at the revision the operator approved.
+
+People read the views beside the databases, such as `data/web_contacts/contacts.json`. The database stays
+the truth.
+
+### The record's envelope
+
+Each stored record carries:
+
+| Field | Holds |
+|---|---|
+| `identity` | Its record identity |
+| `type` | Its record type's identity |
+| `revision` | Its revision number |
+| `state` | Its lifecycle state |
+| `written_by` | The atomic workflow and run that wrote this revision |
+| `snapshot` | The snapshot that run executed under |
+
+### Record types, in a release
+
+**The snapshot is the authority for every record type.** These four state operations bring the store
+in line with what construction sealed. A record type changes in a governed change, a new release
+seals it, and the release process then calls `UPDATE_RECORD_TYPE`. The store keeps every
+definition needed to interpret existing records and old evidence.
+
+**The platform makes the safe changes, and refuses any other** (law S14). A safe change is one that
+every stored record already meets: a new optional field, a field that becomes optional, or a new
+state. Each new optional field takes its empty value in every record: empty text, or `false` for a yes
+or no value. Each migrated record gains one revision. Construction compares each record type with the
+release before it. It refuses a change that drops a field, changes a field's type, makes a field
+required or drops a state a record may stand in. `UPDATE_RECORD_TYPE` checks the store itself at
+activation. `DELETE_RECORD_TYPE` retires a type once no record of it remains.
+
+**Only a successor release changes a record type.** The store records the release that established
+each type. A release changes or retires the type only when that release lies on its own chain of
+seals. An older release therefore cannot migrate a store back.
+
+### The revision check at commit
+
+- A run records the revision of every record it reads, through `READ_RECORD`.
+- At commit, the store verifies that each of those revisions is still current, and writes the new
+  revisions in the same transaction.
+- When any revision has moved on, the store refuses the commit. The platform runs the atomic workflow
+  again, from its inputs, against the current records.
+- A retry is safe for the run's own records, because a run changes no record before it commits.
+- A retry is bounded. A run that loses every retry ends `unavailable`, and its execution record says why.
+
+**Each subdomain keeps what its runs write in a database of its own,** `data/<domain>/<subdomain>.db`:
+its record types' records, envelopes and counters, and its own trail, commit sequence, request
+bindings, listener part and `owed`. `domain.db` keeps what no run writes: the readiness types, the
+release marker, the role holdings, and the domain's own trail, where the platform writes time events
+and relayed entries. Each database records its own commits and the digest of its part of the store,
+and the runtime refuses a database whose tables no longer give that digest. A run commits in its
+workflow's subdomain, so it writes one database, and two runs in different subdomains never wait for
+each other.
+
+RI-2 takes the lock of each database a commit writes. It also takes the lock of each other
+subdomain's database the run read from, in one order, so two commits never wait on each other's
+locks. When another run committed to one of those databases since this run opened the store, the
+store checks only what this run read or changed there:
+
+- each record it read or changed, and every record of a type it read whole, as a list does;
+- the records whose field holds a value it looked up, as a uniqueness check or an account lookup does;
+- the counter of each type it created, and the binding of its request identity;
+- the trail, when it read it, and every other part of the store it read or changed.
+
+When none of these moved, the run's changes go on top of the other run's, and the merged store must
+keep every declared rule. When one moved, the store refuses the commit. A run takes three attempts in
+all. The last attempt holds its subdomain's lock from its start through its commit, so no other commit
+in the subdomain slips in, and a run that lost twice, as creates of one type do when many arrive at
+once, commits on its third. A run whose attempts all lose commits nothing, and its record names no
+run. Two runs on different records of one subdomain therefore both commit, and two runs on one
+record commit one after the other.
+
+**An attempt opens its store once.** Readiness, the request identity lookup and every step read the
+same opened store. The commit's revision check therefore covers the lookup too, so two requests
+under one identity commit at most once. The binding keeps the response's plain values, such as an
+identifier or an answer, and never a record's content.
+
+**The commit is the truth.** A run that does not commit shows nothing it staged. The runtime checks
+the evidence folder before the run starts. It writes the views under the subdomain's lock, in commit
+order. A view that fails to write leaves the commit in place, and the next run writes it again. A
+run's identity comes from its interaction, the snapshot, its subdomain and the subdomain's commit
+sequence, so no clock enters it.
+
+**Each subdomain's execution records form one chain, in commit order** (D52, D157). A run that writes
+publishes its execution record under the subdomain's lock, right after its commit, and the record names
+the subdomain's record before it in `previous`. The commit also carries the record's determinative
+part as the subdomain's `owed`. A commit that replaces `owed` first publishes what the last commit
+still owes, when the chain lacks it, and so does each start. So a process that stops between its
+commit and its record loses none. The operating system holds each lock for its process, and lets it
+go when the process ends.
+
+Law M2 keeps the check local: a run commits in one subdomain, so one store checks every revision in
+one transaction.
+
+So committed runs behave as if they took turns (`3f` §6). `pgc-ri2-transformation/proofs/PREMISES.md` names each premise
+of that proof.
+
+### Creates, deletes and uniqueness
+
+- A create is idempotent by its request's identity. A repeated request finds the record it already
+  made, and returns it.
+- A rule that a value is unique across records, such as one account per email address, holds at
+  commit: a unique index of the subdomain's database refuses the second value.
+- A delete is idempotent by the record's identity. A second delete finds the record already
+  removed, and changes nothing.
+- A record type may declare one reservation across several fields. A value held in any of them is
+  unavailable to every other record, in any of them. A field may declare a normalization, such as
+  lower case and trimmed. The platform stores and compares the field in that form, and a guard
+  compares the caller in that form too.
+- Ingress checks each entry against its declared type before any rule runs. The store checks each
+  stored value against its sealed type at commit.
+
+### Repeats and outside changes
+
+The runtime ties a stable **request identity** to the caller, the operation and the original input.
+
+- A retry after a lost acknowledgement recovers the committed outcome. The change and the event
+  happen once.
+- Reusing a request identity with different input fails.
+- A new attempt after a conflict checks its inputs and its authority again.
+
+An effect outside the platform, such as sending a notice, needs its own rules for delivery and
+duplicates. Where possible, a listener performs it from the committed event, after the commit. A
+rollback cannot recall an outside effect.
+
+**One run decides, and another acts outside** (law X2). A workflow that changes an outside system rests
+on no record. One run commits the decision, and its event starts the run that acts.
+
+- The platform settles a run's identity before its first attempt. The key of each outside change comes
+  from that identity, so every attempt uses one key.
+- The door writes to the platform's **effect journal** what it asked the outside world to do, and the
+  receipt it got. After a crash, the platform reconciles the journal with the outside world.
+- A change that is unsafe to repeat names an **uncertain outcome** (law X1). The run ends there when
+  nobody can confirm the change.
+
+**A request identity lasts 30 days.** The platform counts from the moment it first binds the identity.
+After that it refuses a repeat, and it never runs a late repeat as a new request.
+
+### Readiness
+
+The release runs `activate` before the first request. It calls `CREATE_RECORD_TYPE`,
+`UPDATE_RECORD_TYPE` or `DELETE_RECORD_TYPE` for each record type that differs from the snapshot.
+A run refuses a store that holds a record type as another release declared it. It refuses a store
+that has no record type established. The runtime refuses before any step, so an unready store
+changes nothing.
+
+The first registration follows the same path as every later one. A missing record type or binding
+blocks readiness, and the release process alone repairs it.
+
+## 5. Components and doors
+
+Every component is a core WebAssembly module with one interface: it exports `memory`, `alloc` and
+`run`, and takes and gives canonical JSON. The host runs it in the `wasmi` interpreter, with fuel
+metering and deterministic arithmetic, on a fresh instance each time.
+
+**A run earns its fuel from the data it is handed** (B1). Its binding declares `base`, `per_record`
+and `per_byte`. The node's ceiling caps the total, and the execution record keeps each step's fuel.
+
+**A side effect reaches the world only through a door of the platform.** The host links into a side effect
+only the doors its declaration names. A transform gets none.
+
+| Door | What it does |
+|---|---|
+| `pgc.mutate_external` | Changes an outside system: it writes a note, acts under the run's key, and writes the receipt |
+| `pgc.observe_external` | Asks an outside system one question, and changes nothing |
+| `pgc.keyed_hash` | Hashes named values with the domain's secret. No component ever holds the secret |
+
+The condition evaluator is a fourth door. It realizes every check, and no component imports it.
+
+**An outside change can end uncertain.** The runtime reconciles each note that has no receipt at the next
+start: it looks for the sent message, or reads the mark. When nobody can confirm the change, the run ends
+in the uncertain outcome its side effect declares.
+
+**The runtime holds each answer to its contract** before any route takes it (EX-17).
+
+**An outside system is a local file or a mail server.** The runtime opens a mailbox from its secrets file,
+`data/<domain>/<place>.secrets`.
+
+### Earned fuel
+
+A run's steps execute as WebAssembly components, and each one runs on fuel: a count of executed
+instructions.
+
+- **A run earns its fuel from the data it is handed.** Each component's binding declares three
+  costs: `base`, `per_record` and `per_byte`.
+- A run starts with `base`, plus `per_byte` for each byte of its request. Each state operation reply
+  adds `per_record` for each record and `per_byte` for each byte it hands back. The node's ceiling
+  caps the total.
+- Fuel counts instructions, so the costs mean the same on every machine.
+- A loop that calls no state operation earns nothing more, and stops at what it started with.
+- The component check measures the costs. It runs each input set three more times: with each listed
+  record handed back eight times, with each input eight times as long, and with each returned text
+  eight times as long. Each rate is the steepest rise the measuring runs show. The base is the
+  dearest run measured.
+- A larger store hands back more records, and so earns more fuel. A run that exhausts its credit is
+  a defect.
+- A platform's rate, in fuel per millisecond, gives a run's expected time. Each node measures its own rate.
+- Each execution record keeps the fuel each step used and the fuel the run earned. The inspector reports,
+  per binding, its costs and the median, 95th percentile and maximum fuel, and the peak share of
+  earned fuel any run used. The same evidence gives the same profile on any machine.
+
+## 6. Delivery, federation and time
+
+- **The listener** takes each new event, request and reply to the paths that wait for it. Each delivery
+  commits with its run, so a repeat takes effect once. A delivery that keeps failing parks, holds the later
+  ones about its record, and waits for the operator.
+- **The scheduler** alone reads the clock. It raises a deadline once, when a record has stood in a state
+  for its declared time.
+- **The relay** carries events, requests and replies between the members of a federation, as the sealed
+  manifest permits. A request carries the caller's own reference for its record, never the record's
+  identity.
+- **The link** carries the same items between members on different nodes. Section 9 describes it.
+- **An interactive request** asks another member inside a run. The answer reaches the later steps of that
+  run, and no trail, response or record keeps it (D123).
+- **The asker comes from the sealed manifest.** The runtime refuses a release the manifest does not pin.
+
+### The event's envelope
+
+The platform declares the envelope once, in its evidence store (`PBED`). The runtime adds these fields
+to every event:
+
+| Group | Fields | Filled from |
+|---|---|---|
+| Identity | `event_id`, `event` | The digest of the event and its run; the event declaration |
+| Time | `occurred_at` | The run's commit time |
+| Producer | `workflow`, `run`, `snapshot` | The run. The run's identity is the digest of its request, the domain's chain head before it and the snapshot, so a replay gives the same identity |
+| Causality | `trigger`, `causation_id`, `initiating_actor_id`, `correlation_id` | What started the run. For a command, the request causes the event and the run correlates it. The actor is named by account, or by the digest of the name in a domain without accounts |
+| Integrity | `content_digest` | The digest of what the event carries |
+
+- Each carried record keeps the fields its event names, as they stand at commit. These are the only
+  business values an event holds.
+- An automated chain may have no initiating actor, and still records its authority basis.
+- Timestamps from different machines give no total order. An order needs a declared scope and
+  sequence.
+
+### Partitions and cursors
+
+The platform delivers a domain's events by partition, and keeps the order per record.
+
+- Each event that carries records names its `subject`: the carried record the fact
+  concerns.
+- The platform takes the subject's identity as the event's partition key.
+- An event that carries no record takes its own `event_id` as its key, since no order applies.
+- The platform hashes the key into one of a fixed number of partitions. Its delivery declaration states
+  the number, and a snapshot fixes it.
+
+- The listener keeps one cursor for each listening atomic workflow, each partition and each trail it
+  reads. An event one subdomain announces can start a workflow in another, so the listening
+  workflow's subdomain keeps the cursor into the announcing subdomain's trail.
+- Within one partition, the listener delivers in commit order. Across partitions, it delivers in
+  parallel.
+- An atomic workflow with several start paths still has one cursor. The listener reads the trail in order,
+  and takes each event for whichever path it reaches. So no path moves the cursor past another path's event.
+- Two atomic workflows that listen to the same event keep separate cursors, so a slow one delays
+  only itself.
+
+**One commit per delivery.** A run an event starts commits four things in one transaction:
+
+1. its records;
+2. its own event (the outbox);
+3. its delivery record;
+4. the advance of its cursor.
+
+A crash before the commit leaves the cursor where it was, so the platform delivers again. The
+delivery record's key, the atomic workflow and the `event_id`, drops the repeat. Each event takes
+effect once, with the delivery records as the only store of handled events.
+
+**A parked event holds its own record.** When the platform parks an event, it also holds every later event with the same key on that cursor.
+Events with other keys flow on. The operator's release of the parked event releases the ones behind
+it, in order.
+
+**A join or a deadline may settle without a run.** A join takes its event only while the carried record stands in a state its `when` lists. For each other
+state the event can find, the domain says which path acts later, or why the event no longer matters (law
+W2). A deadline
+takes its time event only while the record still stands where it waited. Otherwise the listener
+settles the delivery as `not_taken`: it writes a delivery record, moves the cursor on, and starts no
+run. A time event is the scheduler's own entry on the trail, keyed by its record, so it shares the
+partition of every event about that record.
+
+**One partition is a valid platform.** A platform with one partition delivers every event in commit order, on one worker. Raising the number
+changes no domain artifact and no event's identity. A domain built on one node therefore runs on many
+nodes unchanged: the platform raises the number and places the partitions.
+
+### Where each concern lives
+
+| Concern | Lives in |
+|---|---|
+| Event name, meaning and carried values | The event declaration |
+| Envelope fields | The platform's evidence store, once |
+| The occurrence | The trail |
+| Who may receive it | The domain's snapshot, or the manifest |
+| Delivery attempts | Delivery records |
+| Partition key | The event declaration's `subject` |
+| Partition count, retry bound and parking | The platform's delivery declaration |
+| Cursors | The runtime's listener |
+| Authority to act | The grant in the receiver's grant set |
+| Queues, brokers and threads | The runtime |
+
+## 7. Evidence
+
+**The execution record holds no content.** It names the caller and each request entry by the digest of its
+name and value, so a checker that knows a value can match it, and a reader learns nothing. It names the
+grant, every rule with its result, the path, the fuel and what changed.
+
+**Each subdomain's execution records form one chain.** Each record names the one before it, and a run that
+stops between its commit and its record loses nothing: the next start publishes it.
+
+**Every record fits the shape the platform defines.** The regression checks each record it wrote.
+
+## 8. The component checks
+
+`check-component` runs one component against its declaration in a sealed snapshot, and writes one
+record:
+
+| Check | Holds when |
+|---|---|
+| interface | The component exports the interface, and every reply is canonical JSON with a declared outcome and its declared outputs |
+| imports | The component imports only what its declaration names |
+| budget | Every run replies before its fuel runs out. Measuring runs, with eight times the records and bytes, give the binding's costs |
+| determinism | Two runs on one request give identical bytes |
+| cases | Every run gives the outcome its case or input set expects |
+| identity | The record names the component by digest, and a planted component differs from it |
+
+A planted defect, such as a component that loops forever, runs beside the real one, and the checks must
+catch it.
+
+## 9. What it owns, and what it never does
+
+**It owns:** the host and the doors' primitives, the component checks and case runners, the runtime with
+its record store, listener, scheduler and relay, the mail client, and the web interface.
+
+**The web interface is one server for every release it is given,** on this host only (D122). A person
+signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
+may act in several ways picks one (D203). The page says which role acted, and shows the egress's message. An owner assigns and revokes roles on a page of its own
+(D154). The server draws every page from the declarations, and the runtime judges every request.
+
+### A deployment, its nodes and the link
+
+One snapshot runs on one node or on many. The operator's deployment file says where, and it stays outside every
+snapshot (D202). It names each node, and gives the node its roles, its members, its folders, the address of its pages and the
+address of its link. The manifest pins the releases, so the file names none.
+
+```sh
+serve --deployment pgc-ri2-conformance/web/deployment/TWO_NODES.json --node front
+```
+
+A node opens its members by the seals the manifest pins. It refuses a file that it cannot follow whole: a member that no node
+runs or two nodes run, a role the platform does not declare, or a node that shows pages without the boundary role.
+
+**Members on different nodes talk over TLS 1.3.** Each member holds a key pair of its own, in its node's
+`platform/links/`. The first start makes the keys, and the operator copies each `.pub` file to the other nodes. Both ends of
+a connection prove their keys, so a stranger never gets past the handshake. The receiver then checks each item against the manifest.
+
+**The pages carry no encryption,** so a node shows them on its own machine alone. A person signs in on each node.
+
+**A member moves whole,** with its records, its secret, its keys and its evidence. RI-2 has no tool for the move yet.
+
+### Sign-in by link
+
+A person signs in as themselves. The web interface takes a person's email address alone, and mails
+a one-time link to it. Only opening the link starts a session, and the browser holds only the
+session's random identifier. A link works once, within fifteen minutes. A session lasts until the
+person signs out or the server stops. On a test drive, a stand-in mail server carries the links, and
+the server shows its sent letters at `/outbox`.
+
+### Roles and their holdings
+
+Who holds which role is authority, not business data, so no domain writes or declares it. The
+platform keeps each domain's holdings in the `roles` part of its store, keyed by the domain's own
+reference for the principal. Two platform operations change them, `roles assign` and `roles revoke`,
+and only the domain owner runs them. Each writes a `role_change` record into the evidence: who,
+which role, by whom, and the commit it took effect at. A holding lasts until revoked. A domain trusts
+only its own holdings: `web_shop` never takes a role from `web_contacts`.
+
+The domain's authority names its owner. The owner holds `domain owner` with no record, and assigns
+every other role by a run. A CR changes policy. An owner is replaced by a run that the federation
+steward co-signs, which RI-2 does not offer yet.
+
+### The People and roles page
+
+The web interface gives each person who owns a domain one page: a row per person, a column per role
+of each domain they own, and a switch in each cell. Each switch runs `roles assign` or `roles revoke`
+in the domain that owns the role, so one page covers the federation while each domain keeps its own
+holdings and evidence.
+
+**It never:**
+
+- **holds content.** Every rule, workflow and binding comes from the sealed snapshot.
+- **loads a component from outside the snapshot.**
+- **lets a component touch the world, a record or a secret directly.**
+- **runs without a record.**
+- **starts a run without a grant.**
+- **answers another site.** The web interface refuses a request whose `Host` or `Origin` names anything
+  but itself.
+
+## 10. Try it: run a domain's cases, and one request
+
+Build everything with the regression first (`pgc-ri2-conformance/conform.sh --clean`). Then run the shop's
+cases, and one registration on a fresh store:
+
+```sh
+W=~/protocol-governed-computing-ri2
+X=$W/pgc-ri2-execution/target/release
+S=$W/snapshots/signed_federated.0
+Q=$(mktemp -d)
+mkdir -p "$Q/data/platform/secrets"
+cp "$W/data/platform/secrets/web_contacts.secret" "$Q/data/platform/secrets/"
+"$X/run-cases" "$S/web_shop/releases/0/binding" "$W/pgc-ri2-conformance/web_shop/verification/RUN_CASES_WEB_SHOP.json" --evidence "$Q/evidence" --fuel 100000000 | tail -2
+"$X/activate" "$S/web_contacts/releases/0/binding" --data "$Q/data"
+"$X/run" "$S/web_contacts/releases/0/binding" contacts.register --caller gomer --data "$Q/data" --evidence "$Q/evidence" --fuel 1000000 first_name=Gomer current_email=gomer.adams@omnibachi.org web_wallet=false
+"$X/run" "$S/web_contacts/releases/0/binding" contacts.register --signed-in gomer.adams@omnibachi.org --data "$Q/data" --evidence "$Q/evidence" --fuel 1000000 first_name=Gomer current_email=gomer.adams@omnibachi.org web_wallet=false
+```
+
+The first registration states a name and proves nothing, so the runtime refuses it and names the grant.
+The second comes from a person whose address is proved, and the runtime registers the contact. Both leave
+a record in `$Q/evidence`.
+
+## 11. Layout
+
+```
+crates/
+    host/        load, link and run a component under fuel, and the doors
+    mail/        IMAP and SMTP over TLS, and a stand-in mail server
+    runtime/     run        one request through the plan, and each delivery after it
+                 ready      what a release needs of a store
+                 activate   bring a store in line with a release
+                 deliver    the listener on demand, a parked delivery's release
+                 relay      what a manifest permits, between members' trails
+                 roles      assign, revoke and list role holdings
+    checks/      check-component, run-cases, run-state-cases, run-scenario,
+                 run-federation-scenario, stand-in, send-link
+    http/        serve      one node: its pages on 127.0.0.1, and its end of the link
+```
+
+## 12. Rules this repo enforces
+
+1. **The runtime reads only the sealed plan**, and checks it before running anything.
+2. **A binding names a component only from a passing check record**, and the runtime loads it by digest.
+3. **Every component runs in a fresh instance, under fuel.**
+4. **Only state operations reach records, and only doors reach the world.**
+5. **A run starts only through a grant, and only once its caller is proved.**
+6. **A run that cannot go on stops with a closure failure**, and never guesses.
+7. **Every run writes a record**, and every record fits the shape the platform defines.
+8. **The web interface listens on this host, and answers only its own pages.**
+
+## 13. How to know it works
+
+```sh
+cargo test
+cd ~/protocol-governed-computing-ri2 && bash pgc-ri2-conformance/conform.sh
+```
+
+The unit tests plant broken plans, late and repeated deliveries, interrupted commits and unproved
+callers. The regression runs every run case, state case, scenario and federation case, and checks every
+record.
+
+## 14. Where the architecture is explained
+
+- The standard's `3f`: records, commits and retries. Its `3g`: grants, delivery and waits.
+- `.github/ARCHITECTURE.md`: the record every decision leaves.
+- `pgc-ri2-snapshot/SPECIFICATION.md`: the canonical JSON every request, reply and record uses.
+- `pgc-ri2-transformation/doc/RUNBOOK.md`, sections 7 and 9f: every command.

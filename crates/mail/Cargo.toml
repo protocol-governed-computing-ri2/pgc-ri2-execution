@@ -1,0 +1,13 @@
+[package]
+name = "pgc-ri2-mail"
+version = "0.1.0"
+edition = "2024"
+description = "RI-2 mail: reads a mailbox over IMAP and sends over SMTP for the platform's outside doors, and a stand-in mail server for run cases"
+publish = false
+
+[dependencies]
+# Declared need: a mail server such as Gmail takes IMAP and SMTP only over TLS (platform ledger C6-3).
+# rustls is TLS written in Rust; the ring provider builds without a C toolchain beyond cc.
+rustls = { version = "=0.23.31", default-features = false, features = ["ring", "std", "tls12"] }
+# Declared need: the roots rustls trusts when it checks the mail server's certificate.
+webpki-roots = "=1.0.2"
