@@ -124,7 +124,7 @@ fn encoded_words_and_multipart_text_decode() {
 
 #[test]
 fn a_secrets_file_reads_back_what_it_wrote() {
-    let a = Account::gmail("Bachi Peachy", "fakepeachy@gmail.com", "abcd efgh ijkl mnop");
+    let a = Account::gmail("Bachi Peachy", "bachi.peachy@omnibachi.org", "abcd efgh ijkl mnop");
     assert_eq!(a.password, "abcdefghijklmnop");
     let b = Account::parse(&a.text()).unwrap();
     assert_eq!((b.address, b.imap, b.tls, b.sent), (a.address.clone(), a.imap.clone(), true, "[Gmail]/Sent Mail".to_string()));
