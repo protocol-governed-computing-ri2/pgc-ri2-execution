@@ -33,10 +33,8 @@ use std::rc::Rc;
 use pgc_ri2_snapshot_format::{names, Map, Value};
 
 use crate::link::Link;
-use crate::{federated, manifest_of, promises, Asker, Snapshot};
+use crate::{federated, json, manifest_of, promises, Asker, Snapshot};
 
-#[path = "../../checks/src/json.rs"]
-mod json;
 
 /// Where a node shows its pages, and what the pages need.
 #[derive(Debug, Clone)]

@@ -27,13 +27,12 @@
 //! | cases | Every run gives the outcome its case or input set expects. An effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated`. |
 //! | identity | The record names the component by its digest, a planted component differs from it, and the platform's component is the one its `PBCS` binds |
 
-mod json;
 mod mail_sets;
 
 use pgc_ri2_host::{secret_from_hex, Component, Effects, Host, Keyed, Run, Target, STAND_IN_SECRET};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::path::{Path, PathBuf};
-use pgc_ri2_runtime::fits_declared;
+use pgc_ri2_runtime::{fits_declared, json};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -147,11 +146,15 @@ fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
         }
     }
     let Some(step) = step_of(steps, contract) else { return Vec::new() };
-    step.get("on").map(Value::list).unwrap_or(&[]).iter().filter_map(|on| {
-        let outcome = on.str_at(&["outcome"])?.to_string();
+    step.get("on").map(Value::list).unwrap_or(&[]).iter().flat_map(|on| {
         let mut out = Vec::new();
-        ends(steps, on.get("next")?, 0, &mut out);
-        Some((outcome, out))
+        ends(steps, on.get("next").unwrap_or(&Value::List(vec![])), 0, &mut out);
+        // one route may list several outcomes that lead to one place
+        let outcomes: Vec<String> = match on.get("outcome") {
+            Some(Value::List(several)) => several.iter().filter_map(Value::as_str).map(String::from).collect(),
+            one => one.and_then(Value::as_str).map(String::from).into_iter().collect(),
+        };
+        outcomes.into_iter().map(move |o| (o, out.clone()))
     }).collect()
 }
 

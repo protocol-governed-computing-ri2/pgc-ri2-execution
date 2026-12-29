@@ -203,7 +203,7 @@ mod tests {
     #[test]
     fn view_search_filters_values_before_rendering_and_counts_matches() {
         let rows =
-            crate::json::read(r#"{"entries":{"1":{"label":"A & B"},"2":{"label":"Other"}}}"#)
+            pgc_ri2_runtime::json::read(r#"{"entries":{"1":{"label":"A & B"},"2":{"label":"Other"}}}"#)
                 .unwrap();
         let html = view(
             "example",

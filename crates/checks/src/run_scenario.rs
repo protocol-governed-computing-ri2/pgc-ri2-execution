@@ -31,10 +31,11 @@
 //! again.
 
 mod given;
-mod json;
 
 use pgc_ri2_host::Host;
-use pgc_ri2_runtime::{activate, clock_ms, deliver, raise_due, recover, Places, Ran, Snapshot};
+use pgc_ri2_runtime::records::RecordStore;
+use pgc_ri2_runtime::storage::Store;
+use pgc_ri2_runtime::{activate, clock_ms, deliver, json, raise_due, recover, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -88,16 +89,16 @@ fn go() -> Result<bool, String> {
     }
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    let places = Places { data: flag("data")?.into(), ask: None };
+    let places = Places::of(&snap, &PathBuf::from(flag("data")?), None)?;
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     let story = read_json(Path::new(&scenario))?;
     let domain = story.str_at(&["domain"]).ok_or("the scenario names no `domain`")?;
-    let store = places.data.join(domain);
-    if std::fs::read_dir(&store).is_ok_and(|mut d| d.next().is_some()) {
-        return Err(format!("{} already holds what earlier runs kept, and a scenario starts from an empty store", store.display()));
+    let store = places.store(domain);
+    if std::fs::read_dir(&store.folder).is_ok_and(|mut d| d.next().is_some()) {
+        return Err(format!("{} already holds what earlier runs kept, and a scenario starts from an empty store", store.folder.display()));
     }
-    std::fs::create_dir_all(&store).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&store.folder).map_err(|e| e.to_string())?;
     for line in recover(&snap, &places.data, &evidence)? {
         println!("{line}");
     }
@@ -129,7 +130,7 @@ fn go() -> Result<bool, String> {
             let record = given::assign(&snap, &places.data, &evidence, domain, s).map_err(|e| format!("step {n}: {e}"))?;
             let (by, principal) = (s.str_at(&["by"]).unwrap_or(""), s.str_at(&["principal"]).unwrap_or(""));
             println!("step {n}: {by} gives {principal} the role {role}");
-            rows.push(format!("| {n} | {by} | (role) | assign {role} to {principal} | assigned | | {} |", record_link(&store, &evidence, &record)));
+            rows.push(format!("| {n} | {by} | (role) | assign {role} to {principal} | assigned | | {} |", record_link(&store.folder, &evidence, &record)));
             continue;
         }
         let caller = s.str_at(&["caller"]).ok_or_else(|| format!("step {n} names no caller"))?;
@@ -139,7 +140,7 @@ fn go() -> Result<bool, String> {
             Value::Map(m) => m,
             _ => return Err(format!("step {n}: its request is not a mapping")),
         };
-        let places = Places { data: places.data.clone(), ask: given::sign_in_stand_in(&snap, s) };
+        let places = Places { ask: given::sign_in_stand_in(&snap, s), ..places.clone() };
         let ((ran, record), delivered) = given::send(&snap, &Host::default(), &places, &evidence, public, caller, s, &request, fuel, &HashMap::new(), None)?;
         let who = given::shown(caller, s);
         println!("step {n}: {public} by {who}: {} ({}) · record {record}", ran.outcome, ran.result_class);
@@ -147,7 +148,7 @@ fn go() -> Result<bool, String> {
         rows.push(format!("| {n} | {} | `{public}` | {} | {}{}{} | {} | {} |", if who.is_empty() { "(no name)" } else { &who },
             cell(&sent.join(", ")), ran.outcome, ran.says.as_ref().map(|w| format!(": {}", cell(w))).unwrap_or_default(),
             if delivered.is_empty() { String::new() } else { format!("; {}", cell(&then(&delivered))) }, ran.result_class,
-            record_link(&store, &evidence, &record)));
+            record_link(&store.folder, &evidence, &record)));
         if ran.outcome != want {
             println!("FAIL step {n} ends in {}, and expects {want}{}", ran.outcome,
                      ran.says.as_ref().map(|w| format!(": {w}")).unwrap_or_default());
@@ -213,7 +214,7 @@ fn then(delivered: &[(Ran, String)]) -> String {
 /// names in `delivers`, in order. On a mismatch it writes the report and gives false.
 #[allow(clippy::too_many_arguments)]
 fn delivers_as_expected(n: usize, s: &Value, delivered: &[(Ran, String)], reached: &mut BTreeMap<String, BTreeSet<String>>, rows: &mut [String],
-    store: &Path, domain: &str, story: &Value, snapshot: &str) -> Result<bool, String> {
+    store: &Store, domain: &str, story: &Value, snapshot: &str) -> Result<bool, String> {
     for (d, _) in delivered {
         reached.entry(d.operation.clone()).or_default().insert(d.outcome.clone());
     }
@@ -252,10 +253,10 @@ fn link(from: &Path, to: &Path) -> String {
 
 /// Write `SCENARIO_REPORT.md` into the domain's folder: the steps, the records the store holds, and
 /// the coverage.
-fn report(store: &Path, domain: &str, story: &Value, snapshot: &str, rows: &[String], coverage: &[String], verdict: &str) -> Result<(), String> {
+fn report(store: &Store, domain: &str, story: &Value, snapshot: &str, rows: &[String], coverage: &[String], verdict: &str) -> Result<(), String> {
     let mut held = Vec::new();
-    if store.join("domain.db").exists() {
-        let opened = pgc_ri2_runtime::records::RecordStore::open(store.join("domain.db"))?;
+    if store.exists() {
+        let opened = RecordStore::open(store.clone())?;
         let v = opened.whole().clone();
         if let Some(Value::Map(types)) = v.get("records") {
             for (kind, table) in &types.0 {
@@ -291,6 +292,6 @@ truth, named by their digests.
 
 {}
 ", story.str_at(&["about"]).unwrap_or(""), rows.join("\n"), held.join("\n"), coverage.join("\n"));
-    std::fs::create_dir_all(store).map_err(|e| e.to_string())?;
-    std::fs::write(store.join("SCENARIO_REPORT.md"), text).map_err(|e| e.to_string())
+    std::fs::create_dir_all(&store.folder).map_err(|e| e.to_string())?;
+    std::fs::write(store.folder.join("SCENARIO_REPORT.md"), text).map_err(|e| e.to_string())
 }

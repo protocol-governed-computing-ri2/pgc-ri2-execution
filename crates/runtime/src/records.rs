@@ -1,26 +1,26 @@
-//! A domain's record store (M6, plan §2 B). SQLite databases in the domain's folder hold every
-//! record the domain keeps, by type and identifier, with each value in canonical JSON (see [`sql`]):
+//! A domain's record store (M6, plan §2 B). Files in the domain's folder hold every record the domain
+//! keeps, by type and identifier, one file for each place, in the format the platform declares
+//! ([`crate::storage`]):
 //!
-//! - **Each subdomain's database, `<subdomain>.db`, holds what its runs write:** the records,
-//!   envelopes and counters of the record types readiness placed in the subdomain, and the
-//!   subdomain's own parts: its trail, its commit sequence, its request bindings, its listener part
-//!   and `owed`.
-//! - **`domain.db` holds what no run writes:** the readiness types, the release marker and the role
-//!   holdings, the records of any type readiness never placed, and the domain's own trail, which
-//!   holds what the platform writes beside the runs: time events and relayed entries.
+//! - **Each subdomain's file holds what its runs write:** the records, envelopes and counters of the
+//!   record types readiness placed in the subdomain, and the subdomain's own parts: its trail, its
+//!   commit sequence, its request bindings, its listener part and `owed`.
+//! - **The file of the place `domain` holds what no run writes:** the readiness types, the release
+//!   marker and the role holdings, the records of any type readiness never placed, and the domain's
+//!   own trail, which holds what the platform writes beside the runs: time events and relayed entries.
 //!
-//! A store is named by its `domain.db`. Read back whole, the store has this shape, where each
-//! subdomain's own parts sit under `subdomains`:
+//! Read back whole, the store has this shape, where each subdomain's own parts sit under
+//! `subdomains`:
 //!
 //! `{"envelopes":{"<type>":{"<id>":{<envelope>}}},"log":[...],"next":{"<type>":<n>},"records":{"<type>":{"<id>":{<fields>}}},"subdomains":{"<subdomain>":{"listener":{...},"log":[...],"owed":{...},"requests":{...},"sequence":<n>}},"types":{...}}`
 //!
 //! A store runs focused on one subdomain: the [`Scope`] of a run focuses it on its workflow's
-//! subdomain, so the run's trail, bindings, listener part and `owed` go to that subdomain's
-//! database. A subdomain that keeps no record type has no database, and its runs keep their parts in
-//! `domain.db`, as an unfocused store does.
+//! subdomain, so the run's trail, bindings, listener part and `owed` go to that subdomain's file. A
+//! subdomain that keeps no record type has no file, and its runs keep their parts in the domain's,
+//! as an unfocused store does.
 //!
-//! People read the views beside the databases, and open any database with `sqlite3`;
-//! `tools/evidence/show_store.py` prints a whole store.
+//! People read the views beside the files, and may open any file; `tools/evidence/show_store.py`
+//! prints a whole store.
 //!
 //! **Each stored record carries its record envelope** (`pgc-ri2-execution/ARCHITECTURE.md` §4), kept beside its
 //! fields in `envelopes`: its `revision`, from 1, one more at each committed change; its lifecycle
@@ -29,25 +29,23 @@
 //! component reaches only `records`, so it never sees an envelope.
 //!
 //! - **Every write is staged.** The store changes only its copy in memory until the runtime commits.
-//! - **A commit is whole or absent.** It writes each database whose part of the store changed, in
-//!   one SQLite transaction. A run writes only its subdomain's database. A run that never commits
-//!   leaves every database as it was (SM-7a).
-//! - **A commit takes the lock of each database it writes, checks their revisions, and writes**
-//!   (decision 8, `3f` §6). Each lock is a file beside its database, `<subdomain>.lock` or
-//!   `domain.lock`, that one commit creates and removes, so the views and the execution records follow
-//!   each subdomain's commits in order. Under the locks, the commit compares each database it writes
+//! - **A commit is whole or absent.** It writes each place whose part of the store changed, all of
+//!   them or none. A run writes only its subdomain's place. A run that never commits leaves every
+//!   file as it was (SM-7a).
+//! - **A commit takes the lock of each place it writes, checks their revisions, and writes**
+//!   (decision 8, `3f` §6). Each lock is a file beside the place's own, `<subdomain>.lock` or
+//!   `domain.lock`, that one commit at a time holds, so the views and the execution records follow
+//!   each subdomain's commits in order. Under the locks, the commit compares each place it writes
 //!   or read from with the one the run opened. When another run committed to one in between, the
 //!   commit checks only what this run read or changed there: each record, each record type it read
 //!   whole, each record whose field holds a value it looked up, each counter and request binding, and
 //!   each other part. When none moved, its changes go on top of the other run's, and the merged store
 //!   must keep every declared rule. Otherwise the runtime runs the workflow again against the new
 //!   revision ([`merge`]).
-//! - **Each database's last commit names its digest.** Each commit records, in the database's table
-//!   `commits`, the digest of the database's part of the store before it and after it. The store opens
-//!   only when each database's tables give the digest its last commit recorded, so a store changed
-//!   outside the runtime is refused. A folder that holds `records.json` or `records.db` and no
-//!   `domain.db` holds a store from before the subdomain databases, and the runtime refuses it, as it
-//!   refuses a database of an earlier layout.
+//! - **Each place's last commit names its digest.** Each commit records the digest of the place's part
+//!   of the store before it and after it. The store opens only when each file gives the digest its
+//!   last commit recorded, so a store changed outside the runtime is refused. The runtime also refuses
+//!   a store of an earlier layout, and one in another format than the platform declares.
 //! - **The store assigns each identifier from a counter it keeps,** per type: `1`, `2`, and so on. A
 //!   removed record's identifier is never reused. The same commands on the same store give the same
 //!   identifiers and the same bytes, so a replay assigns what the first run assigned (EX-17). A type
@@ -89,6 +87,7 @@
 //!   account reaches every record its authorization admits it to. A link is reachable when the records at both its ends
 //!   are. A command that creates a link to a record the caller cannot reach is an error.
 
+use crate::storage::{Files, Store};
 use pgc_ri2_host::Records;
 use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -98,23 +97,23 @@ use std::path::PathBuf;
 /// operation's intent declares, and `read` for each type the intent reads or affects (M5).
 pub type Grant = BTreeSet<(String, &'static str)>;
 
-/// The place of the domain's own database, `domain.db`. No subdomain takes the word `domain`.
+/// The domain's own place. No subdomain takes the word `domain`.
 pub const DOMAIN: &str = "domain";
 
-/// The parts kept by record type, each type's entry in the database of the subdomain the type
-/// belongs to: its records, its envelopes and its counter.
+/// The parts kept by record type, each type's entry in the place of the subdomain the type belongs
+/// to: its records, its envelopes and its counter.
 const BY_TYPE: [&str; 3] = ["envelopes", "next", "records"];
 
 /// The parts a run writes, which each subdomain keeps for itself.
 const LOCAL: [&str; 5] = ["listener", "log", "owed", "requests", "sequence"];
 
 pub struct RecordStore {
-    path: PathBuf,
+    at: Store,
     data: Value,
     /// The store as it was opened, so a run can discard its changes and name what it changed.
     opened: Value,
-    /// The digest each database's last commit recorded when the store opened, by place, or `none`
-    /// for a database that held no commit.
+    /// The digest each place's last commit recorded when the store opened, or `none` for a place that
+    /// held no commit.
     on_disk: BTreeMap<String, String>,
     staged: bool,
     /// The domain's secret, for a record type identified by a keyed address (D49). The runtime sets
@@ -137,8 +136,8 @@ pub struct RecordStore {
     written: BTreeSet<String>,
 }
 
-/// What a run read in one database: single records, whole record types, entries of a keyed part,
-/// and whole parts.
+/// What a run read in one place: single records, whole record types, entries of a keyed part, and
+/// whole parts.
 #[derive(Default, Clone)]
 struct Reads {
     records: BTreeSet<(String, String)>,
@@ -151,8 +150,8 @@ struct Reads {
     values: BTreeSet<(String, String, String, bool)>,
 }
 
-/// What a run read across the databases: [`Reads`], with each part and keyed entry named by the
-/// place that holds it. A record type's place follows from its route.
+/// What a run read across the places: [`Reads`], with each part and keyed entry named by the place
+/// that holds it. A record type's place follows from its route.
 #[derive(Default, Clone)]
 struct Seen {
     records: BTreeSet<(String, String)>,
@@ -164,7 +163,7 @@ struct Seen {
 }
 
 impl Seen {
-    /// What the run read in the database at `place`.
+    /// What the run read in `place`.
     fn at(&self, place: &str, routes: &[(String, String)]) -> Reads {
         let here = |kind: &str| route(routes, kind) == place;
         Reads {
@@ -197,7 +196,7 @@ fn routes(data: &Value) -> Result<Vec<(String, String)>, String> {
     for (kind, t) in &types.0 {
         if let Some(word) = t.str_at(&["subdomain"]) {
             if word == DOMAIN || word.is_empty() || !word.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') {
-                return Err(format!("the record type `{kind}` names the subdomain `{word}`, which cannot name a database"));
+                return Err(format!("the record type `{kind}` names the subdomain `{word}`, which cannot name a place"));
             }
             out.push((kind.clone(), word.to_string()));
         }
@@ -205,8 +204,7 @@ fn routes(data: &Value) -> Result<Vec<(String, String)>, String> {
     Ok(out)
 }
 
-/// The place of a record type's database: its subdomain, or the domain for a type readiness never
-/// placed.
+/// The place that holds a record type: its subdomain, or the domain for a type readiness never placed.
 fn route(routes: &[(String, String)], kind: &str) -> String {
     routes.iter().find(|(k, _)| k == kind).map(|(_, w)| w.clone()).unwrap_or_else(|| DOMAIN.into())
 }
@@ -216,17 +214,17 @@ fn sorted(mut m: Map) -> Map {
     m
 }
 
-/// Each subdomain that has a database: each one a record type belongs to, and each one that keeps
-/// parts of its own, such as one whose last type a release retired.
+/// Each subdomain that is a place of the store: each one a record type belongs to, and each one that
+/// keeps parts of its own, such as one whose last type a release retired.
 fn words(data: &Value) -> Result<BTreeSet<String>, String> {
     let mut out: BTreeSet<String> = routes(data)?.into_iter().map(|(_, w)| w).collect();
     out.extend(data.get("subdomains").and_then(Value::as_map).map(|m| m.0.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>()).unwrap_or_default());
     Ok(out)
 }
 
-/// The part of the store each database holds, by place. Every place holds each by-type part, empty
-/// when none of its types has an entry. The domain's part names every subdomain's database in
-/// `places`, so a store opens each one.
+/// The part of the store each place holds. Every place holds each by-type part, empty when none of
+/// its types has an entry. The domain's part names every subdomain's place in `places`, so a store
+/// opens each one.
 fn split(data: &Value) -> Result<BTreeMap<String, Value>, String> {
     let routes = routes(data)?;
     let words = words(data)?;
@@ -234,7 +232,7 @@ fn split(data: &Value) -> Result<BTreeMap<String, Value>, String> {
     out.insert(DOMAIN.into(), Map::default());
     for w in &words {
         if w == DOMAIN {
-            return Err(format!("the store keeps parts for a subdomain named `{DOMAIN}`, which names the domain's own database"));
+            return Err(format!("the store keeps parts for a subdomain named `{DOMAIN}`, which names the domain's own place"));
         }
         out.entry(w.clone()).or_default();
     }
@@ -269,7 +267,7 @@ fn split(data: &Value) -> Result<BTreeMap<String, Value>, String> {
     Ok(out.into_iter().map(|(k, m)| (k, Value::Map(sorted(m)))).collect())
 }
 
-/// The whole store, from the part each database holds: the reverse of [`split`].
+/// The whole store, from the part each place holds: the reverse of [`split`].
 fn join(places: &BTreeMap<String, Value>) -> Value {
     let mut top = Map::default();
     let mut by_type: BTreeMap<&str, Map> = BY_TYPE.iter().map(|k| (*k, Map::default())).collect();
@@ -280,7 +278,7 @@ fn join(places: &BTreeMap<String, Value>) -> Value {
             if let Some(entries) = by_type.get_mut(k.as_str()) {
                 entries.0.extend(map(x).0);
             } else if place == DOMAIN && k == "places" {
-                // the list of databases follows from the store itself
+                // the list of places follows from the store itself
             } else if place == DOMAIN {
                 top.insert(k.clone(), x.clone());
             } else {
@@ -300,7 +298,7 @@ fn join(places: &BTreeMap<String, Value>) -> Value {
     Value::Map(sorted(top))
 }
 
-/// The part of a database that holds nothing yet.
+/// The part of a place that holds nothing yet.
 fn empty_place() -> Value {
     Value::Map(Map(BY_TYPE.iter().map(|k| (k.to_string(), Value::Map(Map::default()))).collect()))
 }
@@ -312,12 +310,12 @@ fn digest_of(v: &Value) -> Result<String, String> {
 /// What a commit that lost the revision check says.
 pub const LOST: &str = "another run committed first, so the store's revision changed";
 
-/// A lock on a file beside the store, such as a database's `<subdomain>.lock` or a chain head's
-/// lock. The operating system holds it for this process and lets it go when the process ends, even
+/// A lock on a file beside the store, such as a place's `<subdomain>.lock` or a chain head's lock.
+/// The operating system holds it for this process and lets it go when the process ends, even
 /// in a crash, so no lock outlives its holder. A taker that finds it held waits, within a bound. A
 /// thread that holds a lock already takes it again at once, as a run's last attempt does when its
 /// commit takes the lock the attempt holds.
-struct Lock {
+pub(crate) struct Lock {
     path: PathBuf,
     #[allow(dead_code)]
     file: Option<std::fs::File>,
@@ -329,13 +327,23 @@ thread_local! {
 }
 
 impl Lock {
-    fn take(path: PathBuf) -> Result<Lock, String> {
+    pub(crate) fn take(path: PathBuf) -> Result<Lock, String> {
+        Lock::ask(path, std::fs::File::try_lock)
+    }
+
+    /// Hold the lock with every other holder that shares it. A taker waits for them all, and they wait
+    /// for a taker.
+    pub(crate) fn share(path: PathBuf) -> Result<Lock, String> {
+        Lock::ask(path, std::fs::File::try_lock_shared)
+    }
+
+    fn ask(path: PathBuf, how: fn(&std::fs::File) -> Result<(), std::fs::TryLockError>) -> Result<Lock, String> {
         if HELD.with(|h| h.borrow_mut().get_mut(&path).map(|n| *n += 1).is_some()) {
             return Ok(Lock { path, file: None });
         }
         let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| format!("{}: {e}", path.display()))?;
         for _ in 0..10_000 {
-            match file.try_lock() {
+            match how(&file) {
                 Ok(()) => {
                     HELD.with(|h| h.borrow_mut().insert(path.clone(), 1));
                     return Ok(Lock { path, file: Some(file) });
@@ -362,13 +370,8 @@ impl Drop for Lock {
     }
 }
 
-/// The lock file of the database at `place`, beside the store at `path`.
-pub fn lock_of(path: &std::path::Path, place: &str) -> PathBuf {
-    sql::file(path, place).with_extension("lock")
-}
-
-/// Run `f` while holding the lock `lock`, which a commit to the same database or a publish to the
-/// same chain also takes.
+/// Run `f` while holding the lock `lock`, which a commit to the same place or a publish to the same
+/// chain also takes.
 pub fn locked<T>(lock: PathBuf, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
     if let Some(dir) = lock.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -402,70 +405,45 @@ fn by_id(a: &str, b: &str) -> std::cmp::Ordering {
 }
 
 impl RecordStore {
-    /// Open a domain's store. A store that does not exist yet starts empty. An error when a database
-    /// differs from the digest its last commit recorded, or when its folder still holds a store from
-    /// an earlier layout.
-    pub fn open(path: PathBuf) -> Result<RecordStore, String> {
-        let db = path.with_file_name(sql::DOMAIN_DB);
-        let fresh = |path: PathBuf, data: Value, on_disk| RecordStore { path, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new(),
+    /// Open a domain's store. A store that does not exist yet starts empty. An error when a place
+    /// differs from the digest its last commit recorded, or when its folder holds a store the platform
+    /// does not keep.
+    pub fn open(at: Store) -> Result<RecordStore, String> {
+        at.ready()?;
+        let opened = |at: Store, data: Value, on_disk| RecordStore { at, opened: data.clone(), data, on_disk, staged: false, secret: None, touched: Vec::new(),
             reads: Default::default(), rules: None, focus: None, owes: None, written: BTreeSet::new() };
-        if !db.exists() {
-            // a subdomain's database with no domain database beside it holds records the store lost track of
-            let orphans = path.parent().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten()
-                .any(|e| e.file_name().to_str().is_some_and(|f| f.ends_with(".db") && f != "records.db"));
-            if orphans {
-                return Err(format!("{} holds a subdomain's database and no {}, so something outside the runtime removed the domain's database",
-                    path.parent().unwrap_or(&path).display(), sql::DOMAIN_DB));
-            }
-            if path.with_file_name("records.json").exists() || path.with_file_name("records.db").exists() {
-                return Err(format!("{} holds a store from before the subdomain databases, and no {}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean",
-                    path.parent().unwrap_or(&path).display(), db.display()));
-            }
+        if !at.exists() {
             let empty = Value::Map(Map(vec![("next".into(), Value::Map(Map::default())), ("records".into(), Value::Map(Map::default()))]));
-            return Ok(fresh(path, empty, BTreeMap::new()));
+            return Ok(opened(at, empty, BTreeMap::new()));
         }
-        let mut places = BTreeMap::new();
-        let mut on_disk = BTreeMap::new();
-        let (domain, last) = sql::read_one(&db)?;
-        let words: Vec<String> = domain.get("places").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from).collect();
-        for (place, file, read) in std::iter::once((DOMAIN.to_string(), db.clone(), Some((domain, last))))
-            .chain(words.into_iter().map(|w| { let f = sql::file(&path, &w); (w, f, None) })) {
-            let (v, last) = match read {
-                Some(r) => r,
-                None if file.exists() => sql::read_one(&file)?,
-                None => (empty_place(), None),
-            };
+        let (mut places, mut on_disk) = (BTreeMap::new(), BTreeMap::new());
+        let mut left = vec![DOMAIN.to_string()];
+        while let Some(place) = left.pop() {
+            let (v, last) = if at.file(&place).exists() { at.read(&place)? } else { (empty_place(), None) };
             let held = if last.is_some() { digest_of(&v)? } else { "none".into() };
             if last.as_deref().unwrap_or("none") != held {
-                return Err(format!("{} differs from its last commit, so something outside the runtime changed it", file.display()));
+                return Err(format!("{} differs from its last commit, so something outside the runtime changed it", at.file(&place).display()));
+            }
+            if place == DOMAIN {
+                left.extend(v.get("places").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).map(String::from));
             }
             on_disk.insert(place.clone(), held);
             places.insert(place, v);
         }
-        Ok(fresh(path, join(&places), on_disk))
+        Ok(opened(at, join(&places), on_disk))
     }
 
-    /// Start a store at `path` that holds `bytes`, as a check's starting state. It writes the
-    /// databases and their first commits, as a commit would.
-    pub fn begin(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
-        let data = from_canonical(bytes).map_err(|e| format!("{}: {}", path.display(), e.0))?;
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
+    /// Start a store that holds `bytes`, as a check's starting state. It writes each place's file and
+    /// its first commit, as a commit would.
+    pub fn begin(at: &Store, bytes: &[u8]) -> Result<(), String> {
+        let data = from_canonical(bytes).map_err(|e| format!("{}: {}", at.folder.display(), e.0))?;
+        at.clear();
         let places = split(&data)?;
-        for place in places.keys() {
-            let _ = std::fs::remove_file(sql::file(path, place));
-        }
         let names: Vec<String> = places.keys().cloned().collect();
-        let (mut conn, schemas) = sql::connect_all(path, &names)?;
-        let tx = conn.transaction().map_err(|e| sql::err(path, e))?;
         let types = data.get("types").cloned().unwrap_or(Value::Map(Map::default()));
-        for (place, v) in &places {
-            let file = sql::file(path, place);
-            sql::tables(&tx, &schemas[place], &file)?;
-            sql::save(&tx, &schemas[place], &file, v, &types, "none", &digest_of(v)?)?;
-        }
-        tx.commit().map_err(|e| sql::err(path, e))
+        at.commit(&names, &names.iter().cloned().collect(), |files| {
+            places.iter().try_for_each(|(place, v)| files.save(place, v, &types, "none", &digest_of(v)?)).map(Some)
+        }).map(|_| ())
     }
 
     /// True when a command changed the copy in memory since the last commit.
@@ -473,30 +451,27 @@ impl RecordStore {
         self.staged
     }
 
-    /// Write every staged change, whole, in one transaction. An error when another run committed
-    /// since this store opened.
+    /// Write every staged change, whole. An error when another run committed since this store opened.
     pub fn commit(&mut self) -> Result<(), String> {
         if self.commit_checked()? { Ok(()) } else { Err(LOST.to_string()) }
     }
 
-    /// [`commit`](Self::commit), under the locks of the databases it writes. False when one of them,
-    /// or one the run read from, moved under what this run read or changed: another run committed
-    /// first, so this commit writes nothing.
+    /// [`commit`](Self::commit), under the locks of the places it writes. False when one of them, or
+    /// one the run read from, moved under what this run read or changed: another run committed first,
+    /// so this commit writes nothing.
     pub fn commit_checked(&mut self) -> Result<bool, String> {
         self.commit_then(|_| Ok(())).map(|(won, _)| won)
     }
 
     /// [`commit_checked`](Self::commit_checked), then `after` over the committed store while the
-    /// locks are still held, so what it publishes follows each database's commits in order. It gives
+    /// locks are still held, so what it publishes follows each place's commits in order. It gives
     /// whether the commit won, and what `after` refused, if anything. A refusal of `after` leaves
     /// the commit in place.
     pub fn commit_then(&mut self, published: impl FnOnce(&RecordStore) -> Result<(), String>) -> Result<(bool, Option<String>), String> {
         if !self.staged {
             return Ok((true, None));
         }
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
+        std::fs::create_dir_all(&self.at.folder).map_err(|e| e.to_string())?;
         let (opened, mut mine) = (split(&self.opened)?, split(&self.data)?);
         let mut written = BTreeSet::new();
         for place in opened.keys().chain(mine.keys()).cloned().collect::<BTreeSet<_>>() {
@@ -513,75 +488,69 @@ impl RecordStore {
         }
         let routes = routes(&self.data)?;
         let read = self.reads.borrow().places(&routes);
-        // each database it writes takes its lock, and each subdomain's database it read from too, in
-        // one order, so two commits never wait for each other's locks. The domain's own database
-        // is only read by runs, so its lock waits only for the platform's writes there
+        // each place it writes takes its lock, and each subdomain it read from too, in one order, so
+        // two commits never wait for each other's locks. Runs only read the domain's own place, so its
+        // lock waits only for the platform's writes there
         let mut locked = Vec::new();
         for place in written.iter().chain(read.iter().filter(|p| *p != DOMAIN)).collect::<BTreeSet<_>>() {
-            locked.push(Lock::take(lock_of(&self.path, place))?);
+            locked.push(Lock::take(self.at.lock(place))?);
         }
         let checked: Vec<String> = written.iter().cloned()
-            .chain(read.iter().filter(|p| !written.contains(*p) && sql::file(&self.path, p).exists()).cloned()).collect();
-        let (mut conn, schemas) = sql::connect_all(&self.path, &checked)?;
-        let tx = conn.transaction().map_err(|e| sql::err(&self.path, e))?;
-        let mut moved = BTreeMap::new();
-        for place in &checked {
-            let file = sql::file(&self.path, place);
-            let s = &schemas[place];
-            sql::layout(&tx, s, &file, written.contains(place))?;
-            if written.contains(place) {
-                sql::tables(&tx, s, &file)?;
-            }
-            let last = sql::last_commit(&tx, s, &file)?.unwrap_or_else(|| "none".into());
-            if Some(last.as_str()) != Some(self.on_disk.get(place).map(String::as_str).unwrap_or("none")) {
-                moved.insert(place.clone(), (sql::load(&tx, s, &file)?, last));
-            }
-        }
-        if !moved.is_empty() {
-            // another run committed to a database this one writes or read from since it opened: this
-            // one commits only when nothing it read or changed there has moved, and then its changes
-            // go on top of the other's
-            let seen = self.reads.borrow().clone();
-            for (place, (current, _)) in &moved {
-                let was = opened.get(place).cloned().unwrap_or_else(empty_place);
-                let own = mine.get(place).cloned().unwrap_or_else(empty_place);
-                match merge(&was, &own, current, &seen.at(place, &routes)) {
-                    Some(merged) => { mine.insert(place.clone(), merged); }
-                    None => return Ok((false, None)),
+            .chain(read.iter().filter(|p| !written.contains(*p) && self.at.file(p).exists()).cloned()).collect();
+        let done = self.at.commit(&checked, &written, |files: &mut dyn Files| {
+            let mut moved = BTreeMap::new();
+            for place in &checked {
+                let last = files.last(place)?.unwrap_or_else(|| "none".into());
+                if last != self.on_disk.get(place).map(String::as_str).unwrap_or("none") {
+                    moved.insert(place.clone(), (files.load(place)?, last));
                 }
             }
-            // the merged store keeps every declared rule, or the run runs again on the current one
-            if self.rules.as_ref().is_some_and(|rules| rules(&join(&mine)).is_err()) {
-                return Ok((false, None));
+            if !moved.is_empty() {
+                // another run committed to a place this one writes or read from since it opened: this
+                // one commits only when nothing it read or changed there has moved, and then its
+                // changes go on top of the other's
+                let seen = self.reads.borrow().clone();
+                for (place, (current, _)) in &moved {
+                    let was = opened.get(place).cloned().unwrap_or_else(empty_place);
+                    let own = mine.get(place).cloned().unwrap_or_else(empty_place);
+                    match merge(&was, &own, current, &seen.at(place, &routes)) {
+                        Some(merged) => { mine.insert(place.clone(), merged); }
+                        None => return Ok(None),
+                    }
+                }
+                // the merged store keeps every declared rule, or the run runs again on the current one
+                if self.rules.as_ref().is_some_and(|rules| rules(&join(&mine)).is_err()) {
+                    return Ok(None);
+                }
             }
-        }
-        // a commit that replaces a place's `owed` first publishes what the last commit there still
-        // owes, so a process that stopped between its commit and its record loses none (SF-19)
-        if let Some(owes) = self.owes.clone() {
+            // a commit that replaces a place's `owed` first publishes what the last commit there still
+            // owes, so a process that stopped between its commit and its record loses none (SF-19)
+            if let Some(owes) = self.owes.clone() {
+                for place in &written {
+                    let was = moved.get(place).map(|(v, _)| v.clone()).or_else(|| opened.get(place).cloned()).unwrap_or_else(empty_place);
+                    let owed = was.get("owed").cloned();
+                    if owed.is_some() && owed.as_ref() != mine[place].get("owed") {
+                        owes(place, &owed.as_ref().map(map).unwrap_or_default())?;
+                    }
+                }
+            }
+            let types = join(&mine).get("types").cloned().unwrap_or(Value::Map(Map::default()));
+            let mut after = BTreeMap::new();
             for place in &written {
-                let was = moved.get(place).map(|(v, _)| v.clone()).or_else(|| opened.get(place).cloned()).unwrap_or_else(empty_place);
-                let owed = was.get("owed").cloned();
-                if owed.is_some() && owed.as_ref() != mine[place].get("owed") {
-                    owes(place, &owed.as_ref().map(map).unwrap_or_default())?;
-                }
+                // each commit advances its place's sequence, which run identities derive from (H10)
+                let mut v = map(&mine[place]);
+                let sequence = match v.get("sequence") { Some(Value::Int(n)) => *n, _ => 0 };
+                v.insert("sequence".into(), Value::Int(sequence + 1));
+                let v = Value::Map(sorted(v));
+                let before = moved.get(place).map(|(_, l)| l.clone()).or_else(|| self.on_disk.get(place).cloned()).unwrap_or_else(|| "none".into());
+                let d = digest_of(&v)?;
+                files.save(place, &v, &types, &before, &d)?;
+                after.insert(place.clone(), d);
+                mine.insert(place.clone(), v);
             }
-        }
-        let types = join(&mine).get("types").cloned().unwrap_or(Value::Map(Map::default()));
-        let mut after = BTreeMap::new();
-        for place in &written {
-            // each commit advances its database's sequence, which run identities derive from (H10)
-            let mut v = map(&mine[place]);
-            let sequence = match v.get("sequence") { Some(Value::Int(n)) => *n, _ => 0 };
-            v.insert("sequence".into(), Value::Int(sequence + 1));
-            let v = Value::Map(sorted(v));
-            let file = sql::file(&self.path, place);
-            let before = moved.get(place).map(|(_, l)| l.clone()).or_else(|| self.on_disk.get(place).cloned()).unwrap_or_else(|| "none".into());
-            let d = digest_of(&v)?;
-            sql::save(&tx, &schemas[place], &file, &v, &types, &before, &d)?;
-            after.insert(place.clone(), d);
-            mine.insert(place.clone(), v);
-        }
-        tx.commit().map_err(|e| sql::err(&self.path, e))?;
+            Ok(Some((moved, after)))
+        })?;
+        let Some((moved, after)) = done else { return Ok((false, None)) };
         for (place, (_, last)) in moved {
             self.on_disk.insert(place, last);
         }
@@ -619,7 +588,7 @@ impl RecordStore {
 
     /// Focus the store on the subdomain `word`: its trail, sequence, bindings, listener part and
     /// `owed` are the ones the store reads and writes. A subdomain where no record type belongs keeps
-    /// its parts in the domain's database, as does a store focused on none.
+    /// its parts in the domain's place, as does a store focused on none.
     pub fn focus(&mut self, word: Option<&str>) {
         let place = self.place_of(word);
         self.focus = (place != DOMAIN).then_some(place);
@@ -630,7 +599,7 @@ impl RecordStore {
         self.focus.clone().unwrap_or_else(|| DOMAIN.into())
     }
 
-    /// Every place of the store: the domain, then each subdomain that has a database.
+    /// Every place of the store: the domain, then each subdomain that has a place of its own.
     pub fn places(&self) -> Vec<String> {
         std::iter::once(DOMAIN.to_string()).chain(words(&self.data).unwrap_or_default()).collect()
     }
@@ -678,14 +647,9 @@ impl RecordStore {
         self.staged = true;
     }
 
-    /// How many commits the focused database holds: 0 for a new one.
+    /// How many commits the focused place holds: 0 for a new one.
     pub fn sequence(&self) -> i64 {
         match self.local(&self.place(), "sequence") { Some(Value::Int(n)) => n, _ => 0 }
-    }
-
-    /// The file that holds the store.
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
     }
 
     /// One named part of the store beside its records: `types`, the record types readiness
@@ -725,8 +689,7 @@ impl RecordStore {
         self.set_local(&place, key, Value::Map(part));
     }
 
-    /// The `owed` part of each place, by place: the execution record each database's last commit
-    /// owes.
+    /// The `owed` part of each place: the execution record its last commit owes.
     pub fn owed(&self) -> Vec<(String, Map)> {
         self.places().into_iter().filter_map(|p| self.local(&p, "owed").map(|v| (p, map(&v)))).collect()
     }
@@ -959,7 +922,7 @@ impl RecordStore {
         self.count(kind).to_string()
     }
 
-    /// Take the next value of the store's counter for `kind`, which the type's own database keeps.
+    /// Take the next value of the store's counter for `kind`, which the type's own place keeps.
     fn count(&mut self, kind: &str) -> i64 {
         let place = route(&routes(&self.data).unwrap_or_default(), kind);
         self.reads.borrow_mut().keys.insert((place, "next".into(), kind.into()));
@@ -1110,7 +1073,7 @@ impl RecordType {
 }
 
 /// The lifecycle state a store's envelope gives a record.
-fn state_in<'a>(data: &'a Value, kind: &str, id: &str) -> Option<&'a str> {
+pub(crate) fn state_in<'a>(data: &'a Value, kind: &str, id: &str) -> Option<&'a str> {
     data.at(&["envelopes", kind, id, "state"]).and_then(Value::as_str)
 }
 
@@ -1632,246 +1595,28 @@ fn merge(opened: &Value, mine: &Value, current: &Value, reads: &Reads) -> Option
     Some(Value::Map(out))
 }
 
-/// The store's tables in its SQLite databases. Each value stays in canonical form, so a database
-/// read back from its tables has the bytes it was written with.
-///
-/// Every database has the same tables: `objects`, `object_types` and `unique_values` for the
-/// records and envelopes of its types, `trail` for its trail by position, `parts` for every other
-/// part, and `commits`. A commit opens the first database it writes and attaches each other one it
-/// writes or reads, so one transaction writes them all, or none.
-mod sql {
-    use super::DOMAIN;
-    use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
-    use rusqlite::{params, Connection, OptionalExtension, Transaction};
-    use std::collections::{BTreeMap, BTreeSet};
-    use std::path::{Path, PathBuf};
-
-    pub const DOMAIN_DB: &str = "domain.db";
-    /// The parts kept row by row: records and envelopes by type and identifier, and the trail by
-    /// position. Every other part of the store is one row of `parts`.
-    const BY_TYPE: [&str; 2] = ["envelopes", "records"];
-    const TRAIL: &str = "log";
-
-    /// The layout these tables follow. A database of another layout holds a store from an earlier
-    /// runtime, and the runtime refuses it.
-    const LAYOUT: i64 = 5;
-
-    const TABLES: &str = "
-        CREATE TABLE IF NOT EXISTS {s}.objects (part TEXT NOT NULL, type TEXT NOT NULL, id TEXT NOT NULL, value TEXT NOT NULL, owner TEXT, PRIMARY KEY (part, type, id));
-        CREATE INDEX IF NOT EXISTS {s}.objects_by_owner ON objects (type, owner);
-        CREATE TABLE IF NOT EXISTS {s}.object_types (part TEXT NOT NULL, type TEXT NOT NULL, PRIMARY KEY (part, type));
-        CREATE TABLE IF NOT EXISTS {s}.unique_values (type TEXT NOT NULL, field TEXT NOT NULL, within TEXT NOT NULL, value TEXT NOT NULL, id TEXT NOT NULL, PRIMARY KEY (type, field, within, value));
-        CREATE TABLE IF NOT EXISTS {s}.trail (position INTEGER PRIMARY KEY, entry TEXT NOT NULL);
-        CREATE TABLE IF NOT EXISTS {s}.parts (key TEXT PRIMARY KEY, value TEXT);
-        CREATE TABLE IF NOT EXISTS {s}.commits (sequence INTEGER PRIMARY KEY, before TEXT NOT NULL, after TEXT NOT NULL);
-        PRAGMA {s}.user_version = 5;";
-
-    pub fn err(db: &Path, e: rusqlite::Error) -> String {
-        format!("{}: {e}", db.display())
-    }
-
-    /// The database of a place, beside the store's `domain.db`.
-    pub fn file(path: &Path, place: &str) -> PathBuf {
-        if place == DOMAIN { path.with_file_name(DOMAIN_DB) } else { path.with_file_name(format!("{place}.db")) }
-    }
-
-    /// Open a database, waiting a bounded time for another connection's lock. Opening writes nothing.
-    fn connect(db: &Path) -> Result<Connection, String> {
-        let conn = Connection::open(db).map_err(|e| err(db, e))?;
-        conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| err(db, e))?;
-        Ok(conn)
-    }
-
-    /// The first place's database, with each other place's attached, and the schema of each.
-    pub fn connect_all(path: &Path, places: &[String]) -> Result<(Connection, BTreeMap<String, String>), String> {
-        let first = places.first().ok_or("a commit names no database")?;
-        let conn = connect(&file(path, first))?;
-        let mut schemas = BTreeMap::from([(first.clone(), "main".to_string())]);
-        for place in &places[1..] {
-            let (f, s) = (file(path, place), format!("place_{place}"));
-            conn.execute("ATTACH DATABASE ?1 AS ?2", params![f.to_string_lossy(), s]).map_err(|e| err(&f, e))?;
-            schemas.insert(place.clone(), s);
-        }
-        Ok((conn, schemas))
-    }
-
-    /// The layout of a database: an error for one an earlier runtime wrote. A database no commit has
-    /// written yet passes when `fresh` allows it.
-    pub fn layout(conn: &Connection, s: &str, db: &Path, fresh: bool) -> Result<(), String> {
-        let v: i64 = conn.query_row(&format!("PRAGMA {s}.user_version"), [], |r| r.get(0)).map_err(|e| err(db, e))?;
-        if v == LAYOUT || (v == 0 && fresh) {
-            return Ok(());
-        }
-        Err(format!("{} holds a store from an earlier runtime, of layout {v}: start the data folder again, with testdrive.sh --fresh or conform.sh --clean", db.display()))
-    }
-
-    /// Make the tables, where they do not exist yet.
-    pub fn tables(tx: &Transaction, s: &str, db: &Path) -> Result<(), String> {
-        tx.execute_batch(&TABLES.replace("{s}", s)).map_err(|e| err(db, e))
-    }
-
-    fn text(v: &Value) -> Result<String, String> {
-        String::from_utf8(canonical_value(v).map_err(|e| e.0)?).map_err(|e| e.to_string())
-    }
-
-    fn value(db: &Path, s: &str) -> Result<Value, String> {
-        from_canonical(s.as_bytes()).map_err(|e| format!("{}: {}", db.display(), e.0))
-    }
-
-    /// The digest the last commit recorded, or none for a database that holds no commit.
-    pub fn last_commit(tx: &Transaction, s: &str, db: &Path) -> Result<Option<String>, String> {
-        tx.query_row(&format!("SELECT after FROM {s}.commits ORDER BY sequence DESC LIMIT 1"), [], |r| r.get(0)).optional().map_err(|e| err(db, e))
-    }
-
-    /// Replace a database's rows with `part`, its part of the store, and record the commit from
-    /// `before` to `after`. `types` gives each record type's index rules.
-    pub fn save(tx: &Transaction, s: &str, db: &Path, part: &Value, types: &Value, before: &str, after: &str) -> Result<(), String> {
-        let e = |x| err(db, x);
-        tx.execute_batch(&format!("DELETE FROM {s}.objects; DELETE FROM {s}.object_types; DELETE FROM {s}.unique_values; DELETE FROM {s}.trail; DELETE FROM {s}.parts;")).map_err(e)?;
-        let top = part.as_map().ok_or("the store is not a mapping")?;
-        for (key, v) in &top.0 {
-            let rows = BY_TYPE.contains(&key.as_str()) && v.as_map().is_some_and(|m| m.0.iter().all(|(_, t)| t.as_map().is_some()));
-            if rows {
-                for (kind, ids) in &v.as_map().unwrap().0 {
-                    tx.execute(&format!("INSERT INTO {s}.object_types (part, type) VALUES (?1, ?2)"), params![key, kind]).map_err(e)?;
-                    let rules = types.at(&[kind.as_str(), "indexes"]).cloned().unwrap_or(Value::Map(Map::default()));
-                    let owner_field = rules.str_at(&["owner"]).filter(|_| key == "records");
-                    for (id, r) in &ids.as_map().unwrap().0 {
-                        let owner = owner_field.and_then(|f| r.str_at(&[f]));
-                        tx.execute(&format!("INSERT INTO {s}.objects (part, type, id, value, owner) VALUES (?1, ?2, ?3, ?4, ?5)"), params![key, kind, id, text(r)?, owner]).map_err(e)?;
-                        if key == "records" {
-                            index(tx, db, s, kind, id, r, &rules, super::state_in(part, kind, id))?;
-                        }
-                    }
-                }
-                tx.execute(&format!("INSERT INTO {s}.parts (key, value) VALUES (?1, NULL)"), params![key]).map_err(e)?;
-            } else if key == TRAIL && matches!(v, Value::List(_)) {
-                if let Value::List(entries) = v {
-                    for (n, entry) in entries.iter().enumerate() {
-                        tx.execute(&format!("INSERT INTO {s}.trail (position, entry) VALUES (?1, ?2)"), params![n as i64, text(entry)?]).map_err(e)?;
-                    }
-                }
-                tx.execute(&format!("INSERT INTO {s}.parts (key, value) VALUES (?1, NULL)"), params![key]).map_err(e)?;
-            } else {
-                tx.execute(&format!("INSERT INTO {s}.parts (key, value) VALUES (?1, ?2)"), params![key, text(v)?]).map_err(e)?;
-            }
-        }
-        let sequence: i64 = tx.query_row(&format!("SELECT COALESCE(MAX(sequence), 0) + 1 FROM {s}.commits"), [], |r| r.get(0)).map_err(e)?;
-        tx.execute(&format!("INSERT INTO {s}.commits (sequence, before, after) VALUES (?1, ?2, ?3)"), params![sequence, before, after]).map_err(e)?;
-        Ok(())
-    }
-
-    /// The value a unique field holds, as the rules compare it: text ignoring letter case and the
-    /// spaces at either end, and none for an empty text.
-    fn compared(v: &Value) -> Result<Option<String>, String> {
-        Ok(match v {
-            Value::Str(t) if t.trim().is_empty() => None,
-            Value::Str(t) => Some(t.trim().to_lowercase()),
-            other => Some(text(other)?),
-        })
-    }
-
-    /// The index rows of one record: one per unique field it holds, within its owner or the service,
-    /// and one per value its reservation fields hold. Their keys make the database refuse a commit
-    /// in which two records share a value the rules keep unique.
-    /// A record in a state that has freed a field's value gets no row for it.
-    #[allow(clippy::too_many_arguments)]
-    fn index(tx: &Transaction, db: &Path, s: &str, kind: &str, id: &str, record: &Value, rules: &Value, state: Option<&str>) -> Result<(), String> {
-        let frees = |field: &str| rules.get("unique").map(Value::list).unwrap_or(&[]).iter()
-            .filter(|u| u.str_at(&["field"]) == Some(field)).filter_map(|u| u.get("held_in"))
-            .any(|held| state.is_some_and(|at| !held.list().iter().any(|h| h.as_str() == Some(at))));
-        let mut rows: Vec<(String, String, String)> = Vec::new();
-        for u in rules.get("unique").map(Value::list).unwrap_or(&[]) {
-            let (Some(field), Some(within)) = (u.str_at(&["field"]), u.str_at(&["within"])) else { continue };
-            if frees(field) {
-                continue;
-            }
-            let Some(value) = record.get(field).map(compared).transpose()?.flatten() else { continue };
-            let scope = match (within, rules.str_at(&["owner"])) {
-                ("owner", Some(o)) => record.str_at(&[o]).unwrap_or("").to_string(),
-                _ => String::new(),
-            };
-            rows.push((field.to_string(), scope, value));
-        }
-        let mut reserved = BTreeSet::new();
-        for f in rules.get("reserves").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str).filter(|f| !frees(f)) {
-            if let Some(value) = record.get(f).map(compared).transpose()?.flatten() {
-                if reserved.insert(value.clone()) {
-                    rows.push(("reservation".into(), String::new(), value));
-                }
-            }
-        }
-        for (field, within, value) in rows {
-            tx.execute(&format!("INSERT INTO {s}.unique_values (type, field, within, value, id) VALUES (?1, ?2, ?3, ?4, ?5)"), params![kind, field, within, value, id])
-                .map_err(|x| match x.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::ConstraintViolation) => format!("{}: two `{kind}` records share one `{field}`, which the database keeps unique", db.display()),
-                    _ => err(db, x),
-                })?;
-        }
-        Ok(())
-    }
-
-    /// The part of the store one database holds, and the digest its last commit recorded, read in
-    /// one transaction.
-    pub fn read_one(db: &Path) -> Result<(Value, Option<String>), String> {
-        let mut conn = connect(db)?;
-        layout(&conn, "main", db, false)?;
-        let tx = conn.transaction().map_err(|e| err(db, e))?;
-        let data = load(&tx, "main", db)?;
-        let last = last_commit(&tx, "main", db)?;
-        tx.commit().map_err(|e| err(db, e))?;
-        Ok((data, last))
-    }
-
-    /// The part of the store a database's rows hold, in the shape it was saved from.
-    pub fn load(tx: &Transaction, s: &str, db: &Path) -> Result<Value, String> {
-        let e = |x| err(db, x);
-        let mut top = Map::default();
-        let mut stmt = tx.prepare(&format!("SELECT key, value FROM {s}.parts ORDER BY key")).map_err(e)?;
-        let parts: Vec<(String, Option<String>)> = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-        for (key, v) in parts {
-            let part = match v {
-                Some(x) => value(db, &x)?,
-                None if key == TRAIL => {
-                    let mut stmt = tx.prepare(&format!("SELECT entry FROM {s}.trail ORDER BY position")).map_err(e)?;
-                    let rows: Vec<String> = stmt.query_map([], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-                    Value::List(rows.iter().map(|x| value(db, x)).collect::<Result<_, _>>()?)
-                }
-                None => {
-                    let mut stmt = tx.prepare(&format!("SELECT type FROM {s}.object_types WHERE part = ?1 ORDER BY type")).map_err(e)?;
-                    let kinds: Vec<String> = stmt.query_map(params![key], |r| r.get(0)).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-                    let mut by_type = Map::default();
-                    for kind in kinds {
-                        let mut stmt = tx.prepare(&format!("SELECT id, value FROM {s}.objects WHERE part = ?1 AND type = ?2 ORDER BY id")).map_err(e)?;
-                        let rows: Vec<(String, String)> = stmt.query_map(params![key, kind], |r| Ok((r.get(0)?, r.get(1)?))).map_err(e)?.collect::<Result<_, _>>().map_err(e)?;
-                        let mut ids = Map::default();
-                        for (id, x) in rows {
-                            ids.0.push((id, value(db, &x)?));
-                        }
-                        by_type.0.push((kind, Value::Map(ids)));
-                    }
-                    Value::Map(by_type)
-                }
-            };
-            top.0.push((key, part));
-        }
-        Ok(Value::Map(top))
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::{tested, Format};
 
-    fn tmp(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("pgc-ri2-records-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir.join("domain.db")
+    /// A new store in an empty folder, in the format these tests keep stores in.
+    fn tmp(name: &str) -> Store {
+        let folder = std::env::temp_dir().join(format!("pgc-ri2-records-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        Store { folder, format: tested() }
     }
 
     fn call(store: &mut RecordStore, cmd: &str) -> String {
         String::from_utf8(store.call(cmd.as_bytes()).unwrap()).unwrap()
+    }
+
+    /// Change a file of a store in the `json` format by hand.
+    fn rewrite(at: &Store, place: &str, from: &str, to: &str) {
+        let text = std::fs::read_to_string(at.file(place)).unwrap();
+        assert!(text.contains(from), "{text}");
+        std::fs::write(at.file(place), text.replace(from, to)).unwrap();
     }
 
     const ADD_ANN: &str = r#"{"op":"create","record":{"account":"1","name":"Ann"},"type":"contact"}"#;
@@ -1879,39 +1624,39 @@ mod tests {
 
     #[test]
     fn a_commit_is_whole() {
-        let path = tmp("whole");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let at = tmp("whole");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         assert_eq!(call(&mut s, ADD_ANN), r#"{"outcome":"created","outputs":{"id":"1"}}"#);
         assert_eq!(call(&mut s, ADD_BOB), r#"{"outcome":"created","outputs":{"id":"2"}}"#);
         s.commit().unwrap();
-        let mut again = RecordStore::open(path).unwrap();
+        let mut again = RecordStore::open(at).unwrap();
         assert!(call(&mut again, r#"{"op":"list","type":"contact","where":{"account":"1"}}"#).contains(r#""id":"2""#));
     }
 
     #[test]
     fn a_run_that_never_commits_changes_nothing() {
-        let path = tmp("absent");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let at = tmp("absent");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, ADD_ANN);
         s.commit().unwrap();
-        let before = std::fs::read(&path).unwrap();
-        let mut run = RecordStore::open(path.clone()).unwrap();
+        let before = std::fs::read(at.file(DOMAIN)).unwrap();
+        let mut run = RecordStore::open(at.clone()).unwrap();
         call(&mut run, ADD_BOB);
         call(&mut run, r#"{"id":"1","op":"remove","type":"contact"}"#);
         drop(run);
-        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read(at.file(DOMAIN)).unwrap(), before);
     }
 
     #[test]
-    fn a_commit_interrupted_before_the_rename_leaves_the_store_as_it_was() {
-        let path = tmp("interrupted");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+    fn a_file_left_beside_the_store_changes_nothing() {
+        let at = tmp("interrupted");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, ADD_ANN);
         s.commit().unwrap();
-        let before = std::fs::read(&path).unwrap();
-        std::fs::write(path.with_extension("next"), b"{\"half\":").unwrap();
-        assert_eq!(std::fs::read(&path).unwrap(), before);
-        let mut reopened = RecordStore::open(path.clone()).unwrap();
+        let before = std::fs::read(at.file(DOMAIN)).unwrap();
+        std::fs::write(at.folder.join("domain.store.json.next"), b"{\"half\":").unwrap();
+        assert_eq!(std::fs::read(at.file(DOMAIN)).unwrap(), before);
+        let mut reopened = RecordStore::open(at.clone()).unwrap();
         assert!(call(&mut reopened, r#"{"id":"1","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"found""#));
     }
 
@@ -1920,11 +1665,11 @@ mod tests {
         let script = [ADD_ANN, ADD_BOB, r#"{"id":"1","op":"remove","type":"contact"}"#, ADD_ANN];
         let mut results = Vec::new();
         for name in ["first", "replay"] {
-            let path = tmp(name);
-            let mut s = RecordStore::open(path.clone()).unwrap();
+            let at = tmp(name);
+            let mut s = RecordStore::open(at.clone()).unwrap();
             let replies: Vec<String> = script.iter().map(|c| call(&mut s, c)).collect();
             s.commit().unwrap();
-            results.push((replies, canonical_value(&RecordStore::open(path.clone()).unwrap().data).unwrap()));
+            results.push((replies, canonical_value(&RecordStore::open(at.clone()).unwrap().data).unwrap()));
         }
         assert_eq!(results[0], results[1]);
         assert_eq!(results[0].0[3], r#"{"outcome":"created","outputs":{"id":"3"}}"#, "a removed identifier is never reused");
@@ -1940,8 +1685,8 @@ mod tests {
 
     #[test]
     fn erase_drops_fields_and_keeps_the_rest() {
-        let path = tmp("erase");
-        let mut s = RecordStore::open(path).unwrap();
+        let at = tmp("erase");
+        let mut s = RecordStore::open(at).unwrap();
         call(&mut s, r#"{"op":"create","record":{"email":"a@b","name":"Ann"},"type":"contact"}"#);
         assert_eq!(call(&mut s, r#"{"fields":["email"],"id":"1","op":"erase","type":"contact"}"#), r#"{"outcome":"erased","outputs":{"record":{"name":"Ann"}}}"#);
         assert_eq!(call(&mut s, r#"{"fields":["email"],"id":"9","op":"erase","type":"contact"}"#), r#"{"outcome":"not_found","outputs":{}}"#);
@@ -1965,8 +1710,8 @@ mod tests {
 
     #[test]
     fn each_changed_record_carries_its_envelope() {
-        let path = tmp("envelope");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let at = tmp("envelope");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, r#"{"op":"create","record":{"name":"Ann"},"type":"contact"}"#);
         s.stamp("d::DBWF_ADD", "r1", "snap", |_| Some("active".into()));
         s.commit().unwrap();
@@ -2015,12 +1760,12 @@ mod tests {
         types().into_keys().flat_map(|k| ["create", "update", "remove", "read"].map(|c| (k.clone(), c))).collect()
     }
 
-    fn granted(path: &PathBuf, caller: &str, grant: Grant) -> Scope {
-        Scope::new(RecordStore::open(path.clone()).unwrap(), types(), Some(("account".into(), "sign_in_name".into())), caller, grant).unwrap()
+    fn granted(at: &Store, caller: &str, grant: Grant) -> Scope {
+        Scope::new(RecordStore::open(at.clone()).unwrap(), types(), Some(("account".into(), "sign_in_name".into())), caller, grant).unwrap()
     }
 
-    fn scope(path: &PathBuf, caller: &str) -> Scope {
-        granted(path, caller, all())
+    fn scope(at: &Store, caller: &str) -> Scope {
+        granted(at, caller, all())
     }
 
     fn sc(s: &mut Scope, cmd: &str) -> Result<String, String> {
@@ -2028,29 +1773,29 @@ mod tests {
     }
 
     /// ann signs in and adds Carol; bob signs in and adds Dave.
-    fn two_people(name: &str) -> PathBuf {
-        let path = tmp(name);
+    fn two_people(name: &str) -> Store {
+        let at = tmp(name);
         for (who, contact) in [("ann", "Carol"), ("bob", "Dave")] {
-            let mut s = scope(&path, who);
+            let mut s = scope(&at, who);
             sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).unwrap();
             sc(&mut s, &format!(r#"{{"op":"create","record":{{"contact_name":"{contact}"}},"type":"contact"}}"#)).unwrap();
             s.store.commit().unwrap();
         }
-        path
+        at
     }
 
     #[test]
     fn the_platform_writes_the_owner_and_the_sign_in_name() {
-        let path = two_people("stamp");
-        let s = RecordStore::open(path).unwrap();
+        let at = two_people("stamp");
+        let s = RecordStore::open(at).unwrap();
         assert_eq!(s.get("account", "2").unwrap().str_at(&["sign_in_name"]), Some("bob"));
         assert_eq!(s.get("contact", "2").unwrap().str_at(&["account"]), Some("2"));
     }
 
     #[test]
     fn a_second_sign_in_reaches_the_same_account() {
-        let path = two_people("again");
-        let mut s = scope(&path, "ann");
+        let at = two_people("again");
+        let mut s = scope(&at, "ann");
         assert_eq!(s.account_id.as_deref(), Some("1"));
         assert_eq!(sc(&mut s, r#"{"op":"create","record":{},"type":"account"}"#).unwrap(), r#"{"outcome":"exists","outputs":{"id":"1"}}"#);
     }
@@ -2075,8 +1820,8 @@ mod tests {
 
     #[test]
     fn a_run_makes_only_the_changes_its_operation_declares() {
-        let path = two_people("grant");
-        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "update"), ("contact".to_string(), "read")]));
+        let at = two_people("grant");
+        let mut s = granted(&at, "ann", Grant::from([("contact".to_string(), "update"), ("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).unwrap().contains("updated"));
         let refused = sc(&mut s, r#"{"id":"1","op":"remove","type":"contact"}"#).unwrap_err();
         assert_eq!(refused, "the operation declares no remove of `contact`");
@@ -2086,8 +1831,8 @@ mod tests {
 
     #[test]
     fn an_operation_that_declares_no_change_only_reads() {
-        let path = two_people("read");
-        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
+        let at = two_people("read");
+        let mut s = granted(&at, "ann", Grant::from([("contact".to_string(), "read")]));
         assert!(sc(&mut s, r#"{"id":"1","op":"read","type":"contact"}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"op":"list","type":"contact","where":{}}"#).unwrap().contains("Carol"));
         assert!(sc(&mut s, r#"{"id":"1","op":"update","record":{"contact_name":"Cara"},"type":"contact"}"#).is_err());
@@ -2096,16 +1841,16 @@ mod tests {
 
     #[test]
     fn a_run_reads_only_the_types_its_operation_declares() {
-        let path = two_people("reads");
-        let mut s = granted(&path, "ann", Grant::from([("contact".to_string(), "read")]));
+        let at = two_people("reads");
+        let mut s = granted(&at, "ann", Grant::from([("contact".to_string(), "read")]));
         assert_eq!(sc(&mut s, r#"{"op":"list","type":"group","where":{}}"#).unwrap_err(), "the operation declares no read of `group`");
         assert_eq!(sc(&mut s, r#"{"id":"1","op":"read","type":"group"}"#).unwrap_err(), "the operation declares no read of `group`");
     }
 
     #[test]
     fn the_check_finds_a_broken_rule_and_names_no_value() {
-        let path = two_people("check");
-        let mut s = scope(&path, "ann");
+        let at = two_people("check");
+        let mut s = scope(&at, "ann");
         assert_eq!(s.check(), Ok(()));
         sc(&mut s, r#"{"op":"create","record":{"contact_name":"Carol"},"type":"contact"}"#).unwrap();
         let e = s.check().unwrap_err();
@@ -2118,9 +1863,9 @@ mod tests {
     }
 
     #[test]
-    fn the_database_refuses_two_records_that_share_a_unique_value() {
-        let path = tmp("unique");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+    fn the_store_refuses_two_records_that_share_a_unique_value() {
+        let at = tmp("unique");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         let rules = Value::Map(Map(vec![
             ("indexes".into(), Value::Map(Map(vec![
                 ("owner".into(), Value::Str("account".into())),
@@ -2131,22 +1876,17 @@ mod tests {
         s.set_part("types", Map(vec![("contact".into(), rules)]));
         call(&mut s, ADD_ANN);
         s.commit().unwrap();
-        // the owner column holds each record's owner, for its index
-        let people = rusqlite::Connection::open(path.with_file_name("people.db")).unwrap();
-        let owner: String = people.query_row("SELECT owner FROM objects WHERE part = 'records' AND type = 'contact'", [], |r| r.get(0)).unwrap();
-        assert_eq!(owner, "1");
-        drop(people);
-        // a second Ann, past every check a run makes, still breaks the database's key
+        // a second Ann, past every check a run makes, still breaks the store's own rule
         call(&mut s, r#"{"op":"create","record":{"account":"2","name":" ANN "},"type":"contact"}"#);
         assert!(s.commit().unwrap_err().contains("share one `name`"));
-        let mut reopened = RecordStore::open(path).unwrap();
+        let mut reopened = RecordStore::open(at).unwrap();
         assert!(call(&mut reopened, r#"{"id":"2","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"not_found""#));
     }
 
     /// An order type whose `unit` is unique while the order is ordered or shipped, and an index that says so.
-    fn order_store(name: &str) -> (PathBuf, HashMap<String, RecordType>) {
-        let path = tmp(name);
-        let mut s = RecordStore::open(path.clone()).unwrap();
+    fn order_store(name: &str) -> (Store, HashMap<String, RecordType>) {
+        let at = tmp(name);
+        let mut s = RecordStore::open(at.clone()).unwrap();
         let held = Value::List(vec![Value::Str("ordered".into()), Value::Str("shipped".into())]);
         let unique = Value::Map(Map(vec![("field".into(), Value::Str("unit".into())), ("held_in".into(), held), ("within".into(), Value::Str("service".into()))]));
         s.set_part("types", Map(vec![("order".into(), Value::Map(Map(vec![
@@ -2157,12 +1897,12 @@ mod tests {
         s.commit().unwrap();
         let order = RecordType { fields: vec!["unit".into()], required: vec!["unit".into()], unique: vec![("unit".into(), "service".into())],
             held_in: HashMap::from([("unit".to_string(), vec!["ordered".to_string(), "shipped".to_string()])]), ..Default::default() };
-        (path, HashMap::from([("order".to_string(), order)]))
+        (at, HashMap::from([("order".to_string(), order)]))
     }
 
-    fn step(path: &std::path::Path, types: &HashMap<String, RecordType>, cmd: &str, to: &str) -> Result<(), String> {
+    fn step(at: &Store, types: &HashMap<String, RecordType>, cmd: &str, to: &str) -> Result<(), String> {
         let grant = Grant::from([("order".to_string(), "create"), ("order".to_string(), "update"), ("order".to_string(), "read")]);
-        let mut s = Scope::new(RecordStore::open(path.to_path_buf()).unwrap(), types.clone(), None, "ann", grant)?;
+        let mut s = Scope::new(RecordStore::open(at.clone()).unwrap(), types.clone(), None, "ann", grant)?;
         sc(&mut s, cmd)?;
         s.store.stamp("d::DBWF_STEP", "r1", "snap", |_| Some(to.to_string()));
         s.check()?;
@@ -2173,43 +1913,43 @@ mod tests {
 
     #[test]
     fn a_record_frees_its_unique_value_when_it_leaves_the_states_that_hold_it() {
-        let (path, types) = order_store("frees");
-        step(&path, &types, ORDER_ONE, "ordered").unwrap();
+        let (at, types) = order_store("frees");
+        step(&at, &types, ORDER_ONE, "ordered").unwrap();
         // a second record that takes a held value is refused, by the rules and by the state operation's question
-        assert!(step(&path, &types, ORDER_ONE, "ordered").unwrap_err().contains("share one `unit`"));
-        let asks = || Scope::new(RecordStore::open(path.clone()).unwrap(), types.clone(), None, "ann", Grant::from([("order".to_string(), "read")])).unwrap().taken("order", "unit", "7", None);
+        assert!(step(&at, &types, ORDER_ONE, "ordered").unwrap_err().contains("share one `unit`"));
+        let asks = || Scope::new(RecordStore::open(at.clone()).unwrap(), types.clone(), None, "ann", Grant::from([("order".to_string(), "read")])).unwrap().taken("order", "unit", "7", None);
         assert!(asks());
         // the first ends in a state that gives the value up: the record stays, and the value is free
-        step(&path, &types, r#"{"id":"1","op":"update","record":{},"type":"order"}"#, "cancelled").unwrap();
+        step(&at, &types, r#"{"id":"1","op":"update","record":{},"type":"order"}"#, "cancelled").unwrap();
         assert!(!asks());
-        step(&path, &types, ORDER_ONE, "ordered").unwrap();
-        let s = RecordStore::open(path.clone()).unwrap();
+        step(&at, &types, ORDER_ONE, "ordered").unwrap();
+        let s = RecordStore::open(at.clone()).unwrap();
         assert_eq!(s.states("order"), [("1".to_string(), "cancelled".to_string()), ("2".to_string(), "ordered".to_string())]);
         // a final state that holds the value keeps it
-        step(&path, &types, r#"{"id":"2","op":"update","record":{},"type":"order"}"#, "shipped").unwrap();
+        step(&at, &types, r#"{"id":"2","op":"update","record":{},"type":"order"}"#, "shipped").unwrap();
         assert!(asks());
-        assert!(step(&path, &types, ORDER_ONE, "ordered").is_err());
+        assert!(step(&at, &types, ORDER_ONE, "ordered").is_err());
     }
 
     #[test]
     fn a_record_that_takes_another_value_or_goes_frees_the_old_one() {
-        let (path, types) = order_store("changes");
-        step(&path, &types, ORDER_ONE, "ordered").unwrap();
-        step(&path, &types, r#"{"id":"1","op":"update","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
-        step(&path, &types, ORDER_ONE, "ordered").unwrap();
-        assert!(step(&path, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").is_err());
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let (at, types) = order_store("changes");
+        step(&at, &types, ORDER_ONE, "ordered").unwrap();
+        step(&at, &types, r#"{"id":"1","op":"update","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
+        step(&at, &types, ORDER_ONE, "ordered").unwrap();
+        assert!(step(&at, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").is_err());
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, r#"{"id":"1","op":"remove","type":"order"}"#);
         s.stamp("d::DBWF_GO", "r2", "snap", |_| None);
         s.commit().unwrap();
-        step(&path, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
+        step(&at, &types, r#"{"op":"create","record":{"unit":"8"},"type":"order"}"#, "ordered").unwrap();
     }
 
     #[test]
-    fn the_database_alone_refuses_two_live_records_and_allows_one_ended() {
-        let (path, _) = order_store("index");
+    fn the_store_alone_refuses_two_live_records_and_allows_one_ended() {
+        let (at, _) = order_store("index");
         let raw = |cmd: &str, to: &str| {
-            let mut s = RecordStore::open(path.clone()).unwrap();
+            let mut s = RecordStore::open(at.clone()).unwrap();
             call(&mut s, cmd);
             s.stamp("d::DBWF_RAW", "r1", "snap", |_| Some(to.to_string()));
             s.commit().map(|_| ())
@@ -2221,40 +1961,32 @@ mod tests {
     }
 
     #[test]
-    fn each_subdomain_keeps_its_records_in_its_own_database() {
-        let path = tmp("subdomains");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+    fn each_subdomain_keeps_its_records_in_its_own_place() {
+        let at = tmp("subdomains");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         let placed = |word: &str| Value::Map(Map(vec![("subdomain".into(), Value::Str(word.into()))]));
         s.set_part("types", Map(vec![("contact".into(), placed("people"))]));
         call(&mut s, ADD_ANN);
         s.commit().unwrap();
-        // the contact sits in the subdomain's database, and the domain's database keeps none of it
-        let people = rusqlite::Connection::open(path.with_file_name("people.db")).unwrap();
-        let held: i64 = people.query_row("SELECT COUNT(*) FROM objects WHERE type = 'contact'", [], |r| r.get(0)).unwrap();
-        assert!(held > 0);
-        let domain = rusqlite::Connection::open(path.with_file_name("domain.db")).unwrap();
-        let left: i64 = domain.query_row("SELECT COUNT(*) FROM objects WHERE type = 'contact'", [], |r| r.get(0)).unwrap();
-        assert_eq!(left, 0);
+        // the contact sits in the subdomain's place, and the domain's place keeps none of it
+        let holds = |place: &str| at.read(place).unwrap().0.at(&["records", "contact", "1"]).is_some();
+        assert_eq!((holds("people"), holds(DOMAIN)), (true, false));
         // read back whole, the store holds the contact
-        let mut reopened = RecordStore::open(path.clone()).unwrap();
+        let mut reopened = RecordStore::open(at.clone()).unwrap();
         assert!(call(&mut reopened, r#"{"id":"1","op":"read","type":"contact"}"#).starts_with(r#"{"outcome":"found""#));
     }
 
-    /// Each subdomain keeps its own trail and sequence, a run writes only its subdomain's database,
-    /// and two runs in different subdomains both commit, neither losing to the other.
+    /// Each subdomain keeps its own trail and sequence, a run writes only its subdomain's place, and
+    /// two runs in different subdomains both commit, neither losing to the other.
     #[test]
-    fn a_run_writes_only_its_subdomain_s_database() {
-        let path = tmp("places");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+    fn a_run_writes_only_its_subdomain_s_place() {
+        let at = tmp("places");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         let placed = |word: &str| Value::Map(Map(vec![("subdomain".into(), Value::Str(word.into()))]));
         s.set_part("types", Map(vec![("contact".into(), placed("people")), ("note".into(), placed("notes"))]));
         s.commit().unwrap();
-        let commits = |word: &str| -> i64 {
-            let db = path.with_file_name(format!("{word}.db"));
-            if !db.exists() { return 0; }
-            rusqlite::Connection::open(db).unwrap().query_row("SELECT COUNT(*) FROM commits", [], |r| r.get(0)).unwrap()
-        };
-        let (mut people, mut notes) = (RecordStore::open(path.clone()).unwrap(), RecordStore::open(path.clone()).unwrap());
+        let commits = |place: &str| match at.read(place).unwrap().0.get("sequence") { Some(Value::Int(n)) => *n, _ => 0 };
+        let (mut people, mut notes) = (RecordStore::open(at.clone()).unwrap(), RecordStore::open(at.clone()).unwrap());
         people.focus(Some("people"));
         notes.focus(Some("notes"));
         call(&mut people, ADD_ANN);
@@ -2264,48 +1996,51 @@ mod tests {
         assert!(people.commit_checked().unwrap());
         assert!(notes.commit_checked().unwrap(), "a commit in another subdomain moves nothing this run read");
         assert_eq!((commits("domain"), commits("people"), commits("notes")), (1, 1, 1));
-        let mut again = RecordStore::open(path.clone()).unwrap();
+        let mut again = RecordStore::open(at.clone()).unwrap();
         assert!(again.log().is_empty(), "the domain's own trail holds neither run's entry");
         again.focus(Some("people"));
         assert_eq!((again.log().len(), again.sequence()), (1, 1));
         again.focus(Some("notes"));
         assert_eq!((again.log().len(), again.sequence()), (1, 1));
-        // an earlier layout's database is refused
-        let notes_db = rusqlite::Connection::open(path.with_file_name("notes.db")).unwrap();
-        notes_db.execute_batch("PRAGMA user_version = 4").unwrap();
-        assert!(RecordStore::open(path).err().unwrap().contains("of layout 4"));
+        // a file of another layout is refused
+        match at.format {
+            Format::Json => rewrite(&at, "notes", "\"layout\": 1", "\"layout\": 0"),
+            Format::Sqlite => rusqlite::Connection::open(at.file("notes")).unwrap().execute_batch("PRAGMA user_version = 4").unwrap(),
+        }
+        assert!(RecordStore::open(at).err().unwrap().contains("layout"));
     }
 
     #[test]
     fn a_store_changed_outside_the_runtime_is_refused() {
-        let path = two_people("guard");
-        assert!(RecordStore::open(path.clone()).is_ok());
-        let db = rusqlite::Connection::open(path.with_file_name("domain.db")).unwrap();
-        db.execute("UPDATE objects SET value = replace(value, 'Carol', 'Mallory')", []).unwrap();
-        drop(db);
-        assert!(RecordStore::open(path.clone()).err().unwrap().contains("differs from its last commit"));
-        // a folder from before the subdomain databases holds no store the runtime trusts
-        std::fs::remove_file(path.with_file_name("domain.db")).unwrap();
-        std::fs::write(path.with_file_name("records.json"), b"{}").unwrap();
-        assert!(RecordStore::open(path.clone()).err().unwrap().contains("from before the subdomain databases"));
-        // nor does one whose domain database went while a subdomain's stayed
-        std::fs::remove_file(path.with_file_name("records.json")).unwrap();
-        std::fs::write(path.with_file_name("people.db"), b"").unwrap();
-        assert!(RecordStore::open(path).err().unwrap().contains("removed the domain's database"));
+        let at = two_people("guard");
+        assert!(RecordStore::open(at.clone()).is_ok());
+        match at.format {
+            Format::Json => rewrite(&at, DOMAIN, "Carol", "Mallory"),
+            Format::Sqlite => { rusqlite::Connection::open(at.file(DOMAIN)).unwrap().execute("UPDATE objects SET value = replace(value, 'Carol', 'Mallory')", []).unwrap(); }
+        }
+        assert!(RecordStore::open(at.clone()).err().unwrap().contains("differs from its last commit"));
+        // a folder from before the subdomain stores holds no store the runtime trusts
+        std::fs::remove_file(at.file(DOMAIN)).unwrap();
+        std::fs::write(at.folder.join("records.json"), b"{}").unwrap();
+        assert!(RecordStore::open(at.clone()).err().unwrap().contains("from before the subdomain stores"));
+        // nor does one whose domain file went while a subdomain's stayed
+        std::fs::remove_file(at.folder.join("records.json")).unwrap();
+        std::fs::write(at.file("people"), b"").unwrap();
+        assert!(RecordStore::open(at).err().unwrap().contains("removed the domain's file"));
     }
 
     /// A commit that replaces a place's `owed` first hands what the last commit there owes to the
     /// runtime, which publishes it when the chain lacks it (SF-19).
     #[test]
     fn a_commit_first_publishes_what_the_last_commit_owes() {
-        let path = tmp("owes");
+        let at = tmp("owes");
         let owing = |run: &str| Map(vec![(run.into(), Value::Map(Map::default()))]);
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let mut s = RecordStore::open(at.clone()).unwrap();
         s.set_part("owed", owing("r1"));
         s.commit().unwrap();
         let handed = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let seen = handed.clone();
-        let mut next = RecordStore::open(path.clone()).unwrap();
+        let mut next = RecordStore::open(at.clone()).unwrap();
         next.on_owed(std::rc::Rc::new(move |place: &str, owed: &Map| {
             seen.borrow_mut().push(format!("{place}:{}", owed.keys().collect::<Vec<_>>().join(",")));
             Ok(())
@@ -2319,34 +2054,33 @@ mod tests {
 
     #[test]
     fn a_commit_after_another_runs_commit_writes_nothing() {
-        let path = tmp("revision");
-        let (mut first, mut second) = (RecordStore::open(path.clone()).unwrap(), RecordStore::open(path.clone()).unwrap());
+        let at = tmp("revision");
+        let (mut first, mut second) = (RecordStore::open(at.clone()).unwrap(), RecordStore::open(at.clone()).unwrap());
         call(&mut first, ADD_ANN);
         call(&mut second, ADD_BOB);
         assert!(second.commit_checked().unwrap());
         // the first store opened before the second committed, so its commit loses
         assert!(!first.commit_checked().unwrap());
         assert_eq!(first.commit().unwrap_err(), LOST);
-        let held = RecordStore::open(path.clone()).unwrap();
+        let held = RecordStore::open(at.clone()).unwrap();
         assert_eq!(held.records_of("contact").0.len(), 1);
         // the lost commit let its lock go
-        let free = std::fs::File::open(lock_of(&path, DOMAIN)).unwrap();
+        let free = std::fs::File::open(at.lock(DOMAIN)).unwrap();
         assert!(free.try_lock().is_ok());
         drop(free);
         // a store opened after the commit commits on the new revision
-        let mut third = RecordStore::open(path.clone()).unwrap();
+        let mut third = RecordStore::open(at.clone()).unwrap();
         call(&mut third, ADD_ANN);
         assert!(third.commit_checked().unwrap());
     }
 
     #[test]
     fn a_held_lock_waits_and_then_refuses() {
-        let path = tmp("lock");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        // another holder of the domain database's lock, as another process would hold it
-        let holder = std::fs::File::create(lock_of(&path, DOMAIN)).unwrap();
+        let at = tmp("lock");
+        // another holder of the domain's lock, as another process would hold it
+        let holder = std::fs::File::create(at.lock(DOMAIN)).unwrap();
         holder.lock().unwrap();
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, ADD_ANN);
         assert!(s.commit().unwrap_err().contains("stays held"));
         // the lock goes with its holder, and the lock file stays behind for the next taker
@@ -2358,8 +2092,8 @@ mod tests {
 
     #[test]
     fn a_caller_reads_only_their_own_log_entries_newest_first() {
-        let path = two_people("own-log");
-        let mut s = scope(&path, "ann");
+        let at = two_people("own-log");
+        let mut s = scope(&at, "ann");
         for (account, operation) in [("1", "first"), ("2", "bob's"), ("1", "second")] {
             s.store.append_log(Value::Map(Map(vec![("account".into(), Value::Str(account.into())), ("operation".into(), Value::Str(operation.into()))])));
         }
@@ -2369,11 +2103,11 @@ mod tests {
 
     #[test]
     fn a_log_entry_commits_with_the_changes_and_a_discard_keeps_only_the_entry() {
-        let path = tmp("log");
-        let mut s = RecordStore::open(path.clone()).unwrap();
+        let at = tmp("log");
+        let mut s = RecordStore::open(at.clone()).unwrap();
         call(&mut s, ADD_ANN);
         s.commit().unwrap();
-        let mut run = RecordStore::open(path.clone()).unwrap();
+        let mut run = RecordStore::open(at.clone()).unwrap();
         call(&mut run, ADD_BOB);
         call(&mut run, r#"{"id":"1","op":"remove","type":"contact"}"#);
         let named: Vec<String> = run.changes().iter().map(|c| format!("{} {} {}", c.str_at(&["change"]).unwrap(), c.str_at(&["type"]).unwrap(), c.str_at(&["id"]).unwrap())).collect();
@@ -2382,7 +2116,7 @@ mod tests {
         assert!(run.changes().is_empty(), "a discard drops every change");
         run.append_log(Value::Map(Map(vec![("outcome".into(), Value::Str("refused".into()))])));
         run.commit().unwrap();
-        let again = RecordStore::open(path).unwrap();
+        let again = RecordStore::open(at).unwrap();
         assert!(again.get("contact", "1").is_some() && again.get("contact", "2").is_none(), "the discarded changes never landed");
         assert_eq!(again.data.get("log").map(|l| l.list().len()), Some(1), "the entry landed alone");
     }

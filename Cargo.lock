@@ -313,6 +313,7 @@ dependencies = [
 name = "pgc-ri2-runtime"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "pgc-ri2-conditions",
  "pgc-ri2-host",
  "pgc-ri2-mail",

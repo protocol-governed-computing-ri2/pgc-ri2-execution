@@ -50,7 +50,7 @@ fn go() -> Result<i32, String> {
     if let Some(k) = flags.keys().find(|k| !["caller", "signed-in", "role", "data", "evidence", "fuel", "request", "federation"].contains(&k.as_str())) {
         return Err(format!("--{k} is not a flag of run. {USAGE}"));
     }
-    let mut places = Places { data: flag("data")?.into(), ask: None };
+    let mut places = Places::of(&snap, &PathBuf::from(flag("data")?), None)?;
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     if let Some(m) = flags.get("federation") {
         places.ask = Some(federated(&PathBuf::from(m), &[&snap], &places.data, &PathBuf::from(flag("evidence")?), fuel)?);
@@ -92,7 +92,7 @@ fn print_run(ran: &Ran, record: &str) {
     for step in &ran.path {
         println!("  {} → {}{}", step.contract, step.outcome, step.module.as_ref().map(|m| format!(", component {}…, {} fuel", &m[..m.len().min(12)], step.fuel)).unwrap_or_default());
     }
-    // the public response, as the egress declares it, and nothing else (H5)
+    // the public response, as the workflow returns it, and nothing else (H5)
     for (k, v) in &ran.response.0 {
         println!("  {k}: {}", show(v));
     }
