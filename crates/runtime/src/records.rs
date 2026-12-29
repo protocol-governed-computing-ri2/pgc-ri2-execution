@@ -17,7 +17,8 @@
 //! A store runs focused on one subdomain: the [`Scope`] of a run focuses it on its workflow's
 //! subdomain, so the run's trail, bindings, listener part and `owed` go to that subdomain's file. A
 //! subdomain that keeps no record type has no file, and its runs keep their parts in the domain's,
-//! as an unfocused store does.
+//! as an unfocused store does. Every other subdomain has one from the activation that establishes its
+//! first record type, so the runtime refuses a store in which such a file is gone.
 //!
 //! People read the views beside the files, and may open any file; `tools/evidence/show_store.py`
 //! prints a whole store.
@@ -303,6 +304,13 @@ fn empty_place() -> Value {
     Value::Map(Map(BY_TYPE.iter().map(|k| (k.to_string(), Value::Map(Map::default()))).collect()))
 }
 
+/// What the runtime says of a place that the domain's file lists and that names no commit.
+fn lost_place(at: &Store, place: &str) -> String {
+    let (file, domain) = (at.file(place), at.file(DOMAIN));
+    let how = if file.exists() { "names no commit" } else { "is gone" };
+    format!("{} {how}, and {} lists it, so something outside the runtime removed what it held", file.display(), domain.display())
+}
+
 fn digest_of(v: &Value) -> Result<String, String> {
     Ok(digest(&canonical_value(v).map_err(|e| e.0)?))
 }
@@ -420,7 +428,10 @@ impl RecordStore {
         let mut left = vec![DOMAIN.to_string()];
         while let Some(place) = left.pop() {
             let (v, last) = if at.file(&place).exists() { at.read(&place)? } else { (empty_place(), None) };
-            // a file that no commit has filled yet holds what a new place holds
+            if last.is_none() && place != DOMAIN {
+                return Err(lost_place(&at, &place));
+            }
+            // a domain's file that no commit has filled yet holds what a new place holds
             let v = if last.is_some() { v } else { empty_place() };
             let held = if last.is_some() { digest_of(&v)? } else { "none".into() };
             if last.as_deref().unwrap_or("none") != held {
@@ -488,6 +499,10 @@ impl RecordStore {
             self.finish();
             return Ok((true, None));
         }
+        // a commit that lists a new place makes its file too, also while the place holds nothing. No run
+        // wrote to it, so its sequence stays at 0
+        let made: BTreeSet<String> = mine.keys().filter(|p| !self.on_disk.contains_key(*p) && !written.contains(*p)).cloned().collect();
+        written.extend(made.iter().cloned());
         let routes = routes(&self.data)?;
         let read = self.reads.borrow().places(&routes);
         // each place it writes takes its lock, and each subdomain it read from too, in one order, so
@@ -497,13 +512,16 @@ impl RecordStore {
         for place in written.iter().chain(read.iter().filter(|p| *p != DOMAIN)).collect::<BTreeSet<_>>() {
             locked.push(Lock::take(self.at.lock(place))?);
         }
-        let checked: Vec<String> = written.iter().cloned()
-            .chain(read.iter().filter(|p| !written.contains(*p) && self.at.file(p).exists()).cloned()).collect();
+        let checked: Vec<String> = written.iter().chain(read.difference(&written)).cloned().collect();
         let done = self.at.commit(&checked, &written, |files: &mut dyn Files| {
             let mut moved = BTreeMap::new();
             for place in &checked {
                 let last = files.last(place)?.unwrap_or_else(|| "none".into());
-                if last != self.on_disk.get(place).map(String::as_str).unwrap_or("none") {
+                let was = self.on_disk.get(place).map(String::as_str).unwrap_or("none");
+                if last == "none" && was != "none" {
+                    return Err(lost_place(&self.at, place));
+                }
+                if last != was {
                     moved.insert(place.clone(), (files.load(place)?, last));
                 }
             }
@@ -541,8 +559,10 @@ impl RecordStore {
             for place in &written {
                 // each commit advances its place's sequence, which run identities derive from (H10)
                 let mut v = map(&mine[place]);
-                let sequence = match v.get("sequence") { Some(Value::Int(n)) => *n, _ => 0 };
-                v.insert("sequence".into(), Value::Int(sequence + 1));
+                if !made.contains(place) {
+                    let sequence = match v.get("sequence") { Some(Value::Int(n)) => *n, _ => 0 };
+                    v.insert("sequence".into(), Value::Int(sequence + 1));
+                }
                 let v = Value::Map(sorted(v));
                 let before = moved.get(place).map(|(_, l)| l.clone()).or_else(|| self.on_disk.get(place).cloned()).unwrap_or_else(|| "none".into());
                 let d = digest_of(&v)?;

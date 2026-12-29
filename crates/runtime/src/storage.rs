@@ -21,6 +21,9 @@
 //! - **No two records share a value the rules keep unique,** whatever a run checked before.
 //! - **A domain's folder holds one format.** The runtime refuses a store in the other one, so a
 //!   changed answer never starts an empty store beside a full one.
+//! - **A place has a file from the commit that first lists it.** The domain's file lists every
+//!   subdomain's place. The runtime refuses a listed place whose file is gone, so it never goes on
+//!   without the records the file held.
 
 use crate::records::DOMAIN;
 use pgc_ri2_snapshot_format::{canonical_value, Map, Value};
@@ -92,9 +95,10 @@ impl Store {
         name.ends_with(self.format.ending())
     }
 
-    /// True when the domain has a store here.
+    /// True when the domain has a store here. It looks for the journal first: a commit removes that only
+    /// once the domain's file stands.
     pub fn exists(&self) -> bool {
-        self.file(DOMAIN).exists() || (self.format == Format::Json && json_files::journal(self).exists())
+        (self.format == Format::Json && json_files::journal(self).exists()) || self.file(DOMAIN).exists()
     }
 
     /// Refuse a folder that holds something else than one store of this format: a store of another
@@ -374,7 +378,9 @@ mod json_files {
         if let [(place, _)] = next {
             return replace(&at.file(place));
         }
-        let names = next.iter().map(|(place, text)| (place.clone(), Value::Str(digest(text.as_bytes())))).collect();
+        // the domain's file goes last, since it lists the others: whoever reads it finds each of them there
+        let (domain, others): (Vec<_>, Vec<_>) = next.iter().partition(|(place, _)| place == DOMAIN);
+        let names = others.into_iter().chain(domain).map(|(place, text)| (place.clone(), Value::Str(digest(text.as_bytes())))).collect();
         write_beside(&journal(at), &json::indented(&Value::Map(Map(names))))?;
         replace(&journal(at))?;
         // the commit holds from here on, so whatever stops the renames, the next opening finishes them
@@ -416,7 +422,7 @@ mod json_files {
 /// writes or reads, so one transaction writes them all, or none.
 mod sqlite {
     use super::{beside, held_alone, rules_of, Files, Store, AGAIN};
-    use crate::records::state_in;
+    use crate::records::{state_in, DOMAIN};
     use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
     use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
     use std::collections::{BTreeMap, BTreeSet};
@@ -515,8 +521,11 @@ mod sqlite {
     }
 
     pub fn commit<T>(at: &Store, places: &[String], written: &BTreeSet<String>, work: impl FnOnce(&mut dyn Files) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
-        for db in written.iter().map(|place| at.file(place)).filter(|db| !db.exists()) {
-            make(&db)?;
+        // the domain's file comes first: a subdomain's file without it reads as a store that lost it
+        let mut new: Vec<&String> = written.iter().filter(|place| !at.file(place).exists()).collect();
+        new.sort_by_key(|place| *place != DOMAIN);
+        for place in new {
+            make(&at.file(place))?;
         }
         let (mut conn, schemas) = connect_all(at, places)?;
         let first = at.file(&places[0]);
@@ -778,26 +787,88 @@ mod tests {
         assert!(RecordStore::open(at).err().unwrap().contains("holds what no commit recorded"));
     }
 
+    /// The commit that first lists a place makes its file, so a listed place without one lost it. The runtime
+    /// refuses the store, and never gives the identifiers of the records it held again.
+    #[test]
+    fn a_removed_file_is_no_new_place() {
+        for format in Format::EVERY {
+            let at = begun("removed", format);
+            let gone = |asked: Result<(), String>| {
+                let refused = asked.unwrap_err();
+                assert!(refused.contains("removed what it held") && refused.contains("people"), "{}: {refused}", format.word());
+            };
+            let opens = || RecordStore::open(at.clone()).map(|_| ());
+            // from the first commit on, before any run writes to it
+            let whole = std::fs::read(at.file("people")).unwrap();
+            std::fs::remove_file(at.file("people")).unwrap();
+            gone(opens());
+            std::fs::write(at.file("people"), whole).unwrap();
+            add(&at, "Ann");
+            // also for the runs that opened the store before the file went, whether they write there or read
+            let (mut writes, mut reads) = (RecordStore::open(at.clone()).unwrap(), RecordStore::open(at.clone()).unwrap());
+            writes.call(br#"{"op":"create","record":{"name":"Bob"},"type":"contact"}"#).unwrap();
+            reads.call(br#"{"id":"1","op":"read","type":"contact"}"#).unwrap();
+            reads.call(br#"{"op":"create","record":{"about":"Ann"},"type":"note"}"#).unwrap();
+            let notes = std::fs::read(at.file("notes")).unwrap();
+            std::fs::remove_file(at.file("people")).unwrap();
+            gone(opens());
+            assert!(reads.commit().unwrap_err().contains("people"), "{}", format.word());
+            assert!(std::fs::read(at.file("notes")).unwrap() == notes, "the refused run writes nothing");
+            gone(writes.commit());
+            gone(opens());
+            std::fs::remove_dir_all(&at.folder).unwrap();
+        }
+    }
+
+    /// A later release may add a subdomain: activating it makes the new place's file, and leaves the
+    /// others as they were.
+    #[test]
+    fn a_new_place_gets_its_file_with_the_commit_that_lists_it() {
+        for format in Format::EVERY {
+            let at = begun("added", format);
+            add(&at, "Ann");
+            let before: Vec<_> = PLACES.iter().map(|p| at.read(p).unwrap()).collect();
+            let mut s = RecordStore::open(at.clone()).unwrap();
+            let mut types = s.part("types");
+            types.insert("bill".into(), Value::Map(Map(vec![("subdomain".into(), Value::Str("bills".into()))])));
+            s.set_part("types", types);
+            s.commit().unwrap();
+            assert_eq!(PLACES.iter().map(|p| at.read(p).unwrap()).collect::<Vec<_>>(), before);
+            // a new place holds nothing, and no run has written to it
+            let (holds, last) = at.read("bills").unwrap();
+            assert!(last.is_some() && holds.get("sequence").is_none(), "{holds:?}");
+            let mut s = RecordStore::open(at.clone()).unwrap();
+            s.call(br#"{"op":"create","record":{"of":"Ann"},"type":"bill"}"#).unwrap();
+            s.commit().unwrap();
+            assert_eq!(at.read("bills").unwrap().0.get("sequence"), Some(&Value::Int(1)));
+            std::fs::remove_dir_all(&at.folder).unwrap();
+        }
+    }
+
     /// Many programs may open a store at the moment another one makes it: each finds no store, or the
     /// whole of it, and none calls it broken.
     #[test]
     fn a_store_may_be_opened_while_another_program_makes_it() {
         for format in Format::EVERY {
             let at = begun("made", format);
-            for _ in 0..150 {
-                at.clear();
-                let made = std::sync::atomic::AtomicBool::new(false);
-                std::thread::scope(|threads| {
-                    for _ in 0..6 {
-                        threads.spawn(|| while !made.load(std::sync::atomic::Ordering::Relaxed) {
-                            RecordStore::open(at.clone()).unwrap();
-                        });
-                    }
-                    // the last thread makes the store, and the others stop once it stands, also when it fails
-                    let done = std::panic::catch_unwind(|| RecordStore::begin(&at, br#"{"next":{},"records":{},"types":{"contact":{"subdomain":"people"}}}"#));
-                    made.store(true, std::sync::atomic::Ordering::Relaxed);
-                    done.unwrap().unwrap();
-                });
+            // some open the store, and many more look at its folder alone, which falls between two steps of the
+            // maker far more often
+            for (rounds, readers, folder_alone) in [(150, 6, false), (100, 24, true)] {
+                for _ in 0..rounds {
+                    at.clear();
+                    let made = std::sync::atomic::AtomicBool::new(false);
+                    std::thread::scope(|threads| {
+                        for _ in 0..readers {
+                            threads.spawn(|| while !made.load(std::sync::atomic::Ordering::Relaxed) {
+                                if folder_alone { at.check_folder().unwrap() } else { RecordStore::open(at.clone()).map(|_| ()).unwrap() }
+                            });
+                        }
+                        // the last thread makes the store, and the others stop once it stands, also when it fails
+                        let done = std::panic::catch_unwind(|| RecordStore::begin(&at, br#"{"next":{},"records":{},"types":{"bill":{"subdomain":"bills"},"contact":{"subdomain":"people"}}}"#));
+                        made.store(true, std::sync::atomic::Ordering::Relaxed);
+                        done.unwrap().unwrap();
+                    });
+                }
             }
             let _ = std::fs::remove_dir_all(&at.folder);
         }

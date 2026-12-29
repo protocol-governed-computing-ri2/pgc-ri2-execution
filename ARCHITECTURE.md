@@ -122,6 +122,12 @@ declare, so a changed answer never starts an empty store beside a full one.
 new file is written beside its place and then renamed. An empty file is therefore a broken one, and the
 runtime refuses it.
 
+**Every subdomain has a file from its activation on.** `activate` makes the file of each subdomain the
+domain's file lists, also while it holds nothing. A listed file that is gone was therefore removed. The
+runtime refuses that store and names the file, so no run goes on without the records or gives their
+identifiers again. Put the last copy of the file back, or start the data folder again. The runtime does not
+notice an older copy, because each file names only its own last commit.
+
 **Both formats survive a process that stops,** the failure this platform declares (B-8). A power cut
 leaves each file whole, as some commit left it, and the last commits before it may be missing.
 
