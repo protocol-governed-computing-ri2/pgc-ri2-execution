@@ -2493,15 +2493,19 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
         effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None };
     // an input found by a field holds the identity of the one record whose field holds the value
-    // given; a value no record holds stays as given, so the run finds nothing (I2, D141). The record
-    // keeps the value as sent: the digests and the captured inputs above read it before this
+    // given, in the form the record type keeps that field in (H2); a value no record holds stays as given,
+    // so the run finds nothing (I2, D141). The record keeps the value as sent: the digests and the
+    // captured inputs above read it before this
     for name in &declared {
         if let (Some(of), Some(by)) = (intent.str_at(&["declaration", "intent", "inputs", name, "of"]), intent.str_at(&["declaration", "intent", "inputs", name, "by"])) {
             let given = request.get(name).and_then(Value::as_str).unwrap_or("").to_string();
             if !given.is_empty() {
                 let (object, _) = snap.record_type(of)?;
                 let store = records::RecordStore::open(places_at.store(&ns))?;
-                let found = store.records_of(&object).0.into_iter().find(|(_, r)| r.str_at(&[by]) == Some(given.as_str())).map(|(id, _)| id);
+                let normalizes = snap.artifacts.get(of).and_then(|a| a.at(&["declaration", "fields"])).map(Value::list).unwrap_or(&[]).iter()
+                    .any(|f| f.str_at(&["name"]) == Some(by) && f.str_at(&["normalize"]) == Some("lower_case_trimmed"));
+                let wanted = if normalizes { given.trim().to_lowercase() } else { given };
+                let found = store.records_of(&object).0.into_iter().find(|(_, r)| r.str_at(&[by]) == Some(wanted.as_str())).map(|(id, _)| id);
                 if let Some(id) = found {
                     request.insert(name.clone(), s(&id));
                 }
