@@ -131,8 +131,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The workflow outcomes each outcome of `contract` leads to.
-fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
+/// The workflow outcomes each outcome of the step that calls `component` leads to.
+fn leads_to(steps: &[Value], component: &str) -> Vec<(String, Vec<String>)> {
     fn ends(steps: &[Value], next: &Value, depth: usize, out: &mut Vec<String>) {
         if let Some(end) = next.str_at(&["end"]) {
             if !out.iter().any(|e| e == end) {
@@ -145,7 +145,7 @@ fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
             }
         }
     }
-    let Some(step) = step_of(steps, contract) else { return Vec::new() };
+    let Some(step) = step_of(steps, component) else { return Vec::new() };
     step.get("on").map(Value::list).unwrap_or(&[]).iter().flat_map(|on| {
         let mut out = Vec::new();
         ends(steps, on.get("next").unwrap_or(&Value::List(vec![])), 0, &mut out);
@@ -158,8 +158,8 @@ fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
     }).collect()
 }
 
-fn step_of<'a>(steps: &'a [Value], contract: &str) -> Option<&'a Value> {
-    steps.iter().find(|s| s.str_at(&["contract"]) == Some(contract))
+fn step_of<'a>(steps: &'a [Value], component: &str) -> Option<&'a Value> {
+    steps.iter().find(|s| s.str_at(&["contract"]) == Some(component))
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -313,12 +313,11 @@ fn check() -> Result<bool, String> {
     };
     let (_, workflow) = artifact(&a.snapshot, &a.workflow)?;
     let declaration = artifact_value.get("declaration").ok_or("the component declares nothing")?;
-    let realizes = declaration.str_at(&["realizes"]).ok_or("the component realizes no contract")?;
-    let outcomes = declaration.get("outcomes").map(Value::list).unwrap_or(&[]);
-    let steps = workflow.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]);
-    let leads = leads_to(steps, realizes);
+    let outcomes = declaration.at(&["CC", "outcomes"]).map(Value::list).unwrap_or(&[]);
+    let steps = workflow.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[]);
+    let leads = leads_to(steps, &a.component);
     if leads.is_empty() {
-        return Err(format!("{} has no step for {realizes}", a.workflow));
+        return Err(format!("{} has no step for {}", a.workflow, a.component));
     }
 
     let host = Host::default();
@@ -354,7 +353,7 @@ fn check() -> Result<bool, String> {
     let mut found = Found::default();
     // a component imports only the doors its declaration uses, each under the import that door serves
     let mut allowed: Vec<String> = Vec::new();
-    for door in declaration.get("uses").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+    for door in declaration.at(&["BH", "uses"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
         let (_, d) = artifact(&a.snapshot, door)?;
         allowed.push(format!("pgc.{}", d.str_at(&["declaration", "serves"]).ok_or_else(|| format!("{door} serves no import"))?));
     }
@@ -382,12 +381,12 @@ fn check() -> Result<bool, String> {
         }
     }
 
-    let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
+    let deterministic = declaration.str_at(&["BH", "determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
     let (ran, of) = if side_effect && serves == "keyed_hash" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         keyed_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
-    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some(MAIL_SERVER) {
+    } else if side_effect && declaration.str_at(&["BH", "effect", "reaches"]) == Some(MAIL_SERVER) {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
     } else if side_effect {

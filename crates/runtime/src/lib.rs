@@ -597,7 +597,7 @@ impl Snapshot {
     /// every state it carries. An event that carries nothing announces only when the run ends in the
     /// outcome of its own name, the workflow's success (D53, D64).
     fn announced(&self, workflow: &str, outcome: &str, changed: &[Value]) -> Vec<Value> {
-        let Some(event) = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "announces"])) else { return Vec::new() };
+        let Some(event) = self.artifacts.get(workflow).and_then(|w| w.at(&["declaration", "EV"])) else { return Vec::new() };
         let name = event.str_at(&["event"]).unwrap_or("");
         let carries = event.get("carries").and_then(Value::as_map).map(|m| m.0.as_slice()).unwrap_or(&[]);
         if carries.is_empty() && name != outcome {
@@ -610,13 +610,13 @@ impl Snapshot {
                 None => return Vec::new(),
             }
         }
-        vec![map(vec![("carries", Value::List(carried)), ("event", s(&format!("{workflow}#event/{name}")))])]
+        vec![map(vec![("carries", Value::List(carried)), ("event", s(&format!("{workflow}#EV/{name}")))])]
     }
 
-    /// What an event declares, by its address: `<workflow>#event/<name>`.
+    /// What an event declares, by its address: `<workflow>#EV/<name>`.
     pub(crate) fn event(&self, address: &str) -> Option<&Value> {
-        let (workflow, name) = address.split_once("#event/")?;
-        self.artifacts.get(workflow)?.at(&["declaration", "announces"]).filter(|e| e.str_at(&["event"]) == Some(name))
+        let (workflow, name) = address.split_once("#EV/")?;
+        self.artifacts.get(workflow)?.at(&["declaration", "EV"]).filter(|e| e.str_at(&["event"]) == Some(name))
     }
 
     /// The address of an identity the plan names.
@@ -752,7 +752,7 @@ impl Snapshot {
                         }
                     }
                     (None, Some(Value::Int(component))) => {
-                        optional(*component, &sat)?;
+                        identity(*component, &sat)?;
                         optional(num(handler, "binding", &sat)?, &sat)?;
                         let module = handler.str_at(&["module"]).ok_or_else(|| format!("{sat} names no component, and no empty text for none"))?;
                         if !module.is_empty() && !is_digest(module) {
@@ -814,29 +814,29 @@ impl Snapshot {
             if !served.contains(&workflow) {
                 return Err(format!("an operation names workflow {workflow}, which the plan does not hold"));
             }
-            // the grants of an operation are its own workflow's start paths, or none before the binding seals
+            // the grants of an operation are its own workflow's, or none before the binding seals
             let auth = num(&o, "security", at)?;
             if auth != 0 {
                 let a = self.artifact(auth)?;
                 if auth != workflow {
                     return Err(format!("an operation takes its grants from {}, which is not its workflow", self.name(auth)?));
                 }
-                if a.str_at(&["declaration", "refuses_with"]).is_none_or(str::is_empty) || a.at(&["declaration", "starts"]).map(Value::list).unwrap_or(&[]).is_empty() {
+                if a.str_at(&["declaration", "refuses_with"]).is_none_or(str::is_empty) || a.at(&["declaration", "TI"]).map(Value::list).unwrap_or(&[]).is_empty() {
                     return Err(format!("{} holds no start path, or says nothing to a caller it refuses", self.name(auth)?));
                 }
-                let command = command_path(a);
-                if command.is_some_and(|c| list(c, "actors").is_empty() || list(c, "needs").is_empty()) {
-                    return Err(format!("{} holds a command path that names no actor, or no fact it needs about its caller", self.name(auth)?));
+                let grant = command_grant(a);
+                if grant.is_some_and(|g| list(g, "actors").is_empty() || list(g, "needs").is_empty()) {
+                    return Err(format!("{} grants a command to no actor, or needs no fact about its caller", self.name(auth)?));
                 }
-                let on = command.map(|c| list(c, "on_record")).unwrap_or(&[]);
-                if let Some(account) = command.and_then(|c| c.get("account")) {
+                let on = grant.map(|g| list(g, "on_record")).unwrap_or(&[]);
+                if let Some(account) = grant.and_then(|g| g.get("account")) {
                     self.record_type(account.str_at(&["record_type"]).ok_or("an account names no record type")?)?;
                     if !matches!(account.str_at(&["if_none"]), Some("refuse" | "admit")) || account.str_at(&["field"]).is_none() {
                         return Err(format!("{} names an account with no field, or no if_none of refuse or admit", self.name(auth)?));
                     }
                 }
                 if !on.is_empty() {
-                    if command.and_then(|c| c.get("account")).is_none() {
+                    if grant.and_then(|g| g.get("account")).is_none() {
                         return Err(format!("{} checks records, and names no account", self.name(auth)?));
                     }
                     for r in on {
@@ -861,7 +861,7 @@ impl Snapshot {
         for o in list(&self.plan, "operations") {
             let (Ok(operation), Some(w)) = (self.name(int(o.get("operation"))), self.workflows().iter().find(|w| int(w.get("workflow")) == int(o.get("workflow")))) else { continue };
             let wf_decl = self.artifact(int(w.get("workflow"))).ok();
-            let entries = wf_decl.and_then(command_path).map(|c| list(c, "normalization")).unwrap_or(&[]);
+            let entries = wf_decl.and_then(|a| of_path(a, "TI", COMMAND)).and_then(|p| p.get("command")).map(|c| list(c, "normalization")).unwrap_or(&[]);
             let inputs: Vec<(String, String)> = list(w, "inputs").iter().filter_map(|i| self.name(int(Some(i))).ok()).map(|name| {
                 let hint = entries.iter().find(|n| n.str_at(&["input"]) == Some(name)).and_then(|n| n.str_at(&["from"])).unwrap_or("").to_string();
                 (name.to_string(), hint)
@@ -872,11 +872,11 @@ impl Snapshot {
             inputs.sort_by_key(|(name, _)| order.iter().position(|o| o == name).unwrap_or(usize::MAX));
             let actors = list(o, "actors").iter().filter_map(|a| self.artifact(int(Some(a))).ok())
                 .filter_map(|a| a.str_at(&["declaration", "declared_as"]).map(String::from)).collect();
-            let account = self.artifact(int(o.get("security"))).is_ok_and(|a| command_path(a).and_then(|c| c.get("account")).is_some());
+            let account = self.artifact(int(o.get("security"))).is_ok_and(|a| command_grant(a).and_then(|g| g.get("account")).is_some());
             let reads_only = self.name(int(w.get("workflow"))).and_then(|wf| self.grant(wf)).is_ok_and(|g| g.iter().all(|(_, c)| *c == "read"));
             let asks = list(w, "steps").iter().find_map(|s| self.artifact(int(s.at(&["handler", "component"]))).ok()
-                .and_then(|c| c.str_at(&["declaration", "effect", "asks"]).map(String::from)));
-            let outcomes = wf_decl.and_then(|a| a.at(&["declaration", "outcomes"])).map(Value::list).unwrap_or(&[])
+                .and_then(|c| c.str_at(&["declaration", "BH", "effect", "asks"]).map(String::from)));
+            let outcomes = wf_decl.and_then(|a| a.at(&["declaration", "TE"])).map(Value::list).unwrap_or(&[])
                 .iter().filter_map(|o| o.str_at(&["outcome"]).map(String::from)).collect();
             let namespace = self.name(int(w.get("workflow"))).ok().and_then(|wf| wf.split_once("::")).map(|(n, _)| n.to_string()).unwrap_or_default();
             let fields = inputs.iter().map(|(name, hint): &(String, String)| {
@@ -917,7 +917,7 @@ impl Snapshot {
         Some((d.str_at(&["kind"])?.to_string(), d.str_at(&["declared_as"]).unwrap_or(word).to_string()))
     }
 
-    /// The actors a command path admits, each by its kind and its name.
+    /// The actors a grant admits, each by its kind and its name.
     fn commanders(&self, grant: &Value) -> Vec<(String, String)> {
         list(grant, "actors").iter().filter_map(|a| a.as_str().and_then(|a| self.actor_kind(a))).collect()
     }
@@ -984,13 +984,13 @@ impl Snapshot {
             .find_map(|a| a.str_at(&["declaration", "signs_in_through"]).map(String::from))
     }
 
-    /// True when the command path of the operation published as `public` admits this caller, who
+    /// True when the command grant of the operation published as `public` admits this caller, who
     /// holds the role they name. A page offers a person only these operations. The runtime still
     /// judges every request.
     pub fn admits(&self, public: &str, caller: &Caller) -> bool {
         let Some(op) = self.words.get(public) else { return false };
         let Some(entry) = list(&self.plan, "operations").iter().find(|o| int(o.get("operation")) == *op) else { return false };
-        let Some(grant) = self.artifact(int(entry.get("security"))).ok().and_then(command_path) else { return false };
+        let Some(grant) = self.artifact(int(entry.get("security"))).ok().and_then(command_grant) else { return false };
         unproved(grant, caller).is_empty() && self.acting(&self.commanders(grant), caller).is_some()
     }
 
@@ -1121,7 +1121,7 @@ fn debug_line(snap: &Snapshot, state: &Path, line: &str) -> Result<(), String> {
 /// The outside system a side effect reaches, as its `effect` names it.
 fn reaches(snap: &Snapshot, component: i64) -> Result<String, String> {
     let c = snap.artifact(component)?;
-    c.str_at(&["declaration", "effect", "reaches"]).map(String::from)
+    c.str_at(&["declaration", "BH", "effect", "reaches"]).map(String::from)
         .ok_or_else(|| format!("{} declares no outside system its effect reaches", snap.name(component).unwrap_or("its component")))
 }
 
@@ -1712,7 +1712,7 @@ pub fn reference(data: &Path, ns: &str, member: &str, record: &str) -> Result<St
 /// the caller's trail: the relay carries everything else.
 fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: &str, data: &Path) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
-    let declared = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "requests"])).map(Value::list).unwrap_or(&[]);
+    let declared = snap.artifacts.get(&ran.workflow).and_then(|w| w.at(&["declaration", "RQ"])).map(Value::list).unwrap_or(&[]);
     for r in declared.iter().filter(|r| r.str_at(&["on"]) == Some(ran.outcome.as_str())) {
         let contract = r.str_at(&["contract"]).ok_or_else(|| format!("{} makes a request that names no contract", ran.workflow))?;
         let provider = contract.split("::").next().unwrap_or("");
@@ -1764,7 +1764,7 @@ fn scope_at(snap: &Snapshot, decl: Option<&Value>, at: Store, workflow: &str, ca
     store.secret = secret;
     // the run reads and writes its own subdomain's trail, bindings, listener part and `owed`
     store.focus(workflow_word(snap, workflow).as_deref());
-    let account = match decl.and_then(command_path).and_then(|c| c.get("account")) {
+    let account = match decl.and_then(command_grant).and_then(|g| g.get("account")) {
         Some(a) => {
             let (object, _) = snap.record_type(a.str_at(&["record_type"]).ok_or("the account names no record type")?)?;
             Some((object, a.str_at(&["field"]).ok_or("the account names no field")?.to_string()))
@@ -1780,7 +1780,7 @@ fn owns_every_record(snap: &Snapshot, decl: &Value, scope: &records::Scope, requ
     if scope.account_id.is_none() {
         return Ok(false);
     }
-    for r in command_path(decl).map(|c| list(c, "on_record")).unwrap_or(&[]) {
+    for r in command_grant(decl).map(|g| list(g, "on_record")).unwrap_or(&[]) {
         let input = r.str_at(&["input"]).ok_or("an on_record entry names no input")?;
         let (object, _) = snap.record_type(r.str_at(&["record_type"]).ok_or("an on_record entry names no record type")?)?;
         let Some(id) = request.get(input).and_then(Value::as_str) else { return Ok(false) };
@@ -1808,11 +1808,16 @@ fn keeps_request_log(snap: &Snapshot, ns: &str) -> Result<bool, String> {
 /// The name of the start path a command takes (T1).
 const COMMAND: &str = "command";
 
-/// The command path of a workflow: the one start path that holds `command` (T1). It names the people
-/// and roles it admits, the facts it needs about them, how each entry a caller sends becomes an input,
-/// and any account and record check (U2). A workflow no person or role commands has none.
-pub(crate) fn command_path(workflow: &Value) -> Option<&Value> {
-    workflow.at(&["declaration", "starts"]).map(Value::list).unwrap_or(&[]).iter().find_map(|p| p.get("command"))
+/// What a workflow's fragment `code` holds under one start path's name: the path itself in `TI`, or its
+/// grant in `GS`.
+pub(crate) fn of_path<'a>(workflow: &'a Value, code: &str, path: &str) -> Option<&'a Value> {
+    workflow.at(&["declaration", code]).map(Value::list).unwrap_or(&[]).iter().find(|p| p.str_at(&["path"]) == Some(path))
+}
+
+/// The grant of a workflow's command path (T1). It names the people and roles it admits, the facts it
+/// needs about them, and any account and record check (U2). A workflow no person or role commands has none.
+pub(crate) fn command_grant(workflow: &Value) -> Option<&Value> {
+    of_path(workflow, "GS", COMMAND)
 }
 
 /// What a workflow says to a caller its grants refuse (B-5).
@@ -1820,7 +1825,7 @@ pub(crate) fn refusal(workflow: &Value) -> String {
     workflow.str_at(&["declaration", "refuses_with"]).unwrap_or("").to_string()
 }
 
-/// The facts a command path needs that the platform has not proved about the caller (G4).
+/// The facts a command grant needs that the platform has not proved about the caller (G4).
 fn unproved<'a>(grant: &'a Value, caller: &Caller) -> Vec<&'a str> {
     list(grant, "needs").iter().filter_map(Value::as_str).filter(|f| !caller.proved.contains(f)).collect()
 }
@@ -1997,10 +2002,10 @@ pub fn fits_declared(value: &Value, declared: &Value) -> bool {
     }
 }
 
-/// How a component's answer breaks its contract: an outcome the contract does not name, an output it
+/// How a component's answer breaks its contract, `CC`: an outcome the contract does not name, an output it
 /// does not declare for that outcome, one that is missing, or one of another type (EX-17).
-fn breaks_contract(contract: Option<&Value>, outcome: &str, outputs: &Map) -> Option<String> {
-    let outcomes = contract?.at(&["declaration", "outcomes"])?.list();
+fn breaks_contract(component: Option<&Value>, outcome: &str, outputs: &Map) -> Option<String> {
+    let outcomes = component?.at(&["declaration", "CC", "outcomes"])?.list();
     let Some(declared) = outcomes.iter().find(|o| o.str_at(&["outcome"]) == Some(outcome)) else {
         return Some(format!("the outcome {outcome}, which its contract does not name"));
     };
@@ -2453,7 +2458,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let class_of = |outcome: &str| snap.words.get(outcome).and_then(|o| list(workflow, "classes").iter().find(|c| int(c.get("outcome")) == *o))
         .and_then(|c| snap.name(int(c.get("class"))).ok()).unwrap_or("").to_string();
     let wf_name = snap.name(wf_addr)?.to_string();
-    // the start path that brings the run in. Evidence names each check by its fragment: a path's grant
+    // the start path that brings the run in. Evidence names each check by its address: the path's grant
     // or the path itself (`PPKD_ATOMIC_WORKFLOW`)
     let came_by = cause.map_or(COMMAND, |c| c.name.as_str());
 
@@ -2559,7 +2564,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 ran.replay_of = bound.str_at(&["run"]).map(String::from);
                 ran.response = bound.get("response").and_then(Value::as_map).cloned().unwrap_or_default();
             } else {
-                let rule = format!("{wf_name}#start/{came_by}{REQUEST_IDENTITY}");
+                let rule = format!("{wf_name}#TI/{came_by}{REQUEST_IDENTITY}");
                 ran.rules.push((rule.clone(), false));
                 ran.outcome = "refused".into();
                 ran.result_class = class_of("refused");
@@ -2586,10 +2591,10 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         }
     }
     if let Some(decl) = decl {
-        let grant = command_path(decl);
+        let grant = command_grant(decl);
         // what the platform must have proved about the caller (G4)
         if let Some(grant) = grant {
-            let rule = format!("{wf_name}#grant/{COMMAND}/needs");
+            let rule = format!("{wf_name}#GS/{COMMAND}/needs");
             if !unproved(grant, caller).is_empty() {
                 return Ok(refused(ran, class_of("refused"), rule, refusal(decl)));
             }
@@ -2597,7 +2602,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         }
         // the actor the caller acts as. A `role` needs a holding in the domain's store (`3g` §5).
         // A workflow with no command path takes no command, whoever sends it (U2)
-        let rule = format!("{wf_name}#grant/{COMMAND}/role");
+        let rule = format!("{wf_name}#GS/{COMMAND}/role");
         let actors = grant.map(|g| snap.commanders(g)).unwrap_or_default();
         let Some((kind, actor)) = snap.acting(&actors, caller) else { return Ok(refused(ran, class_of("refused"), rule, refusal(decl))) };
         if kind == "role" {
@@ -2633,7 +2638,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     // the entries: each declared yes or no entry holds yes or no, before any rule runs (H1)
     if let Some(bad) = declared.iter().find(|n| intent.str_at(&["declaration", "intent", "inputs", n.as_str(), "holds"]) == Some("yes_no")
         && !matches!(request.get(n.as_str()), Some(Value::Bool(_)))) {
-        let rule = format!("{wf_name}#start/{came_by}/normalization");
+        let rule = format!("{wf_name}#TI/{came_by}/normalization");
         ran.rules.push((rule.clone(), false));
         ran.outcome = "refused".into();
         ran.result_class = class_of("refused");
@@ -2643,7 +2648,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     }
     // the entries: the request carries only what the intent declares
     if let Some(extra) = request.0.iter().map(|(k, _)| k).find(|k| !declared.contains(k)) {
-        let rule = format!("{wf_name}#start/{came_by}/normalization");
+        let rule = format!("{wf_name}#TI/{came_by}/normalization");
         ran.rules.push((rule.clone(), false));
         ran.outcome = "refused".into();
         ran.result_class = class_of("refused");
@@ -2655,8 +2660,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     // the caller's account, found by the caller's name, never by the request; then every record the
     // request names belongs to that account (G3)
     let mut scope: Option<Rc<RefCell<records::Scope>>> = slot.borrow().clone();
-    if let Some((decl, account)) = decl.and_then(|d| command_path(d).and_then(|c| c.get("account")).map(|a| (d, a))) {
-        let rule = format!("{wf_name}#grant/{COMMAND}/account");
+    if let Some((decl, account)) = decl.and_then(|d| command_grant(d).and_then(|g| g.get("account")).map(|a| (d, a))) {
+        let rule = format!("{wf_name}#GS/{COMMAND}/account");
         let opened_rc = match slot.borrow().clone() {
             Some(rc) => rc,
             None => match open_scope(snap, Some(decl), places_at, &ran.workflow, caller) {
@@ -2669,8 +2674,8 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             return Ok(refused(ran, class_of("refused"), rule, refusal(decl)));
         }
         ran.rules.push((rule, true));
-        if command_path(decl).and_then(|c| c.get("on_record")).is_some() {
-            let rule = format!("{wf_name}#grant/{COMMAND}/on_record");
+        if command_grant(decl).and_then(|g| g.get("on_record")).is_some() {
+            let rule = format!("{wf_name}#GS/{COMMAND}/on_record");
             match owns_every_record(snap, decl, &opened, &request) {
                 Ok(true) => ran.rules.push((rule, true)),
                 Ok(false) => return Ok(refused(ran, class_of("refused"), rule, refusal(decl))),
@@ -2779,7 +2784,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                 Ok(StateDone::Gave(outcome, outputs)) => (outcome, outputs),
                 Ok(StateDone::Guarded) => {
                     // the guard refuses as the grant does, with the workflow's own words (B-5)
-                    let rule = format!("{}#guard/{}", ran.workflow, record.step);
+                    let rule = format!("{}#GD/{}", ran.workflow, record.step);
                     ran.rules.push((rule.clone(), false));
                     ran.refused_by = Some(rule);
                     ran.says = Some(refusal(intent));
@@ -2789,9 +2794,6 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             }
         } else {
             let component_addr = int(handler.get("component"));
-            if component_addr == 0 {
-                return Ok(stop(ran, Some(record), format!("no component realizes {contract_name}")));
-            }
             let component = snap.name(component_addr)?.to_string();
             ran.closure.insert(component.clone());
             let binding = int(handler.get("binding"));
@@ -2877,7 +2879,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
                     };
                     let (outcome, outputs) = (reply.str_at(&["outcome"]).unwrap_or("").to_string(), reply.get("outputs").and_then(Value::as_map).cloned().unwrap_or_default());
                     // the platform holds the answer to the contract before the snapshot's routes take it (EX-17)
-                    if let Some(why) = breaks_contract(snap.artifacts.get(&contract_name), &outcome, &outputs) {
+                    if let Some(why) = breaks_contract(snap.artifacts.get(&component), &outcome, &outputs) {
                         return Ok(stop(ran, Some(record), format!("{component} gave {why}")));
                     }
                     (outcome, outputs)
@@ -2920,7 +2922,7 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
             }
             // the workflow gives the sentence a person sees for this outcome, when it declares one (P-3)
             if ran.says.is_none() {
-                let class = intent.at(&["declaration", "outcomes"]).map(Value::list).unwrap_or(&[]).iter()
+                let class = intent.at(&["declaration", "TE"]).map(Value::list).unwrap_or(&[]).iter()
                     .find(|c| c.str_at(&["outcome"]) == Some(ran.outcome.as_str())).cloned();
                 ran.says = class.as_ref().and_then(|c| c.str_at(&["says"])).map(String::from);
                 // the words the sentence gains when its condition holds over the request (B-6 `adds`)
@@ -3205,8 +3207,8 @@ mod tests {
                 ("envelope".into(), Value::Map(Map(vec![("kind".into(), Value::Str("subdomain".into()))]))),
             ])));
         }
-        // each person a command path names is an actor of the snapshot
-        let people: Vec<String> = artifacts.values().filter_map(command_path).flat_map(|c| list(c, "actors")).filter_map(Value::as_str)
+        // each person a command grant names is an actor of the snapshot
+        let people: Vec<String> = artifacts.values().filter_map(command_grant).flat_map(|g| list(g, "actors")).filter_map(Value::as_str)
             .filter(|a| a.ends_with("::DBAC_PERSON")).map(String::from).collect();
         for a in people {
             artifacts.entry(a).or_insert_with(|| actor("person", "person"));
@@ -3231,9 +3233,9 @@ mod tests {
         Caller::signed_in(name, None)
     }
 
-    /// What a command path of `ns` holds for its people, beside `more`.
-    fn for_people(ns: &str, more: Vec<(&str, Value)>) -> Value {
-        map([("actors", Value::List(vec![s(&format!("{ns}::DBAC_PERSON"))])), ("needs", Value::List(vec![s(CONTROLS_THE_ADDRESS)]))].into_iter().chain(more).collect())
+    /// What the command grant of `ns` holds for its people, beside `more`.
+    fn for_people<'a>(ns: &str, more: Vec<(&'a str, Value)>) -> Vec<(&'a str, Value)> {
+        [("actors", Value::List(vec![s(&format!("{ns}::DBAC_PERSON"))])), ("needs", Value::List(vec![s(CONTROLS_THE_ADDRESS)]))].into_iter().chain(more).collect()
     }
     use crate::listener::{list_of, next_delivery, settle, takes, time_event, Listener};
 
@@ -3277,7 +3279,7 @@ mod tests {
     }
 
     fn snap(plan: Value) -> Snapshot {
-        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (5, "d::DBCC_B"), (DONE, "done"), (GO, "go"), (OP, "op"), (SA, "a"), (SB, "b")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCT_A"), (5, "d::DBCT_B"), (DONE, "done"), (GO, "go"), (OP, "op"), (SA, "a"), (SB, "b")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let artifacts = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -3286,7 +3288,7 @@ mod tests {
 
     fn step(contract: i64, on: Vec<Value>) -> Value {
         map(vec![("step", Value::Int(addr(contract))), ("contract", Value::Int(contract)), ("inputs", Value::List(vec![])), ("on", Value::List(on)),
-            ("handler", map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s("")), ("base", Value::Int(0)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]))])
+            ("handler", map(vec![("component", Value::Int(contract)), ("binding", Value::Int(0)), ("module", s("")), ("base", Value::Int(0)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]))])
     }
 
     fn end(outcome: i64, word: i64) -> Value {
@@ -3343,7 +3345,7 @@ mod tests {
         if let Value::Map(m) = &mut s {
             for (k, v) in m.0.iter_mut() {
                 if k == "handler" {
-                    *v = map(vec![("component", Value::Int(0)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("base", Value::Int(1)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]);
+                    *v = map(vec![("component", Value::Int(STEP_A)), ("binding", Value::Int(0)), ("module", s_("not a digest")), ("base", Value::Int(1)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]);
                 }
             }
         }
@@ -3372,11 +3374,11 @@ mod tests {
     /// A snapshot whose one operation `op` admits every caller and runs one step with this handler,
     /// which routes only the outcome `go`.
     fn one_step(handler: Value) -> Snapshot {
-        hand_built(&[(1, "d::DBWF_W"), (4, "d::DBCC_A"), (5, "d::DBCT_A")], &["a", "done", "go", "op"],
+        hand_built(&[(1, "d::DBWF_W"), (5, "d::DBCT_A")], &["a", "done", "go", "op"],
             vec![("d::DBWF_W", commanded("d", vec![], vec![]))],
             |w| {
                 let op = operation(w("op"), 1);
-                let step = map(vec![("step", w("a")), ("contract", Value::Int(4)), ("inputs", Value::List(vec![])),
+                let step = map(vec![("step", w("a")), ("contract", Value::Int(5)), ("inputs", Value::List(vec![])),
                     ("on", Value::List(vec![map(vec![("outcome", w("go")), ("end", w("done"))])])), ("handler", handler.clone())]);
                 let wf = map(vec![("workflow", Value::Int(1)), ("inputs", Value::List(vec![])), ("first", w("a")), ("steps", Value::List(vec![step])), ("classes", Value::List(vec![]))]);
                 map(vec![("debug_log", Value::Int(0)), ("operations", Value::List(vec![op])), ("workflows", Value::List(vec![wf]))])
@@ -3449,8 +3451,8 @@ mod tests {
         let mut snap = one_step(map(vec![("component", Value::Int(5)), ("binding", Value::Int(0)), ("module", s(&digest(b"planted"))),
             ("base", Value::Int(100_000)), ("per_record", Value::Int(0)), ("per_byte", Value::Int(0))]));
         let number = map(vec![("holds", s("number")), ("required", Value::Bool(true))]);
-        snap.artifacts.insert("d::DBCC_A".into(), artifact("component_contract", vec![("outcomes", Value::List(vec![
-            map(vec![("outcome", s("go")), ("outputs", map(vec![("n", number)]))])]))]));
+        snap.artifacts.insert("d::DBCT_A".into(), artifact("transform", vec![("CC", map(vec![("outcomes", Value::List(vec![
+            map(vec![("outcome", s("go")), ("outputs", map(vec![("n", number)]))])]))]))]));
         let answer = |reply: &str| {
             let places = here(&state);
             let host = Host::default();
@@ -3557,7 +3559,7 @@ mod tests {
     }
 
     fn guarded(state: &Path) -> (Snapshot, Places) {
-        let rows = [(1, "d::DBWF_W"), (3, "d::DBCC_A"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
+        let rows = [(1, "d::DBWF_W"), (3, "d::DBCT_A"), (DONE, "done"), (GO, "go"), (OP, "op"), (CONTACT, "contact"), (SA, "a")];
         let names: HashMap<i64, String> = rows.iter().map(|(a, n)| (*a, n.to_string())).collect();
         let words = rows.iter().filter(|(a, _)| *a >= WORDS).map(|(a, n)| (n.to_string(), *a)).collect();
         let mut artifacts: HashMap<String, Value> = rows.iter().filter(|(a, _)| *a < WORDS).map(|(_, n)| (n.to_string(), map(vec![("declaration", map(vec![]))]))).collect();
@@ -3568,7 +3570,7 @@ mod tests {
         };
         artifacts.insert("d::DPRT_ACCOUNT".into(), ot("account", None));
         artifacts.insert("d::DPRT_CONTACT".into(), ot("contact", Some("account")));
-        artifacts.insert("d::DBWF_W".into(), started(vec![path("command", "command", for_people("d", vec![
+        artifacts.insert("d::DBWF_W".into(), started(vec![path("command", "command", map(vec![]), for_people("d", vec![
             ("account", map(vec![("record_type", s("d::DPRT_ACCOUNT")), ("field", s("sign_in_name")), ("if_none", s("refuse"))])),
             ("on_record", Value::List(vec![map(vec![("input", s("contact")), ("record_type", s("d::DPRT_CONTACT"))])])),
         ]))], vec![]));
@@ -3696,17 +3698,19 @@ mod tests {
 
     /// A workflow of `ns` that every person who signed in may command, with the start paths given beside
     /// the command path, and the fields of `more`.
-    fn commanded(ns: &str, paths: Vec<Value>, more: Vec<(&str, Value)>) -> Value {
-        started([path("command", "command", for_people(ns, vec![]))].into_iter().chain(paths).collect(), more)
+    fn commanded(ns: &str, paths: Vec<(Value, Value)>, more: Vec<(&str, Value)>) -> Value {
+        started([path("command", "command", map(vec![]), for_people(ns, vec![]))].into_iter().chain(paths).collect(), more)
     }
 
-    /// A workflow of exactly these start paths, with the fields of `more`.
-    fn started(paths: Vec<Value>, more: Vec<(&str, Value)>) -> Value {
-        artifact("atomic_workflow", [("refuses_with", s("Not authorized.")), ("starts", Value::List(paths))].into_iter().chain(more).collect())
+    /// A workflow of exactly these start paths, each beside its grant, with the fields of `more`.
+    fn started(paths: Vec<(Value, Value)>, more: Vec<(&str, Value)>) -> Value {
+        let (starts, grants) = paths.into_iter().unzip();
+        artifact("atomic_workflow", [("refuses_with", s("Not authorized.")), ("TI", Value::List(starts)), ("GS", Value::List(grants))].into_iter().chain(more).collect())
     }
 
-    fn path(name: &str, trigger: &str, what: Value) -> Value {
-        map(vec![("path", s(name)), (trigger, what)])
+    /// The start path `name` with its trigger, and the grant of that name.
+    fn path(name: &str, trigger: &str, what: Value, grant: Vec<(&str, Value)>) -> (Value, Value) {
+        (map(vec![("path", s(name)), (trigger, what)]), map([("path", s(name))].into_iter().chain(grant).collect()))
     }
 
     /// The plan's entry for the operation `name`, which the workflow at address `wf` serves.
@@ -3716,7 +3720,7 @@ mod tests {
 
     /// A workflow that announces the event `changed`, about a `thing`, with the fields of `more`.
     fn announces_changed(more: Vec<(&str, Value)>) -> Value {
-        map(vec![("declaration", map(vec![("announces", map([("event", s("changed")), ("subject", s("thing"))].into_iter().chain(more).collect()))]))])
+        map(vec![("declaration", map(vec![("EV", map([("event", s("changed")), ("subject", s("thing"))].into_iter().chain(more).collect()))]))])
     }
 
     fn state_handler(w: &dyn Fn(&str) -> Value, verb: &str, rt: i64) -> Value {
@@ -3747,11 +3751,11 @@ mod tests {
             ("c::DPRT_ITEM", artifact("record_type", vec![("object", s("item")), ("fields", Value::List(vec![field("text")]))])),
             ("c::DBWF_ASK", commanded("c", vec![], vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("to", s("waiting"))])]))])),
-                ("requests", Value::List(vec![map(vec![("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
+                ("RQ", Value::List(vec![map(vec![("request", s("ping")), ("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
                     ("takes", Value::List(vec![map(vec![("field", s("reference")), ("from", s("reference"))]), map(vec![("field", s("text")), ("from", s("text"))])]))])]))])),
             ("c::DBWF_SETTLE", commanded("c", vec![path("reply_ping_pinged", "reply", map(vec![
                 ("contract", s("p::DBSC_PING")), ("outcome", s("pinged")),
-                ("inputs", Value::List(vec![map(vec![("input", s("item")), ("from", s("about"))])])), ("when", map(vec![("in", Value::List(vec![s("waiting")]))]))]))],
+                ("inputs", Value::List(vec![map(vec![("input", s("item")), ("from", s("about"))])])), ("when", map(vec![("in", Value::List(vec![s("waiting")]))]))]), vec![])],
                 vec![("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPRT_ITEM"))]))])), ("key", s("item")),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
             ("c::DPCN_C", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
@@ -3774,8 +3778,8 @@ mod tests {
             (9, "p::DBSC_PING"), (10, "platform::PPLS_LISTENER")], &words, vec![
             ("p::DBAC_C", actor("member", "c")),
             ("p::DPRT_PONG", artifact("record_type", vec![("object", s("pong")), ("fields", Value::List(vec![field("reference"), field("text")]))])),
-            ("p::DBWF_PING", started(vec![path("request_ping", "service", map(vec![("contract", s("p::DBSC_PING")), ("from", s("p::DBAC_C")),
-                ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]))],
+            ("p::DBWF_PING", started(vec![path("request_ping", "service", map(vec![("contract", s("p::DBSC_PING")),
+                ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]), vec![("from", s("p::DBAC_C"))])],
                 vec![("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("p::DPRT_PONG")), ("to", s("kept"))])]))]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
@@ -3965,7 +3969,7 @@ mod tests {
         let takes = |field: &str, from: &str| map(vec![("field", s(field)), ("from", s(from))]);
         let snap = hand_built(&[(1, "c::DBWF_ASK")], &[], vec![("c::DBWF_ASK", artifact("atomic_workflow", vec![
             ("intent", map(vec![("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("c::DPRT_CONTACT"))])), ("note", map(vec![("holds", s("text"))]))]))])),
-            ("requests", Value::List(vec![map(vec![("about", s("forget_request")), ("contract", s("p::DBSC_FORGET")), ("on", s("asked")),
+            ("RQ", Value::List(vec![map(vec![("request", s("forget")), ("about", s("forget_request")), ("contract", s("p::DBSC_FORGET")), ("on", s("asked")),
                 ("takes", Value::List(vec![takes("note", "note"), takes("reference", "contact")]))])]))]))], |_| map(vec![]));
         let mut ran = ran_that(false);
         (ran.workflow, ran.outcome) = ("c::DBWF_ASK".into(), "asked".into());
@@ -4045,14 +4049,14 @@ mod tests {
     }
 
     fn refused_by(r: &Ran, rule: &str) -> bool {
-        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBWF_W#grant/command/{rule}").as_str()) && r.path.is_empty()
+        r.outcome == "refused" && r.refused_by.as_deref() == Some(format!("d::DBWF_W#GS/command/{rule}").as_str()) && r.path.is_empty()
             && r.says.as_deref() == Some("Not authorized.")
     }
 
     #[test]
     fn the_owner_reaches_their_own_record() {
         let r = ask(&two_accounts("own"), "ann", "1");
-        assert!(r.rules.contains(&("d::DBWF_W#grant/command/on_record".to_string(), true)));
+        assert!(r.rules.contains(&("d::DBWF_W#GS/command/on_record".to_string(), true)));
         assert!(r.refused_by.is_none(), "the run goes on to its first step");
     }
 
@@ -4098,7 +4102,7 @@ mod tests {
             ("d::DPAU_D", artifact("domain_authority", vec![("owner", s("owner"))])),
             ("d::DPCN_D", artifact("domain_constitution", vec![("separations", Value::List(separations))])),
             ("d::DPRT_USER", artifact("record_type", vec![("object", s("user")), ("fields", Value::List(vec![named]))])),
-            ("d::DBWF_CLOSE", started(vec![path("command", "command", map(vec![("actors", Value::List(vec![s("d::DBAC_KEEPER")])), ("needs", Value::List(vec![s(CONTROLS_THE_ADDRESS)]))]))],
+            ("d::DBWF_CLOSE", started(vec![path("command", "command", map(vec![]), vec![("actors", Value::List(vec![s("d::DBAC_KEEPER")])), ("needs", Value::List(vec![s(CONTROLS_THE_ADDRESS)]))])],
                 vec![("intent", map(vec![("operation", s("close")), ("key", s("user")), ("reads", Value::List(vec![s("d::DPRT_USER")])),
                 ("inputs", map(vec![("user", map(vec![("holds", s("reference")), ("of", s("d::DPRT_USER"))]))]))]))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
@@ -4256,7 +4260,7 @@ mod tests {
     // the listener: a parked event holds the later events about its own record, the others flow on,
     // and the operator's release delivers the parked event and then the held ones, in order
     fn event_about(id: &str, record: &str) -> Value {
-        map(vec![("event_id", s(id)), ("event", s("d::DBWF_CHANGE#event/changed")),
+        map(vec![("event_id", s(id)), ("event", s("d::DBWF_CHANGE#EV/changed")),
             ("carries", Value::List(vec![map(vec![("record", s(record)), ("state", s("thing"))])]))])
     }
 
@@ -4273,7 +4277,7 @@ mod tests {
     fn each_trail_has_its_own_cursor_in_the_listening_subdomain() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBWF_CHANGE".into(), announces_changed(vec![]));
-        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: Some("people".into()), public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#event/changed"))]), deadline: false, kind: "event" }];
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: Some("people".into()), public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#EV/changed"))]), deadline: false, kind: "event" }];
         let entry = |id: &str, r: &str| map(vec![("announced", Value::List(vec![event_about(id, r)]))]);
         let trails = vec![(records::DOMAIN.to_string(), vec![entry("relayed", "1")]), ("people".to_string(), vec![entry("e1", "2"), entry("e2", "3")])];
         let at = here(&std::env::temp_dir()).store(&format!("pgc-ri2-sources-{}", std::process::id()));
@@ -4328,7 +4332,7 @@ mod tests {
     fn each_attempt_at_a_delivery_leaves_its_own_record() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBWF_CHANGE".into(), announces_changed(vec![]));
-        let on = |workflow: &str| Listener { workflow: workflow.into(), word: None, public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#event/changed"))]), deadline: false, kind: "event" };
+        let on = |workflow: &str| Listener { workflow: workflow.into(), word: None, public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#EV/changed"))]), deadline: false, kind: "event" };
         let ls = vec![on("d::DBWF_ACT"), on("d::DBWF_TELL")];
         let trails = vec![(records::DOMAIN.to_string(), vec![map(vec![("announced", Value::List(vec![event_about("e1", "1")]))])])];
         let at = here(&std::env::temp_dir()).store(&format!("pgc-ri2-attempts-{}", std::process::id()));
@@ -4351,7 +4355,7 @@ mod tests {
     fn a_parked_event_holds_only_its_own_record() {
         let mut snap = snap(map(vec![]));
         snap.artifacts.insert("d::DBWF_CHANGE".into(), announces_changed(vec![]));
-        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#event/changed"))]), deadline: false, kind: "event" }];
+        let ls = vec![Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), name: "changed".into(), path: map(vec![("event", s("d::DBWF_CHANGE#EV/changed"))]), deadline: false, kind: "event" }];
         let log: Vec<Value> = [("e1", "1"), ("e2", "1"), ("e3", "2")].iter()
             .map(|(id, r)| map(vec![("announced", Value::List(vec![event_about(id, r)]))])).collect();
         let at = here(&std::env::temp_dir()).store(&format!("pgc-ri2-listener-{}", std::process::id()));
@@ -4434,7 +4438,7 @@ mod tests {
     fn a_join_takes_its_event_only_in_a_listed_state() {
         let snap = snap_with_thing();
         let join = |states: &[&str]| Listener { workflow: "d::DBWF_ACT".into(), word: None, public: "d.act".into(), name: "changed".into(), deadline: false, kind: "event",
-            path: map(vec![("event", s("d::DBWF_CHANGE#event/changed")), ("when", map(vec![("carried", s("thing")),
+            path: map(vec![("event", s("d::DBWF_CHANGE#EV/changed")), ("when", map(vec![("carried", s("thing")),
                 ("in", Value::List(states.iter().map(|x| s(x)).collect()))]))]) };
         let (path, mut store) = store_with("join", "paid", "2026-12-11T09:00:00.000Z");
         let log = vec![map(vec![("announced", Value::List(vec![event_about("e1", "1")]))])];
@@ -4500,8 +4504,8 @@ mod tests {
             ("p::DPRT_CONTACT", artifact("record_type", vec![("object", s("contact")), ("fields", Value::List(vec![field("address")]))])),
             ("p::DBWF_ADD", commanded("p", vec![], vec![("intent", map(vec![("inputs", map(vec![("address", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("p::DPRT_CONTACT")), ("to", s("kept"))])]))]))])),
-            ("p::DBWF_RESOLVE", started(vec![path("request_address", "service", map(vec![("contract", s("p::DBSC_ADDRESS")), ("from", s("p::DBAC_C")),
-                ("inputs", Value::List(vec![map(vec![("input", s("contact")), ("field", s("reference"))])]))]))],
+            ("p::DBWF_RESOLVE", started(vec![path("request_address", "service", map(vec![("contract", s("p::DBSC_ADDRESS")),
+                ("inputs", Value::List(vec![map(vec![("input", s("contact")), ("field", s("reference"))])]))]), vec![("from", s("p::DBAC_C"))])],
                 vec![("returns", Value::List(vec![map(vec![("output", s("address"))])])), ("intent", map(vec![("operation", s("resolve")),
                 ("inputs", map(vec![("contact", map(vec![("holds", s("reference")), ("of", s("p::DPRT_CONTACT"))]))])), ("key", s("contact")), ("reads", Value::List(vec![s("p::DPRT_CONTACT")]))]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
@@ -4585,11 +4589,11 @@ mod tests {
         // a check starts the operation as a member does, through the path that admits it
         let as_member = |who: &str| start_as_member(&provider, &host, &alone, &evidence, "resolve", who, "request_address", &Map(vec![("contact".into(), s(&contact))]), 1_000_000, &HashMap::new()).unwrap().0;
         assert_eq!(as_member("c").outcome, "found_it");
-        assert_eq!(as_member("x").refused_by.as_deref(), Some("p::DBWF_RESOLVE#grant/request_address"));
+        assert_eq!(as_member("x").refused_by.as_deref(), Some("p::DBWF_RESOLVE#GS/request_address"));
         // nobody commands an operation whose workflow holds no command path (U2), its own member included
         for caller in [by("carol"), by("c"), Caller::declared("c", None)] {
             let r = run(&provider, &host, &alone, "resolve", &caller, &Map(vec![("contact".into(), s(&contact))]), 1_000_000, &HashMap::new()).unwrap();
-            assert_eq!((r.refused_by.as_deref(), r.says.as_deref()), (Some("p::DBWF_RESOLVE#grant/command/role"), Some("Not authorized.")), "{caller:?}");
+            assert_eq!((r.refused_by.as_deref(), r.says.as_deref()), (Some("p::DBWF_RESOLVE#GS/command/role"), Some("Not authorized.")), "{caller:?}");
             assert!(r.path.is_empty() && !provider.admits("resolve", &caller));
         }
         let _ = std::fs::remove_dir_all(&data);

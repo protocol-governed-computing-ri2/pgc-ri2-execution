@@ -295,7 +295,7 @@ only the doors its declaration names. A transform gets none.
 | `pgc.observe_external` | Asks an outside system one question, and changes nothing |
 | `pgc.keyed_hash` | Hashes named values with the domain's secret. No component ever holds the secret |
 
-The condition evaluator is a fourth door. It realizes every check, and no component imports it.
+The condition evaluator is a fourth door. It realizes every check step, and no component imports it.
 
 **An outside change can end uncertain.** The runtime reconciles each note that has no receipt at the next
 start: it looks for the sent message, or reads the mark. When nobody can confirm the change, the run ends
@@ -423,7 +423,7 @@ nodes unchanged: the platform raises the number and places the partitions.
 | Partition key | The event declaration's `subject` |
 | Partition count, retry bound and parking | The platform's delivery declaration |
 | Cursors | The runtime's listener |
-| Authority to act | The start path of the receiver's workflow |
+| Authority to act | The grant of the receiver's workflow |
 | Queues, brokers and threads | The runtime |
 
 ## 7. Evidence

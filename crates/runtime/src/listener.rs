@@ -27,7 +27,7 @@
 //!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
 //!   entry of its own. A member event path takes it like any event, and grants the run itself.
 
-use crate::{canonical_value, command_path, holds, int, list, map, records, refusal, s, said, serve_with, Asker, Caller, Host, Places, Ran, Snapshot};
+use crate::{canonical_value, command_grant, holds, int, list, map, of_path, records, refusal, s, said, serve_with, Asker, Caller, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
 use pgc_ri2_host::Component;
 use pgc_ri2_snapshot_format::{digest, Map, Value};
@@ -83,20 +83,20 @@ pub(crate) fn carried(event: &Value) -> Value {
     }).collect()))
 }
 
-/// The grant that admits a run an event starts: the start path of `workflow` the event reached. A path
-/// for a request admits one member, and refuses a request from any other (U2). A path with a condition
+/// The grant that admits a run an event starts: the one beside the start path the event reached. The grant
+/// of a request admits one member, and refuses a request from any other (U2). A grant with a condition
 /// holds the event to the condition its constitution states. The decision joins the run's rules as
-/// `<workflow>#grant/<path>`. An error is why the run stops: no such path, or a workflow that finds the
+/// `<workflow>#GS/<path>`. An error is why the run stops: no such grant, or a workflow that finds the
 /// caller's account, since a run an event starts acts for no caller.
 pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, workflow: &Value, class_of: &dyn Fn(&str) -> String) -> Result<(), String> {
-    if command_path(workflow).and_then(|p| p.get("account")).is_some() {
+    if command_grant(workflow).and_then(|g| g.get("account")).is_some() {
         return Err(format!("{} finds the caller's account, and a run an event starts acts for no caller", ran.workflow));
     }
-    let grant = workflow.at(&["declaration", "starts"]).map(Value::list).unwrap_or(&[]).iter().find(|p| p.str_at(&["path"]) == Some(c.name.as_str()))
+    let grant = of_path(workflow, "GS", &c.name)
         .ok_or_else(|| format!("{} grants no run on {}", ran.workflow, c.name))?;
-    let rule = format!("{}#grant/{}", ran.workflow, c.name);
-    // a request starts the run only for the member its path names: an actor of kind `member` (U2)
-    if let Some(member) = grant.str_at(&["service", "from"]) {
+    let rule = format!("{}#GS/{}", ran.workflow, c.name);
+    // a request starts the run only for the member its grant names: an actor of kind `member` (U2)
+    if let Some(member) = grant.str_at(&["from"]) {
         if snap.actor_kind(member).map(|(_, name)| name).as_deref() != c.event.str_at(&["from"]) {
             ran.says = Some(refusal(workflow));
             ran.rules.push((rule.clone(), false));
@@ -222,7 +222,7 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
     workflows.sort();
     let mut out = Vec::new();
     for wf in workflows {
-        let paths: Vec<(String, Value, &'static str)> = snap.artifacts[wf].at(&["declaration", "starts"]).map(Value::list).unwrap_or(&[]).iter()
+        let paths: Vec<(String, Value, &'static str)> = snap.artifacts[wf].at(&["declaration", "TI"]).map(Value::list).unwrap_or(&[]).iter()
             .filter_map(|p| ["event", "deadline", "service", "reply"].into_iter()
                 .find_map(|kind| p.get(kind).map(|e| (p.str_at(&["path"]).unwrap_or("").to_string(), e.clone(), kind)))).collect();
         if paths.is_empty() {
