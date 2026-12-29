@@ -25,7 +25,7 @@
 use crate::records::DOMAIN;
 use pgc_ri2_snapshot_format::{canonical_value, Map, Value};
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// A format a platform declares for its stores.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,11 +107,13 @@ impl Store {
                 return Err(format!("{folder} holds a store in the format {}, and the platform declares {}: {AGAIN}", other.word(), self.format.word()));
             }
         }
+        let own = self.file(DOMAIN);
+        let names: Vec<String> = std::fs::read_dir(&self.folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
+        // the look for the store comes after the list of the folder: another program may make the store
+        // at this moment, and its files then belong to the store
         if self.exists() {
             return Ok(());
         }
-        let own = self.file(DOMAIN);
-        let names: Vec<String> = std::fs::read_dir(&self.folder).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).collect();
         if names.iter().any(|n| n == "records.json" || n == "records.db") {
             return Err(format!("{folder} holds a store from before the subdomain stores, and no {}: {AGAIN}", own.display()));
         }
@@ -130,7 +132,8 @@ impl Store {
         self.check_folder()
     }
 
-    /// What `place` holds, and the digest its last commit recorded, or none when no commit wrote it.
+    /// What `place` holds, and the digest its last commit recorded. A place whose file is there before its
+    /// first commit holds nothing, and names no digest.
     pub(crate) fn read(&self, place: &str) -> Result<(Value, Option<String>), String> {
         match self.format {
             Format::Json => json_files::read(self, place),
@@ -214,6 +217,13 @@ fn held_alone(record: &Value, rules: &Value, state: Option<&str>) -> Result<Vec<
     Ok(out)
 }
 
+/// Where a file's next content waits until a rename puts it in place.
+fn beside(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".next");
+    name.into()
+}
+
 /// The rules a record type's records keep unique, from the store's `types`.
 fn rules_of(types: &Value, kind: &str) -> Value {
     types.at(&[kind, "indexes"]).cloned().unwrap_or(Value::Map(Map::default()))
@@ -231,7 +241,7 @@ fn rules_of(types: &Value, kind: &str) -> Value {
 /// one subdomain shares it, from its checks to its rename. A commit to the domain's own place or to
 /// several places takes it alone, and so does a program that finishes a journal.
 mod json_files {
-    use super::{held_alone, rules_of, Files, Store, AGAIN};
+    use super::{beside, held_alone, rules_of, Files, Store, AGAIN};
     use crate::json;
     use crate::records::{locked, state_in, Lock, DOMAIN};
     use pgc_ri2_snapshot_format::{canonical_value, digest, from_canonical, Map, Value};
@@ -250,12 +260,6 @@ mod json_files {
 
     pub fn journal(at: &Store) -> PathBuf {
         at.folder.join(format!("{DOMAIN}.commit"))
-    }
-
-    fn beside(file: &Path) -> PathBuf {
-        let mut name = file.as_os_str().to_owned();
-        name.push(".next");
-        name.into()
     }
 
     fn at_file<T>(file: &Path, done: std::io::Result<T>) -> Result<T, String> {
@@ -411,10 +415,10 @@ mod json_files {
 /// part, and `commits`. A commit opens the first database it writes and attaches each other one it
 /// writes or reads, so one transaction writes them all, or none.
 mod sqlite {
-    use super::{held_alone, rules_of, Files, Store, AGAIN};
+    use super::{beside, held_alone, rules_of, Files, Store, AGAIN};
     use crate::records::state_in;
     use pgc_ri2_snapshot_format::{canonical_value, from_canonical, Map, Value};
-    use rusqlite::{params, Connection, OptionalExtension, Transaction};
+    use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
 
@@ -441,9 +445,10 @@ mod sqlite {
         format!("{}: {e}", db.display())
     }
 
-    /// Open a database, waiting a bounded time for another connection's lock. Opening writes nothing.
+    /// Open a database that is there, waiting a bounded time for another connection's lock. Opening writes
+    /// nothing, and makes no file.
     fn connect(db: &Path) -> Result<Connection, String> {
-        let conn = Connection::open(db).map_err(|e| err(db, e))?;
+        let conn = Connection::open_with_flags(db, OpenFlags::default() & !OpenFlags::SQLITE_OPEN_CREATE).map_err(|e| err(db, e))?;
         conn.busy_timeout(std::time::Duration::from_secs(10)).map_err(|e| err(db, e))?;
         Ok(conn)
     }
@@ -461,11 +466,21 @@ mod sqlite {
         Ok((conn, schemas))
     }
 
-    /// The layout of a database: an error for one an earlier runtime wrote. A database no commit has
-    /// written yet passes when `fresh` allows it.
-    fn layout(conn: &Connection, s: &str, db: &Path, fresh: bool) -> Result<(), String> {
+    /// Make a place's database, with its tables and no commit yet: beside, then renamed. SQLite makes a file
+    /// before anything fills it, so a program that opened the store at that moment would find an empty one.
+    fn make(db: &Path) -> Result<(), String> {
+        let next = beside(db);
+        let _ = std::fs::remove_file(&next); // what a process that stopped here left
+        let conn = Connection::open(&next).map_err(|e| err(db, e))?;
+        conn.execute_batch(&format!("BEGIN; {} COMMIT;", TABLES.replace("{s}", "main"))).map_err(|e| err(db, e))?;
+        conn.close().map_err(|(_, e)| err(db, e))?;
+        std::fs::rename(&next, db).map_err(|e| format!("{}: {e}", db.display()))
+    }
+
+    /// The layout of a database: an error for one an earlier runtime wrote, and for an empty file.
+    fn layout(conn: &Connection, s: &str, db: &Path) -> Result<(), String> {
         let v: i64 = conn.query_row(&format!("PRAGMA {s}.user_version"), [], |r| r.get(0)).map_err(|e| err(db, e))?;
-        if v == LAYOUT || (v == 0 && fresh) {
+        if v == LAYOUT {
             return Ok(());
         }
         Err(format!("{} holds a store from an earlier runtime, of layout {v}: {AGAIN}", db.display()))
@@ -500,15 +515,14 @@ mod sqlite {
     }
 
     pub fn commit<T>(at: &Store, places: &[String], written: &BTreeSet<String>, work: impl FnOnce(&mut dyn Files) -> Result<Option<T>, String>) -> Result<Option<T>, String> {
+        for db in written.iter().map(|place| at.file(place)).filter(|db| !db.exists()) {
+            make(&db)?;
+        }
         let (mut conn, schemas) = connect_all(at, places)?;
         let first = at.file(&places[0]);
         let tx = conn.transaction().map_err(|e| err(&first, e))?;
         for place in places {
-            let (s, db) = (&schemas[place], at.file(place));
-            layout(&tx, s, &db, written.contains(place))?;
-            if written.contains(place) {
-                tx.execute_batch(&TABLES.replace("{s}", s)).map_err(|e| err(&db, e))?;
-            }
+            layout(&tx, &schemas[place], &at.file(place))?;
         }
         let mut databases = Databases { at, tx, schemas };
         let Some(done) = work(&mut databases)? else { return Ok(None) };
@@ -576,11 +590,14 @@ mod sqlite {
     pub fn read(at: &Store, place: &str) -> Result<(Value, Option<String>), String> {
         let db = &at.file(place);
         let mut conn = connect(db)?;
-        layout(&conn, "main", db, false)?;
+        layout(&conn, "main", db)?;
         let tx = conn.transaction().map_err(|e| err(db, e))?;
         let data = load(&tx, "main", db)?;
         let last = last_commit(&tx, "main", db)?;
         tx.commit().map_err(|e| err(db, e))?;
+        if last.is_none() && data != Value::Map(Map::default()) {
+            return Err(format!("{} holds what no commit recorded, so something outside the runtime changed it", db.display()));
+        }
         Ok((data, last))
     }
 
@@ -736,6 +753,54 @@ mod tests {
         revoked.join().unwrap();
         assert!(at.read(DOMAIN).unwrap().0.get("roles").is_some());
         std::fs::remove_dir_all(&at.folder).unwrap();
+    }
+
+    /// A place's file is there whole or not at all, so one that something outside empties is no new place: the
+    /// runtime refuses it in either format, and never goes on without the records it held.
+    #[test]
+    fn an_emptied_file_is_no_new_place() {
+        for format in Format::EVERY {
+            let at = begun("emptied", format);
+            add(&at, "Ann");
+            assert_eq!(held(&at), (1, 1));
+            for place in ["people", DOMAIN] {
+                let whole = std::fs::read(at.file(place)).unwrap();
+                std::fs::write(at.file(place), b"").unwrap();
+                assert!(RecordStore::open(at.clone()).is_err(), "{place} of {}", format.word());
+                std::fs::write(at.file(place), whole).unwrap();
+                assert_eq!(held(&at), (1, 1));
+            }
+        }
+        // nor does a database whose commits went count as one that never had any
+        let at = begun("uncommitted", Format::Sqlite);
+        add(&at, "Ann");
+        rusqlite::Connection::open(at.file("people")).unwrap().execute("DELETE FROM commits", []).unwrap();
+        assert!(RecordStore::open(at).err().unwrap().contains("holds what no commit recorded"));
+    }
+
+    /// Many programs may open a store at the moment another one makes it: each finds no store, or the
+    /// whole of it, and none calls it broken.
+    #[test]
+    fn a_store_may_be_opened_while_another_program_makes_it() {
+        for format in Format::EVERY {
+            let at = begun("made", format);
+            for _ in 0..150 {
+                at.clear();
+                let made = std::sync::atomic::AtomicBool::new(false);
+                std::thread::scope(|threads| {
+                    for _ in 0..6 {
+                        threads.spawn(|| while !made.load(std::sync::atomic::Ordering::Relaxed) {
+                            RecordStore::open(at.clone()).unwrap();
+                        });
+                    }
+                    // the last thread makes the store, and the others stop once it stands, also when it fails
+                    let done = std::panic::catch_unwind(|| RecordStore::begin(&at, br#"{"next":{},"records":{},"types":{"contact":{"subdomain":"people"}}}"#));
+                    made.store(true, std::sync::atomic::Ordering::Relaxed);
+                    done.unwrap().unwrap();
+                });
+            }
+            let _ = std::fs::remove_dir_all(&at.folder);
+        }
     }
 
     #[test]

@@ -140,4 +140,28 @@ mod tests {
         assert!(whole(&head, &t).unwrap_err().contains("is missing"));
         std::fs::remove_dir_all(&t).unwrap();
     }
+
+    /// A program may start while a run writes its record. It finds the chain as it was before that record or
+    /// after it, and never a head that names nothing.
+    #[test]
+    fn a_chain_is_whole_while_another_run_writes_its_record() {
+        let t = std::env::temp_dir().join(format!("pgc-growing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&t);
+        let (head, evidence) = (crate::chain_head(&t, "d", "people"), t.join("evidence"));
+        let run = |n: i64| crate::publish(&t, &evidence, "d", "people", crate::map(vec![("n", pgc_ri2_snapshot_format::Value::Int(n))]), vec![]).unwrap();
+        run(0);
+        let written = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            for _ in 0..4 {
+                threads.spawn(|| while !written.load(std::sync::atomic::Ordering::Relaxed) {
+                    let id = std::fs::read_to_string(&head).unwrap();
+                    assert!(evidence.join(format!("{id}.json")).exists(), "the head names {id:?}");
+                });
+            }
+            (1..200).for_each(|n| { run(n); });
+            written.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        assert!(whole(&head, &evidence).is_ok());
+        std::fs::remove_dir_all(&t).unwrap();
+    }
 }

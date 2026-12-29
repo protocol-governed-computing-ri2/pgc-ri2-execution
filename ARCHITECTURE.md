@@ -58,12 +58,16 @@ unknown address, a route to no step, or a step no route reaches.
 1. **The caller.** The grant names the facts it needs, and the platform must have proved each one. A
    caller who only states a name starts nothing.
 2. **The role.** The caller acts as a person, or in a role they hold.
-3. **The request.** Every input the intent declares is present, and no other.
+3. **The request.** Every input the intent declares is present, and no other. An entry of only white space
+   counts as left out.
 4. **The account and the records.** The caller's name finds their account, and each record the request
    names belongs to it.
 5. **The separations.** The constitution may keep a role's holder from acting on their own record.
-6. **The rules.** A check step evaluates the constitution's rules in the condition language.
-7. **The guard.** A state operation tests its guard before it answers anything about the record.
+6. **Whose record it is.** When the guard asks that, the workflow's first step reads the record under it.
+   So a stranger hears nothing about the entries they sent. Construction refuses a workflow in another
+   order (law G10), and the runtime follows the order it finds.
+7. **The rules.** A check step evaluates the constitution's rules in the condition language.
+8. **The guard, again.** A state operation tests its guard before it answers anything about the record.
 
 **Each step then routes one outcome,** to a later step or to the end of the run. A run that cannot go on
 stops with a closure failure, never a guess. Examples are a trap, a component out of fuel, and an
@@ -113,6 +117,10 @@ truth.
 
 **A domain's folder holds one format.** The runtime refuses a store in the format the platform does not
 declare, so a changed answer never starts an empty store beside a full one.
+
+**Several programs may meet a new store at once.** Each finds no store yet, or the whole of it, because every
+new file is written beside its place and then renamed. An empty file is therefore a broken one, and the
+runtime refuses it.
 
 **Both formats survive a process that stops,** the failure this platform declares (B-8). A power cut
 leaves each file whole, as some commit left it, and the last commits before it may be missing.
@@ -198,7 +206,8 @@ sequence, so no clock enters it.
 
 **Each subdomain's execution records form one chain, in commit order** (D52, D157). A run that writes
 publishes its execution record under the subdomain's lock, right after its commit, and the record names
-the subdomain's record before it in `previous`. The commit also carries the record's determinative
+the subdomain's record before it in `previous`. The head of the chain changes by a rename, so a program
+that starts meanwhile finds the old head or the new one. The commit also carries the record's determinative
 part as the subdomain's `owed`. A commit that replaces `owed` first publishes what the last commit
 still owes, when the chain lacks it, and so does each start. So a process that stops between its
 commit and its record loses none. The operating system holds each lock for its process, and lets it

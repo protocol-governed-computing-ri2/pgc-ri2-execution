@@ -420,6 +420,8 @@ impl RecordStore {
         let mut left = vec![DOMAIN.to_string()];
         while let Some(place) = left.pop() {
             let (v, last) = if at.file(&place).exists() { at.read(&place)? } else { (empty_place(), None) };
+            // a file that no commit has filled yet holds what a new place holds
+            let v = if last.is_some() { v } else { empty_place() };
             let held = if last.is_some() { digest_of(&v)? } else { "none".into() };
             if last.as_deref().unwrap_or("none") != held {
                 return Err(format!("{} differs from its last commit, so something outside the runtime changed it", at.file(&place).display()));

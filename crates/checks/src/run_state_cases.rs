@@ -11,7 +11,8 @@
 //!   name; `known_as`, the reference the member that signs people in gives for the caller; `as`, to keep the identifier its run gives for later
 //!   `@name`s; `request_id`, its request identity; `replay: true`, when its run must return an earlier
 //!   run's committed outcome; `unchanged: true`, when the store's records must stay as they were;
-//!   `response`, the exact public response; `refused_by`, the rule that must refuse the run;
+//!   `response`, the exact public response; `refused_by`, the rule that must refuse the run; `says`,
+//!   the sentence the caller must read;
 //!   `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may
 //!   show, so each record its response gives holds no other; `count`, how many records the response
 //!   gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
@@ -145,6 +146,11 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     if let Some(rule) = step.str_at(&["refused_by"]) {
         if ran.refused_by.as_deref() != Some(rule) {
             wrong.push(format!("step {n} is refused by {:?}, and expects {rule}", ran.refused_by));
+        }
+    }
+    if let Some(sentence) = step.str_at(&["says"]) {
+        if ran.says.as_deref() != Some(sentence) {
+            wrong.push(format!("step {n} says {:?}, and expects {sentence:?}", ran.says));
         }
     }
     if let Some(failure) = step.str_at(&["fails_with"]) {

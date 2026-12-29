@@ -359,8 +359,11 @@ pub struct Ran {
     /// Every artifact the run read its rules or its steps from.
     pub closure: BTreeSet<String>,
     pub request_digest: String,
-    /// The request as the run read it: every declared input, an empty one as empty text.
+    /// The request as it was sent: every declared input, and an empty one with the value it then takes.
     pub request: Map,
+    /// Each entry as the run read it: one left out is filled, and one that finds its record by a field
+    /// holds that record's identity.
+    pub read: Map,
     /// The digest of the operation, the caller and the request together.
     pub interaction_digest: String,
     /// Each event the run announced (O-4), as `{event, carries}`, by event identity.
@@ -1722,7 +1725,7 @@ fn requests_of(snap: &Snapshot, ran: &Ran, changed: &[Value], run_id: &str, ns: 
             let value = match t.str_at(&["from"]) {
                 Some("reference") => s(&reference(data, ns, provider, record)?),
                 Some(input) => {
-                    let given = ran.request.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?;
+                    let given = ran.read.get(input).cloned().ok_or_else(|| format!("{} gives {contract} its {field} from {input}, which the request lacks", ran.workflow))?;
                     let names_a_record = snap.artifacts.get(&ran.workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "holds"])) == Some("reference");
                     if names_a_record { s(&reference(data, ns, provider, given.as_str().unwrap_or(""))?) } else { given }
                 }
@@ -2457,12 +2460,12 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let declared: Vec<String> = list(workflow, "inputs").iter().map(|w| snap.name(int(Some(w))).map(String::from)).collect::<Result<_, _>>()?;
     // an empty entry takes the value its intent declares for it when empty (K4), and otherwise stays empty
     let intent = snap.artifact(wf_addr)?;
+    // the value it declares, of its own type: a yes or no value stays one
+    let when_empty = |name: &str| intent.at(&["declaration", "intent", "inputs", name, "when_empty"]).cloned().unwrap_or(Value::Str(String::new()));
     let mut request = request.clone();
     for name in &declared {
         if request.get(name).is_none_or(|v| v.as_str() == Some("")) {
-            // the value it declares, of its own type: a yes or no value stays one
-            let when_empty = intent.at(&["declaration", "intent", "inputs", name, "when_empty"]).cloned().unwrap_or(Value::Str(String::new()));
-            request.insert(name.clone(), when_empty);
+            request.insert(name.clone(), when_empty(name));
         }
         // an entry the intent declares as yes or no arrives as text from a form; it becomes a yes or no
         if intent.str_at(&["declaration", "intent", "inputs", name, "holds"]) == Some("yes_no") {
@@ -2490,12 +2493,18 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
     let handed = Rc::new(std::cell::Cell::new(0u32));
     let mut ran = Ran { operation: public.into(), outcome: String::new(), result_class: String::new(), refused_by: None, says: None, failure: None, lacked: None,
         rules: Vec::new(), path: Vec::new(), workflow: wf_name.clone(), closure: BTreeSet::from([wf_name.clone()]),
-        request_digest, interaction_digest, request: request.clone(), announced: Vec::new(), replay_of: None, response: Map::default(),
+        request_digest, interaction_digest, request: request.clone(), read: Map::default(), announced: Vec::new(), replay_of: None, response: Map::default(),
         effect_key, run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None };
+    // the record keeps each value as sent: the digests and the captured inputs above read it before
+    // this. The run reads an entry of only white space as one left out (K4, D210)
+    for name in &declared {
+        if request.get(name).and_then(Value::as_str).is_some_and(|t| t.trim().is_empty()) {
+            request.insert(name.clone(), when_empty(name));
+        }
+    }
     // an input found by a field holds the identity of the one record whose field holds the value
     // given, in the form the record type keeps that field in (H2); a value no record holds stays as given,
-    // so the run finds nothing (I2, D141). The record keeps the value as sent: the digests and the
-    // captured inputs above read it before this
+    // so the run finds nothing (I2, D141)
     for name in &declared {
         if let (Some(of), Some(by)) = (intent.str_at(&["declaration", "intent", "inputs", name, "of"]), intent.str_at(&["declaration", "intent", "inputs", name, "by"])) {
             let given = request.get(name).and_then(Value::as_str).unwrap_or("").to_string();
@@ -2513,8 +2522,9 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         }
     }
 
+    ran.read = request.clone();
+
     // readiness, before anything runs: a domain that keeps records runs only on a store readiness
-    // established (decision 3)
     // established (decision 3). The attempt opens its store once, here: readiness, the request
     // identity and every step read the same opened store, so the commit's revision check covers
     // them all (H8)
@@ -3100,9 +3110,12 @@ fn publish_held(state: &Path, evidence: &Path, ns: &str, place: &str, determinat
     let part = evidence.join(format!(".{id}.{}.part", std::process::id()));
     std::fs::write(&part, &bytes).map_err(|e| e.to_string())?;
     std::fs::rename(&part, evidence.join(format!("{id}.json"))).map_err(|e| e.to_string())?;
-    // the record is written, so it becomes the head of its place's chain (D52)
+    // the record is written, so it becomes the head of its place's chain (D52): beside, then renamed too,
+    // so no reader and no stop ever meets a head that names nothing
     std::fs::create_dir_all(head.parent().unwrap()).map_err(|e| e.to_string())?;
-    std::fs::write(&head, &id).map_err(|e| e.to_string())?;
+    let next = head.with_extension(format!("head.{}.part", std::process::id()));
+    std::fs::write(&next, &id).map_err(|e| e.to_string())?;
+    std::fs::rename(&next, &head).map_err(|e| e.to_string())?;
     Ok(id)
 }
 
@@ -3956,7 +3969,9 @@ mod tests {
                 ("takes", Value::List(vec![takes("note", "note"), takes("reference", "contact")]))])]))]))], |_| map(vec![]));
         let mut ran = ran_that(false);
         (ran.workflow, ran.outcome) = ("c::DBWF_ASK".into(), "asked".into());
-        ran.request = Map(vec![("contact".into(), s("7")), ("note".into(), s("hello"))]);
+        // the caller named the contact by an address, and the run found the record that holds it
+        ran.request = Map(vec![("contact".into(), s("ann@x.org")), ("note".into(), s("hello"))]);
+        ran.read = Map(vec![("contact".into(), s("7")), ("note".into(), s("hello"))]);
         let made = requests_of(&snap, &ran, &[map(vec![("id", s("1")), ("type", s("forget_request"))])], "run", "c", &data).unwrap();
         assert_eq!(made[0].str_at(&["takes", "note"]), Some("hello"));
         assert_eq!(made[0].str_at(&["takes", "reference"]), Some(reference(&data, "c", "p", "7").unwrap().as_str()));
@@ -4248,7 +4263,7 @@ mod tests {
     fn ran_that(stopped: bool) -> Ran {
         Ran { operation: "d.act".into(), outcome: "acted".into(), result_class: "accepted".into(), refused_by: None, says: None,
             failure: stopped.then(|| "a step ran out of fuel".to_string()), lacked: None, rules: Vec::new(), path: Vec::new(), workflow: "d::DBWF_ACT".into(),
-            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None }
+            closure: BTreeSet::new(), request_digest: String::new(), request: Map::default(), read: Map::default(), interaction_digest: String::new(), announced: Vec::new(), replay_of: None, response: Map::default(), effect_key: String::new(), run: None, principal: None, role: None, attempts: 1, place: records::DOMAIN.into(), published: None }
     }
 
     /// The listener keeps one cursor per source trail: an event in the domain's own trail and the
