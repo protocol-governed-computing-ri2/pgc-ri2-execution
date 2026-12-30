@@ -65,7 +65,7 @@
 //! | `update` | `type`, `id`, `record`: the fields to change | `updated` with `record`, or `not_found` |
 //! | `erase` | `type`, `id`, `fields`: the fields to drop from the record | `erased` with `record`, or `not_found` |
 //! | `remove` | `type`, `id` | `removed`, or `not_found` |
-//! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, by identifier |
+//! | `list` | `type`, and `where`: fields every listed record must hold | `listed` with `records`, each `{id, record}`, in the order the store created them |
 //! | `log` | nothing | `listed` with `records`: the caller's own request log entries, newest first. Only a [`Scope`] answers it |
 //!
 //! A malformed command is an error, which stops the run.
@@ -960,6 +960,37 @@ impl RecordStore {
         n
     }
 
+    /// Put records identified by keyed addresses in the order the store created them (D213). An address
+    /// hides the number it came from. So the store works out the address of each number again, from 1,
+    /// with the domain's secret, until it has met every record.
+    fn in_creation_order(&self, kind: &str, rows: &mut [Value]) -> Result<(), String> {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        let secret = self.secret.as_ref().ok_or("the domain's secret is missing, so the store cannot order its keyed addresses")?;
+        let id = |r: &Value| r.str_at(&["id"]).unwrap_or("").to_string();
+        let mut numbers: HashMap<String, i64> = rows.iter().map(|r| (id(r), 0)).collect();
+        let next = match self.data.at(&["next", kind]) {
+            Some(Value::Int(n)) => *n,
+            _ => 1,
+        };
+        let mut left = numbers.len();
+        for n in 1..next {
+            if left == 0 {
+                break;
+            }
+            if let Some(number) = numbers.get_mut(&crate::address::keyed_address(secret, kind, n)) {
+                *number = n;
+                left -= 1;
+            }
+        }
+        if left > 0 {
+            return Err(format!("the store holds a `{kind}` whose address the domain's secret does not give"));
+        }
+        rows.sort_by_key(|r| numbers[&id(r)]);
+        Ok(())
+    }
+
     /// Answer one command. Writes change only the copy in memory.
     pub fn command(&mut self, cmd: &Value) -> Result<Value, String> {
         let cmd = cmd.as_map().ok_or("the command is not a mapping")?;
@@ -1319,8 +1350,12 @@ impl Scope {
             }
             "list" => {
                 let out = self.store.command(&Value::Map(cmd))?;
-                let rows: Vec<Value> = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter()
+                let mut rows: Vec<Value> = out.at(&["outputs", "records"]).map(Value::list).unwrap_or(&[]).iter()
                     .filter(|r| r.str_at(&["id"]).is_some_and(|id| self.reaches(&kind, id))).cloned().collect();
+                // an identifier from the counter sorts as the store assigned it; a keyed address does not
+                if t.keyed {
+                    self.store.in_creation_order(&kind, &mut rows)?;
+                }
                 Ok(reply("listed", vec![("records", Value::List(self.repeated(rows)))]))
             }
             other => Err(format!("unknown op `{other}`")),
@@ -2155,7 +2190,7 @@ mod tests {
             }),
             ("account".to_string(), RecordType { fields: vec!["first_name".into()], keyed: true, ..Default::default() }),
         ]);
-        let grant = types.keys().flat_map(|k| ["create", "update", "remove"].map(|c| (k.clone(), c))).collect();
+        let grant = types.keys().flat_map(|k| ["create", "read", "update", "remove"].map(|c| (k.clone(), c))).collect();
         let mut store = RecordStore::open(tmp(name)).unwrap();
         store.secret = secret;
         Scope::new(store, types, None, "kofi", grant).unwrap()
@@ -2187,6 +2222,30 @@ mod tests {
         let mut none = handles("keyed_without", None);
         let why = sc(&mut none, r#"{"op":"create","record":{"first_name":"John"},"type":"account"}"#).unwrap_err();
         assert!(why.contains("secret is missing"), "{why}");
+    }
+
+    /// A keyed address hides its place, and a list still gives the records in the order the store
+    /// created them, after one is gone too. A store that lacks the secret refuses to guess (D213).
+    #[test]
+    fn a_list_of_keyed_addresses_keeps_the_order_the_store_created_them_in() {
+        let secret = vec![3u8; 32];
+        let mut s = handles("keyed_order", Some(secret.clone()));
+        let address = |n: i64| crate::address::keyed_address(&secret, "account", n);
+        for n in 1..=12 {
+            sc(&mut s, &format!(r#"{{"op":"create","record":{{"first_name":"Person {n}"}},"type":"account"}}"#)).unwrap();
+        }
+        let listed = |s: &mut Scope| -> Vec<String> {
+            let out = from_canonical(sc(s, r#"{"op":"list","type":"account","where":{}}"#).unwrap().as_bytes()).unwrap();
+            out.at(&["outputs", "records"]).unwrap().list().iter().map(|r| r.str_at(&["id"]).unwrap().to_string()).collect()
+        };
+        assert_eq!(listed(&mut s), (1..=12).map(address).collect::<Vec<_>>());
+        assert_ne!(listed(&mut s), { let mut by_address = listed(&mut s); by_address.sort(); by_address }, "these addresses sort otherwise");
+        sc(&mut s, &format!(r#"{{"id":"{}","op":"remove","type":"account"}}"#, address(5))).unwrap();
+        assert_eq!(listed(&mut s), (1..=12).filter(|n| *n != 5).map(address).collect::<Vec<_>>());
+        s.store.secret = Some(vec![4u8; 32]);
+        assert!(sc(&mut s, r#"{"op":"list","type":"account","where":{}}"#).unwrap_err().contains("does not give"));
+        s.store.secret = None;
+        assert!(sc(&mut s, r#"{"op":"list","type":"account","where":{}}"#).unwrap_err().contains("secret is missing"));
     }
 
     fn catalog(name: &str) -> Scope {

@@ -14,8 +14,8 @@
 //!   `response`, the exact public response; `refused_by`, the rule that must refuse the run; `says`,
 //!   the sentence the caller must read;
 //!   `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may
-//!   show, so each record its response gives holds no other; `count`, how many records the response
-//!   gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
+//!   show, so each record its response gives holds no other; `lists`, the records its response gives,
+//!   in order, each by the fields it shows; `count`, how many records the response gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
 //!   the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
 //!   beside the store, and take it away, so a write there fails;
@@ -196,6 +196,13 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
                     wrong.push(format!("step {n} shows `{k}`, which it may not"));
                 }
             }
+        }
+    }
+    if let Some(want) = step.get("lists") {
+        let want = want.list().iter().map(|r| resolve(r, ids)).collect::<Result<Vec<_>, _>>();
+        let shown: Vec<Value> = given.iter().filter_map(|r| r.get("record").cloned()).collect();
+        if want.as_ref() != Ok(&shown) {
+            wrong.push(format!("step {n} lists {shown:?}, and expects {want:?}"));
         }
     }
     if let Some(Value::Int(want)) = step.get("count") {

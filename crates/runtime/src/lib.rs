@@ -2377,9 +2377,11 @@ fn state_step(snap: &Snapshot, places_at: &Places, workflow: &str, caller: &Call
                     let rid = row.str_at(&["id"]).unwrap_or("");
                     let state = sc.store.state_of(&kind, rid);
                     (states.is_empty() || state.as_ref().is_some_and(|st| states.contains(st))) && inputs.0.iter().all(|(k, v)| {
-                        let want = v.as_str().unwrap_or("").trim().to_lowercase();
+                        // a value compares in the form its field keeps, which the step's inputs already
+                        // took (H2, D213); an entry left blank asks for nothing
+                        let want = v.as_str().unwrap_or("");
                         let held = row.str_at(&["record", k]).map(String::from).or_else(|| state.clone());
-                        want.is_empty() || held.is_some_and(|h| h.trim().to_lowercase() == want)
+                        want.trim().is_empty() || held.as_deref() == Some(want)
                     })
                 }).cloned().collect()
             };

@@ -237,6 +237,10 @@ of that proof.
   unavailable to every other record, in any of them. A field may declare a normalization, such as
   lower case and trimmed. The platform stores and compares the field in that form, and a guard
   compares the caller in that form too.
+- A selection gives its records in the order the store created them, up to its bound. A keyed address
+  hides that order, so the store works it out again from its counter and the domain's secret.
+- A selection compares each value in the form its field keeps: as it is given, unless the field
+  declares a normalization.
 - Ingress checks each entry against its declared type before any rule runs. The store checks each
   stored value against its sealed type at commit.
 
