@@ -507,7 +507,8 @@ fn check() -> Result<bool, String> {
                 found.add("cases", format!("{label}: expects `{expected}`; outcome `{outcome}` leads to {}", ends.join(", ")));
             }
             if let Some(gives) = expect.get("gives") {
-                if !outputs.0.iter().any(|(_, v)| v == gives) {
+                // everything the component gives, or one part of it, as `run-cases` compares it
+                if !outputs.0.iter().any(|(_, v)| v == gives) && gives.as_map() != Some(&outputs) {
                     found.add("cases", format!("{label}: no output equals what the case gives"));
                 }
             }
