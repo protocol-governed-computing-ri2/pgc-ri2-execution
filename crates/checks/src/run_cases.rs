@@ -6,7 +6,7 @@
 //! exactly when the case says one stops it (`stops_at`), some step gives what the case gives, and
 //! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
 //! trail entry. The record store holds a domain's records and its request log, and is no bound place.
-//! The interaction boundary judges what a case shows. A planted-defect case runs the planted component
+//! The run must say the words the case shows, and announce the events it names. A planted-defect case runs the planted component
 //! in place of the component its file names.
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
@@ -230,8 +230,20 @@ fn go() -> Result<bool, String> {
             wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
         }
         if let Some(gives) = expect.get("gives") {
-            if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| v == gives)) {
+            // everything the step gives, or one part of it
+            if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| v == gives) || gives.as_map() == Some(&s.outputs)) {
                 wrong.push("no step gives what the case gives".into());
+            }
+        }
+        if let Some(message) = expect.str_at(&["shows", "message"]) {
+            if ran.says.as_deref() != Some(message) {
+                wrong.push(format!("says {:?}, the case shows {message:?}", ran.says.as_deref().unwrap_or("nothing")));
+            }
+        }
+        if let Some(want) = expect.get("announces").and_then(Value::as_list) {
+            let got: Vec<Value> = ran.announced.iter().filter_map(|e| e.get("event").cloned()).collect();
+            if got.as_slice() != want {
+                wrong.push(format!("announces {} events, and the case expects others", got.len()));
             }
         }
         if let (Some(m), Some(server)) = (mailbox, &server) {
