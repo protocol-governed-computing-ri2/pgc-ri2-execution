@@ -19,7 +19,7 @@
 //! changes. A case's `announces` names, in order, each event its run must announce. A case's
 //! `delivers` names, in order, the outcome of each run the scheduler starts from the case's own events;
 //! the store's changes stay the case's own run's. A case's `gives_each` names, for each field, the values the records a step gives hold,
-//! in order. A planted file that names `kills` runs that case again with the planted component, and the
+//! in order. A value `@name` stands for that record's identifier there too. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
@@ -645,7 +645,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     }
     // `gives_each`: for each field it names, the records a step gives hold exactly these values, in
     // order. It checks a list whose other fields, such as a time, differ from run to run
-    if let Some(Value::Map(each)) = expect.get("gives_each") {
+    if let Some(Value::Map(each)) = expect.get("gives_each").map(|e| resolve(e, &ids)) {
         let holds = |records: &Value| each.0.iter().all(|(field, want)| {
             let got: Vec<Value> = records.as_list().unwrap_or(&[]).iter().map(|r| r.get(field).cloned().unwrap_or(Value::Int(0))).collect();
             Some(got.as_slice()) == want.as_list()
