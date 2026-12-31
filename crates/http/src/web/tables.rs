@@ -27,7 +27,10 @@ pub(crate) fn outcome(ran: &Ran, record: &str) -> String {
     for (k, v) in &ran.response.0 {
         let heading = esc(&words(k));
         match v {
-            Value::List(rows) => body.push_str(&table(&heading, rows, "")),
+            Value::List(rows) => {
+                body.push_str(&graph(&heading, rows));
+                body.push_str(&table(&heading, rows, ""));
+            }
             Value::Map(_) => body.push_str(&table(&heading, std::slice::from_ref(v), "")),
             _ => body.push_str(&format!(
                 "<dl><dt>{heading}</dt><dd>{}</dd></dl>",
@@ -37,6 +40,43 @@ pub(crate) fn outcome(ran: &Ran, record: &str) -> String {
     }
     body.push_str(&format!("<details class=\"record\"><summary>Execution details</summary><p>Execution record <code>{}</code></p></details>",esc(record)));
     body
+}
+
+/// A line graph of a list that holds whole numbers alone, in the order given. Any other list has none. The table
+/// under it holds every value, so the graph names only the highest and the last.
+fn graph(heading: &str, items: &[Value]) -> String {
+    let numbers: Vec<i64> = items.iter().filter_map(|v| if let Value::Int(n) = v { Some(*n) } else { None }).collect();
+    if numbers.len() < 2 || numbers.len() != items.len() {
+        return String::new();
+    }
+    const MARKED: usize = 60;
+    let (left, right, top, bottom) = (12.0, 788.0, 34.0, 214.0);
+    let high = numbers.iter().copied().max().unwrap_or(0).max(0);
+    let low = numbers.iter().copied().min().unwrap_or(0).min(0);
+    let span = (high as f64 - low as f64).max(1.0);
+    let last = numbers.len() - 1;
+    let x = |i: usize| left + (right - left) * i as f64 / last as f64;
+    let y = |n: i64| bottom - (bottom - top) * (n as f64 - low as f64) / span;
+    let line: Vec<String> = numbers.iter().enumerate().map(|(i, &n)| format!("{:.1},{:.1}", x(i), y(n))).collect();
+    let peak = numbers.iter().enumerate().fold(0, |p, (i, n)| if *n > numbers[p] { i } else { p });
+    // a label near an edge grows away from it
+    let label = |i: usize, up: f64| {
+        let anchor = if x(i) < 200.0 { "start" } else if x(i) > 600.0 { "end" } else { "middle" };
+        format!(r#"<text x="{:.1}" y="{:.1}" text-anchor="{anchor}">{}</text>"#, x(i), y(numbers[i]) - up, numbers[i])
+    };
+    let mut marks = String::new();
+    for (i, &n) in numbers.iter().enumerate() {
+        if numbers.len() <= MARKED || i == peak || i == last {
+            marks.push_str(&format!(r#"<g><title>Number {}: {n}</title><circle class="hit" cx="{1:.1}" cy="{2:.1}" r="12"/><circle cx="{1:.1}" cy="{2:.1}" r="4"/></g>"#, i + 1, x(i), y(n)));
+        }
+    }
+    // the last number has its label only where it stands clear of the highest one's
+    let ending = if last != peak && (x(last) - x(peak) > 200.0 || y(numbers[last]) - y(numbers[peak]) > 40.0) { label(last, 10.0) } else { String::new() };
+    let (zero, points, top_label) = (y(0), line.join(" "), label(peak, 12.0));
+    format!(
+        r#"<figure class="graph"><figcaption>{heading}, as a graph</figcaption><svg viewBox="0 0 800 244" role="img" aria-label="{heading}: {} numbers, from {} to {}, the highest {}"><line x1="{left}" x2="{right}" y1="{zero:.1}" y2="{zero:.1}"/><polyline points="{points}"/>{marks}{top_label}{ending}<text class="axis" x="{left}" y="238">number 1</text><text class="axis" x="{right}" y="238" text-anchor="end">number {0}</text></svg></figure>"#,
+        numbers.len(), numbers[0], numbers[last], numbers[peak]
+    )
 }
 
 fn plain(v: &Value) -> String {
@@ -215,6 +255,25 @@ mod tests {
         assert!(html.contains("A &amp; B"));
         assert!(!html.contains("Other"));
         assert!(!html.contains("?q="));
+    }
+
+    #[test]
+    fn only_a_list_of_whole_numbers_gets_a_graph() {
+        let numbers = |of: &[i64]| of.iter().map(|n| Value::Int(*n)).collect::<Vec<_>>();
+        let html = graph("Sequence", &numbers(&[3, 10, 5, 16, 8, 4, 2, 1]));
+        assert!(html.contains("8 numbers, from 3 to 1, the highest 16"));
+        assert!(html.contains("<title>Number 4: 16</title>"));
+        assert_eq!(html.matches("<g>").count(), 8);
+        // the highest stands at the top, the last at the right edge, and zero on the line at the bottom
+        assert!(html.contains(r#"cx="344.6" cy="34.0""#) && html.contains(r#"cx="788.0""#) && html.contains(r#"y1="214.0""#));
+        assert!(graph("One", &numbers(&[7])).is_empty() && graph("None", &[]).is_empty());
+        assert!(graph("Mixed", &[Value::Int(1), Value::Str("2".into())]).is_empty());
+        // a long list keeps its line and marks two points, and the widest values neither overflow nor divide by zero
+        assert_eq!(graph("Long", &numbers(&(0..1000).collect::<Vec<_>>())).matches("<g>").count(), 1);
+        for wide in [[i64::MIN, i64::MAX], [0, 0], [-3, -3]] {
+            let html = graph("Wide", &numbers(&wide));
+            assert!(!html.contains("NaN") && !html.contains("inf"));
+        }
     }
 
     #[test]

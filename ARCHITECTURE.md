@@ -470,7 +470,7 @@ its record store, listener, scheduler and relay, the mail client, and the web in
 **The web interface is one server for every release it is given,** on this host only (D122). A person
 signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
 may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. An owner assigns and revokes roles on a page of its own
-(D154). The server draws every page from the declarations, and the runtime judges every request.
+(D154). The server draws every page from the declarations. It draws a result that is a list of whole numbers as a graph too, above its table (D223). The runtime judges every request.
 
 ### A deployment, its nodes and the link
 
