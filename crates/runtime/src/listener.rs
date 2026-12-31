@@ -739,15 +739,20 @@ pub fn federated(manifest: &Path, callers: &[&Snapshot], data: &Path, evidence: 
     Ok(asker(providers, data.to_path_buf(), evidence.to_path_buf(), fuel, permits))
 }
 
-/// A relayed reply with the record its request was about, which the caller's own trail keeps in the
-/// request's entry. The record never left the caller's store.
+/// A relayed reply with what the caller's own trail keeps in the request's entry: the record the request
+/// was about, and who began the run that asked, with its correlation. None of it left the caller's store.
 pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {
     let id = reply.str_at(&["reply_to"]).unwrap_or("").to_string();
-    let about = log.iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).to_vec())
-        .find(|r| r.str_at(&["request_id"]) == Some(id.as_str())).and_then(|r| r.get("about").cloned())
+    let (about, asking) = log.iter().flat_map(|e| e.at(&["requested"]).map(Value::list).unwrap_or(&[]).iter().map(move |r| (r, e)))
+        .find(|(r, _)| r.str_at(&["request_id"]) == Some(id.as_str())).and_then(|(r, e)| Some((r.get("about")?.clone(), e)))
         .ok_or_else(|| format!("a reply names request {id}, which this trail never made"))?;
     let mut out = reply.as_map().cloned().unwrap_or_default();
     out.insert("about".into(), about);
+    if let Some(told) = asking.at(&["announced"]).map(Value::list).and_then(|l| l.first()) {
+        for (key, from) in [("asked_by", "initiating_actor_id"), ("asked_under", "correlation_id")] {
+            out.insert(key.into(), s(told.str_at(&[from]).unwrap_or("")));
+        }
+    }
     Ok(Value::Map(out))
 }
 

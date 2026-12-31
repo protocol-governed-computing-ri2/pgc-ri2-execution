@@ -364,6 +364,9 @@ to every event:
 
 - Each carried record keeps the fields its event names, as they stand at commit. These are the only
   business values an event holds.
+- **Another member's request begins a chain.** The member that asked is its actor, and the request's identity is its correlation.
+  Both members hold that identity, so an auditor can join the two chains. The asker's own actor and correlation never cross.
+- **A reply goes on with the chain that asked.** Its run keeps the actor and the correlation of the run that made the request.
 - An automated chain may have no initiating actor, and still records its authority basis.
 - Timestamps from different machines give no total order. An order needs a declared scope and
   sequence.

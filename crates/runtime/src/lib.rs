@@ -1893,14 +1893,19 @@ fn principals_named(snap: &Snapshot, intent: &Value, request: &Map, store: &reco
 /// Each event the run announced, inside the envelope the platform declares in its evidence policy
 /// (`pgc-ri2-execution/ARCHITECTURE.md` §6). Each carried record keeps the fields its event names, as they stand at
 /// commit. A request causes the event of a run it starts, and the run correlates it. An event that
-/// starts a run causes that run's event, which keeps the first event's actor and correlation.
+/// starts a run causes that run's event, which keeps the first event's actor and correlation. Another
+/// member's request begins a chain here: the member began it, and the request's identity correlates it,
+/// which both members hold. So no actor and no correlation of the member's own crosses with it. A reply
+/// goes on with the chain of the run that asked.
 fn envelope(snap: &Snapshot, ran: &Ran, store: &records::RecordStore, run_id: &str, at: &str, actor: &str, cause: Option<&Cause>) -> Result<Vec<Value>, String> {
     let from_cause = |key: &str| cause.and_then(|c| c.event.str_at(&[key])).map(String::from);
     let (trigger, causation, initiating, correlation) = match cause {
         // time has no actor: the scheduler raised the event, which starts a new correlation
         Some(c) if c.by_time() => ("deadline", from_cause("event_id").unwrap_or_default(), "scheduler".to_string(), from_cause("event_id").unwrap_or_default()),
-        Some(_) => ("event", from_cause("event_id").unwrap_or_default(), from_cause("initiating_actor_id").unwrap_or_default(),
-                    from_cause("correlation_id").unwrap_or_default()),
+        Some(_) => {
+            let first = |keys: [&str; 3]| keys.iter().filter_map(|k| from_cause(k)).find(|v| !v.is_empty()).unwrap_or_default();
+            ("event", from_cause("event_id").unwrap_or_default(), first(["initiating_actor_id", "asked_by", "from"]), first(["correlation_id", "asked_under", "event_id"]))
+        }
         None => ("command", ran.interaction_digest.clone(), actor.to_string(), run_id.to_string()),
     };
     let mut out = Vec::new();
@@ -3787,14 +3792,14 @@ mod tests {
         let caller = hand_built(&[(1, "c::DBWF_ASK"), (2, "c::DBWF_SETTLE"), (3, "platform::PBSW_CREATE_RECORD"), (4, "platform::PBSW_UPDATE_RECORD"),
             (7, "c::DPRT_ITEM"), (8, "c::DPCN_C"), (9, "platform::PPLS_LISTENER")], &words, vec![
             ("c::DPRT_ITEM", artifact("record_type", vec![("object", s("item")), ("fields", Value::List(vec![field("text")]))])),
-            ("c::DBWF_ASK", commanded("c", vec![], vec![("intent", map(vec![("inputs", map(vec![("text", txt())])),
+            ("c::DBWF_ASK", commanded("c", vec![], vec![("EV", map(vec![("event", s("asked")), ("carries", map(vec![("item", map(vec![("holds", s("reference"))]))]))])), ("intent", map(vec![("inputs", map(vec![("text", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("to", s("waiting"))])]))])),
                 ("RQ", Value::List(vec![map(vec![("request", s("ping")), ("contract", s("p::DBSC_PING")), ("on", s("asked")), ("about", s("item")),
                     ("takes", Value::List(vec![map(vec![("field", s("reference")), ("from", s("reference"))]), map(vec![("field", s("text")), ("from", s("text"))])]))])]))])),
             ("c::DBWF_SETTLE", commanded("c", vec![path("reply_ping_pinged", "reply", map(vec![
                 ("contract", s("p::DBSC_PING")), ("outcome", s("pinged")),
                 ("inputs", Value::List(vec![map(vec![("input", s("item")), ("from", s("about"))])])), ("when", map(vec![("in", Value::List(vec![s("waiting")]))]))]), vec![])],
-                vec![("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPRT_ITEM"))]))])), ("key", s("item")),
+                vec![("EV", map(vec![("event", s("settled")), ("carries", map(vec![("item", map(vec![("holds", s("reference"))]))]))])), ("intent", map(vec![("operation", s("settle")), ("inputs", map(vec![("item", map(vec![("holds", s("reference")), ("of", s("c::DPRT_ITEM"))]))])), ("key", s("item")),
                 ("affects", Value::List(vec![map(vec![("target", s("c::DPRT_ITEM")), ("from", s("waiting")), ("to", s("done"))])]))]))])),
             ("c::DPCN_C", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
             ("platform::PPLS_LISTENER", listener()),
@@ -3818,7 +3823,7 @@ mod tests {
             ("p::DPRT_PONG", artifact("record_type", vec![("object", s("pong")), ("fields", Value::List(vec![field("reference"), field("text")]))])),
             ("p::DBWF_PING", started(vec![path("request_ping", "service", map(vec![("contract", s("p::DBSC_PING")),
                 ("inputs", Value::List(vec![map(vec![("input", s("reference")), ("field", s("reference"))]), map(vec![("input", s("text")), ("field", s("text"))])]))]), vec![("from", s("p::DBAC_C"))])],
-                vec![("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
+                vec![("EV", map(vec![("event", s("pinged")), ("carries", map(vec![("pong", map(vec![("holds", s("reference"))]))]))])), ("intent", map(vec![("operation", s("ping")), ("inputs", map(vec![("reference", txt()), ("text", txt())])),
                 ("affects", Value::List(vec![map(vec![("target", s("p::DPRT_PONG")), ("to", s("kept"))])]))]))])),
             ("p::DPCN_P", artifact("domain_constitution", vec![("enforcement", Value::List(vec![map(vec![("requirement", s("R1"))])]))])),
             ("p::DBSC_PING", artifact("service_contract", vec![("service", s("ping")), ("delivery", s("queued")), ("replies", Value::List(vec![map(vec![("outcome", s("pinged")), ("gives", map(vec![]))])]))])),
@@ -3833,6 +3838,12 @@ mod tests {
                     ("classes", Value::List(vec![map(vec![("outcome", w("pinged")), ("class", w("accepted"))]), map(vec![("outcome", w("refused")), ("class", w("refused"))])]))]),
             ]))]));
 
+        // both domains keep a request log, so each trail names the events
+        let (mut caller, mut provider) = (caller, provider);
+        for (snap, profile) in [(&mut caller, "c::DPNP_C"), (&mut provider, "p::DPNP_P")] {
+            snap.artifacts.insert(profile.into(), artifact("domain_profile", vec![("request_log", s("kept"))]));
+            snap.artifacts.insert("platform::PBST_TEST".into(), artifact("storage", vec![("format", s(here(&data).format.word())), ("stores", Value::List(vec![map(vec![("store", s("request_log"))])]))]));
+        }
         let places = here(&data);
         let evidence = data.join("evidence");
         std::fs::create_dir_all(&evidence).unwrap();
@@ -3865,6 +3876,15 @@ mod tests {
         let settled = deliver(&caller, &host, &places, &evidence, 1_000_000, &HashMap::new(), "c").unwrap();
         assert_eq!(settled.iter().map(|(r, _)| r.outcome.as_str()).collect::<Vec<_>>(), ["settled"]);
         assert_eq!(trail("c").state_of("item", "1").as_deref(), Some("done"));
+
+        // who began each run, and what correlates it: the member that asked, under its request, and after the reply the chain of the asker again
+        let began = |m: &str| trail(m).log().iter().flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec())
+            .map(|e| (e.str_at(&["initiating_actor_id"]).unwrap_or("").to_string(), e.str_at(&["correlation_id"]).unwrap_or("").to_string())).collect::<Vec<_>>();
+        assert_eq!(began("p"), [("c".to_string(), requested[0].str_at(&["request_id"]).unwrap().to_string())]);
+        let ours = began("c");
+        assert_eq!(ours.len(), 2);
+        assert!(!ours[0].0.is_empty() && !ours[0].1.is_empty());
+        assert_eq!(ours[1], ours[0], "the reply goes on with the chain that asked");
 
         // the same request identity with other content: the relay refuses it, and the provider never sees it
         let mut store = trail("c");
