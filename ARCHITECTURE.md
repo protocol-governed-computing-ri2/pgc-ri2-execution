@@ -66,7 +66,8 @@ unknown address, a route to no step, or a step no route reaches.
 6. **Whose record it is.** When the guard asks that, the workflow's first step reads the record under it.
    So a stranger hears nothing about the entries they sent. Construction refuses a workflow in another
    order (law G10), and the runtime follows the order it finds.
-7. **The rules.** A check step evaluates the constitution's rules in the condition language.
+7. **The rules.** A check step runs the tests that the workflow's `GD` lists for it, in their order: the workflow's own
+   guards, and the tests of the domain's constitution on the entries the workflow names. The first that fails refuses.
 8. **The guard, again.** A state operation tests its guard before it answers anything about the record.
 
 **Each step then routes one outcome,** to a later step or to the end of the run. A run that cannot go on

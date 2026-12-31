@@ -142,6 +142,13 @@ pub fn secret_path(state: &Path, namespace: &str) -> PathBuf {
     state.join("platform").join("secrets").join(format!("{namespace}.secret"))
 }
 
+/// What one test of a check states: the address that a refusal names, its check, and what the caller reads.
+struct Stated<'a> {
+    rule: String,
+    check: &'a str,
+    says: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct Snapshot {
     pub identity: String,
@@ -642,6 +649,35 @@ impl Snapshot {
         self.artifacts.get(capability).and_then(|a| a.str_at(&["declaration", "serves"]))
     }
 
+    /// What one test of a check states, from its row in the plan: the address that a refusal names, its check, and its words. A
+    /// test of the workflow's own stands in the guard of its step, and one that workflows share in their constitution.
+    fn stated(&self, test: &Value, workflow: &Value, step: &str) -> Result<Stated<'_>, String> {
+        let name = self.name(int(test.get("test")))?;
+        let missing = |what: &str| format!("runs {name}, which {what}");
+        if int(test.get("constitution")) == 0 {
+            let id = workflow.str_at(&["envelope", "identity"]).unwrap_or("");
+            let own = self.artifacts.get(id).and_then(|w| w.at(&["declaration", "GD"])).map(Value::list).unwrap_or(&[]).iter()
+                .find(|g| g.str_at(&["step"]) == Some(step)).and_then(|g| g.get("tests")).map(Value::list).unwrap_or(&[]).iter()
+                .find(|t| t.str_at(&["guard"]) == Some(name)).ok_or_else(|| missing("no guard of its step states"))?;
+            return Ok(Stated {
+                rule: format!("{id}#GD/{step}/{name}"),
+                check: own.str_at(&["check"]).ok_or_else(|| missing("states no check"))?,
+                says: own.str_at(&["says"]).map(String::from),
+            });
+        }
+        let id = self.name(int(test.get("constitution")))?;
+        let law = self.artifact(int(test.get("constitution")))?.get("declaration").ok_or("a constitution without a declaration")?;
+        let condition = list(law, "conditions").iter().find(|c| c.str_at(&["condition"]) == Some(name) && c.str_at(&["over"]) == Some("value"))
+            .ok_or_else(|| missing(&format!("{id} states over no value")))?;
+        let row = list(law, "enforcement").iter().find(|x| x.str_at(&["refuses_when"]) == Some(name)).and_then(|x| x.str_at(&["requirement"]))
+            .ok_or_else(|| missing(&format!("no row of {id} refuses")))?;
+        Ok(Stated {
+            rule: format!("{id}#{row}"),
+            check: condition.str_at(&["check"]).ok_or_else(|| missing("states no check"))?,
+            says: condition.str_at(&["says"]).and_then(said),
+        })
+    }
+
     fn check_plan(&self) -> Result<(), String> {
         let num = |v: &Value, k: &str, at: &str| -> Result<i64, String> {
             match v.get(k) {
@@ -736,19 +772,13 @@ impl Snapshot {
                 match (handler.get("check"), handler.get("component")) {
                     (Some(Value::List(rules)), None) => {
                         for r in rules {
-                            let c = num(r, "constitution", &sat)?;
-                            identity(c, &sat)?;
-                            let condition = num(r, "condition", &sat)?;
-                            word(condition, &sat)?;
-                            let cname = self.name(condition)?;
-                            let constitution = self.artifact(c)?;
-                            let found = list(constitution.get("declaration").unwrap_or(&Value::Int(0)), "conditions").iter()
-                                .any(|x| x.str_at(&["condition"]) == Some(cname) && x.str_at(&["check"]).is_some());
-                            let row = constitution.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
-                                .any(|x| x.str_at(&["refuses_when"]) == Some(cname) && x.str_at(&["requirement"]).is_some());
-                            if !found || !row {
-                                return Err(format!("{sat} runs {cname}, which {} states with no check or no row", self.name(c)?));
+                            let test = num(r, "test", &sat)?;
+                            word(test, &sat)?;
+                            for e in lst(r, "entries", &sat)? {
+                                word(int(Some(&e)), &sat)?;
                             }
+                            optional(num(r, "constitution", &sat)?, &sat)?;
+                            self.stated(r, self.artifact(num(&w, "workflow", &at)?)?, self.name(contract)?).map_err(|e| format!("{sat} {e}"))?;
                         }
                     }
                     (None, Some(Value::Int(component))) => {
@@ -2751,27 +2781,33 @@ fn run_steps(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, cal
         } else if let Some(rules) = handler.get("check") {
             let mut outcome = "passed".to_string();
             for r in rules.list() {
-                let constitution_name = snap.name(int(r.get("constitution")))?.to_string();
-                ran.closure.insert(constitution_name.clone());
-                let constitution = snap.artifact(int(r.get("constitution")))?;
-                let condition = snap.name(int(r.get("condition")))?;
-                let cond = list(constitution.get("declaration").ok_or("a constitution without a declaration")?, "conditions").iter()
-                    .find(|c| c.str_at(&["condition"]) == Some(condition)).ok_or_else(|| format!("{constitution_name} states no condition {condition}"))?;
-                let row = constitution.at(&["declaration", "enforcement"]).map(Value::list).unwrap_or(&[]).iter()
-                    .find(|x| x.str_at(&["refuses_when"]) == Some(condition)).and_then(|x| x.str_at(&["requirement"]))
-                    .ok_or_else(|| format!("{constitution_name} has no row that refuses {condition}"))?;
-                let rule = format!("{constitution_name}#{row}");
-                let names = inputs.0.iter().map(|(k, v)| (k.clone(), from_value(v))).collect();
-                let check = cond.str_at(&["check"]).ok_or_else(|| format!("{rule} has no check"))?;
-                let ok = match holds(check, names) {
-                    Ok(ok) => ok,
-                    Err(e) => return Ok(stop(ran, Some(record), format!("{rule} faulted: {e}"))),
+                let stated = snap.stated(r, intent, &record.step)?;
+                if int(r.get("constitution")) != 0 {
+                    ran.closure.insert(snap.name(int(r.get("constitution")))?.to_string());
+                }
+                // a shared test reads each entry it names as `value`, and passes one that its caller may leave empty and did
+                let entries = list(r, "entries").iter().map(|e| snap.name(int(Some(e)))).collect::<Result<Vec<_>, _>>()?;
+                let left_out = |e: &str| {
+                    let d = intent.at(&["declaration", "intent", "inputs", e]);
+                    d.is_some_and(|d| d.get("required") == Some(&Value::Bool(false)) && d.str_at(&["when_empty"]) == Some("")) && inputs.get(e).and_then(Value::as_str) == Some("")
                 };
-                ran.rules.push((rule.clone(), ok));
+                let readings: Vec<Vec<(String, _)>> = if entries.is_empty() {
+                    vec![inputs.0.iter().map(|(k, v)| (k.clone(), from_value(v))).collect()]
+                } else {
+                    entries.into_iter().filter(|e| !left_out(e)).map(|e| inputs.get(e).map(|v| vec![("value".to_string(), from_value(v))]).ok_or_else(|| format!("{} tests {e}, which the request lacks", stated.rule))).collect::<Result<_, _>>()?
+                };
+                let mut ok = true;
+                for names in readings {
+                    match holds(stated.check, names) {
+                        Ok(held) => ok &= held,
+                        Err(e) => return Ok(stop(ran, Some(record), format!("{} faulted: {e}", stated.rule))),
+                    }
+                }
+                ran.rules.push((stated.rule.clone(), ok));
                 if !ok && outcome == "passed" {
                     outcome = "refused".into();
-                    ran.refused_by = Some(rule);
-                    ran.says = cond.str_at(&["says"]).and_then(said);
+                    ran.refused_by = Some(stated.rule);
+                    ran.says = stated.says;
                 }
             }
             let outputs = if outcome == "passed" { inputs.clone() } else { Map::default() };
