@@ -58,12 +58,16 @@ unknown address, a route to no step, or a step no route reaches.
 1. **The caller.** The grant names the facts it needs, and the platform must have proved each one. A
    caller who only states a name starts nothing.
 2. **The role.** The caller acts as a person, or in a role they hold.
-3. **The request.** Every input the intent declares is present, and no other.
+3. **The request.** Every input the intent declares is present, and no other. An entry of only white space
+   counts as left out.
 4. **The account and the records.** The caller's name finds their account, and each record the request
    names belongs to it.
 5. **The separations.** The constitution may keep a role's holder from acting on their own record.
-6. **The rules.** A check step evaluates the constitution's rules in the condition language.
-7. **The guard.** A state operation tests its guard before it answers anything about the record.
+6. **Whose record it is.** When the guard asks that, the workflow's first step reads the record under it.
+   So a stranger hears nothing about the entries they sent. Construction refuses a workflow in another
+   order (law G10), and the runtime follows the order it finds.
+7. **The rules.** A check step evaluates the constitution's rules in the condition language.
+8. **The guard, again.** A state operation tests its guard before it answers anything about the record.
 
 **Each step then routes one outcome,** to a later step or to the end of the run. A run that cannot go on
 stops with a closure failure, never a guess. Examples are a trap, a component out of fuel, and an
@@ -74,26 +78,58 @@ outcome or an output its contract does not give.
 ## 4. State: the eight state operations
 
 **Only the platform's state operations read and change records** (D104). No component reaches a record,
-and the host offers no import that does. The record store lives in `crates/runtime/src/records.rs`.
+and the host offers no import that does. `crates/runtime/src/records.rs` decides what a store holds,
+and `crates/runtime/src/storage.rs` writes its files.
 
-- **Each subdomain has a SQLite database of its own,** `data/<domain>/<subdomain>.db`. It holds the
-  records, the trail, the commit sequence and the request bindings. `domain.db` holds the record types,
-  the role holdings and the domain's own trail (D157).
-- **A run commits everything or nothing,** in its subdomain's database. Its records, its event, its
+- **The platform declares the format of its stores** (platform ledger C3-4, D207), and each release
+  seals it. `json`, the default, keeps files a person reads in any editor. `sqlite` keeps databases.
+  Records, digests and execution records are the same in both. Only the record of a failed commit
+  differs, because it names the file.
+- **Each subdomain has a file of its own** in `data/<domain>/`. It holds the records, the trail, the
+  commit sequence and the request bindings. The domain's own file holds the record types, the role
+  holdings and the domain's own trail (D157).
+- **A run commits everything or nothing,** in its subdomain's file. Its records, its event, its
   delivery record and its outcome go together.
 - **A run makes only the changes its intent declares.** The store checks every required field, unique
   value and link before it commits.
 - **A commit checks what the run relied on.** When another run changed any of it, the run decides again,
   up to three attempts.
-- **The store opens only as its last commit left it.** Each commit records the digest of its database, so
-  a store changed outside the runtime never runs.
+- **The store opens only as its last commit left it.** Each commit records the digest of what it
+  leaves, so a store changed outside the runtime never runs.
 - **A request identity makes a repeat safe.** A repeat finds the first outcome for 30 days, and the
   runtime refuses it after that.
 - **Readiness and activation are separate.** `ready` reports what a release needs of a store and changes
   nothing. `activate` makes the safe changes at the revision the operator approved.
 
-People read the views beside the databases, such as `data/web_contacts/contacts.json`. The database stays
-the truth.
+People read the views beside the store, such as `data/web_contacts/contacts.json`. The store stays the
+truth.
+
+### The store's files
+
+| | `json` | `sqlite` |
+|---|---|---|
+| A subdomain's file | `contacts.store.json` | `contacts.db` |
+| The domain's own file | `domain.store.json` | `domain.db` |
+| What it holds | Indented JSON, with the records first and the trail last, and the digests its last commit went from and to | Tables of canonical JSON values, and the digests of every commit |
+| Who opens it | Any editor | `sqlite3`, or DB Browser for SQLite |
+| How one file changes | The runtime writes a new file beside the old one, then renames it | One SQLite transaction |
+| How several change together | `domain.commit` names the new files before the first rename. When a process stops in between, the next program that opens the store finishes the renames | One transaction over the attached databases |
+
+**A domain's folder holds one format.** The runtime refuses a store in the format the platform does not
+declare, so a changed answer never starts an empty store beside a full one.
+
+**Several programs may meet a new store at once.** Each finds no store yet, or the whole of it, because every
+new file is written beside its place and then renamed. An empty file is therefore a broken one, and the
+runtime refuses it.
+
+**Every subdomain has a file from its activation on.** `activate` makes the file of each subdomain the
+domain's file lists, also while it holds nothing. A listed file that is gone was therefore removed. The
+runtime refuses that store and names the file, so no run goes on without the records or gives their
+identifiers again. Put the last copy of the file back, or start the data folder again. The runtime does not
+notice an older copy, because each file names only its own last commit.
+
+**Both formats survive a process that stops,** the failure this platform declares (B-8). A power cut
+leaves each file whole, as some commit left it, and the last commits before it may be missing.
 
 ### The record's envelope
 
@@ -137,19 +173,18 @@ seals. An older release therefore cannot migrate a store back.
 - A retry is safe for the run's own records, because a run changes no record before it commits.
 - A retry is bounded. A run that loses every retry ends `unavailable`, and its execution record says why.
 
-**Each subdomain keeps what its runs write in a database of its own,** `data/<domain>/<subdomain>.db`:
-its record types' records, envelopes and counters, and its own trail, commit sequence, request
-bindings, listener part and `owed`. `domain.db` keeps what no run writes: the readiness types, the
-release marker, the role holdings, and the domain's own trail, where the platform writes time events
-and relayed entries. Each database records its own commits and the digest of its part of the store,
-and the runtime refuses a database whose tables no longer give that digest. A run commits in its
-workflow's subdomain, so it writes one database, and two runs in different subdomains never wait for
-each other.
+**Each subdomain keeps what its runs write in a file of its own:** its record types' records,
+envelopes and counters, and its own trail, commit sequence, request bindings, listener part and
+`owed`. The domain's own file keeps what no run writes: the readiness types, the release marker, the
+role holdings, and the domain's own trail, where the platform writes time events and relayed entries.
+Each file names the digest its last commit left, and the runtime refuses a file whose content no
+longer gives that digest. A run commits in its workflow's subdomain, so it writes one file, and two
+runs in different subdomains never wait for each other.
 
-RI-2 takes the lock of each database a commit writes. It also takes the lock of each other
-subdomain's database the run read from, in one order, so two commits never wait on each other's
-locks. When another run committed to one of those databases since this run opened the store, the
-store checks only what this run read or changed there:
+RI-2 takes the lock of each file a commit writes. It also takes the lock of each other subdomain's
+file the run read from, in one order, so two commits never wait on each other's locks. When another
+run committed to one of those files since this run opened the store, the store checks only what this
+run read or changed there:
 
 - each record it read or changed, and every record of a type it read whole, as a list does;
 - the records whose field holds a value it looked up, as a uniqueness check or an account lookup does;
@@ -177,7 +212,8 @@ sequence, so no clock enters it.
 
 **Each subdomain's execution records form one chain, in commit order** (D52, D157). A run that writes
 publishes its execution record under the subdomain's lock, right after its commit, and the record names
-the subdomain's record before it in `previous`. The commit also carries the record's determinative
+the subdomain's record before it in `previous`. The head of the chain changes by a rename, so a program
+that starts meanwhile finds the old head or the new one. The commit also carries the record's determinative
 part as the subdomain's `owed`. A commit that replaces `owed` first publishes what the last commit
 still owes, when the chain lacks it, and so does each start. So a process that stops between its
 commit and its record loses none. The operating system holds each lock for its process, and lets it
@@ -194,13 +230,17 @@ of that proof.
 - A create is idempotent by its request's identity. A repeated request finds the record it already
   made, and returns it.
 - A rule that a value is unique across records, such as one account per email address, holds at
-  commit: a unique index of the subdomain's database refuses the second value.
+  commit: the subdomain's store refuses the second value, whatever the run checked before.
 - A delete is idempotent by the record's identity. A second delete finds the record already
   removed, and changes nothing.
 - A record type may declare one reservation across several fields. A value held in any of them is
   unavailable to every other record, in any of them. A field may declare a normalization, such as
   lower case and trimmed. The platform stores and compares the field in that form, and a guard
   compares the caller in that form too.
+- A selection gives its records in the order the store created them, up to its bound. A keyed address
+  hides that order, so the store works it out again from its counter and the domain's secret.
+- A selection compares each value in the form its field keeps: as it is given, unless the field
+  declares a normalization.
 - Ingress checks each entry against its declared type before any rule runs. The store checks each
   stored value against its sealed type at commit.
 
@@ -259,7 +299,7 @@ only the doors its declaration names. A transform gets none.
 | `pgc.observe_external` | Asks an outside system one question, and changes nothing |
 | `pgc.keyed_hash` | Hashes named values with the domain's secret. No component ever holds the secret |
 
-The condition evaluator is a fourth door. It realizes every check, and no component imports it.
+The condition evaluator is a fourth door. It realizes every check step, and no component imports it.
 
 **An outside change can end uncertain.** The runtime reconciles each note that has no receipt at the next
 start: it looks for the sent message, or reads the mark. When nobody can confirm the change, the run ends
@@ -387,7 +427,7 @@ nodes unchanged: the platform raises the number and places the partitions.
 | Partition key | The event declaration's `subject` |
 | Partition count, retry bound and parking | The platform's delivery declaration |
 | Cursors | The runtime's listener |
-| Authority to act | The grant in the receiver's grant set |
+| Authority to act | The grant of the receiver's workflow |
 | Queues, brokers and threads | The runtime |
 
 ## 7. Evidence
@@ -425,7 +465,7 @@ its record store, listener, scheduler and relay, the mail client, and the web in
 
 **The web interface is one server for every release it is given,** on this host only (D122). A person
 signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
-may act in several ways picks one (D203). The page says which role acted, and shows the egress's message. An owner assigns and revokes roles on a page of its own
+may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. An owner assigns and revokes roles on a page of its own
 (D154). The server draws every page from the declarations, and the runtime judges every request.
 
 ### A deployment, its nodes and the link

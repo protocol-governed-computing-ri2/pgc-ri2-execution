@@ -10,8 +10,8 @@
 //! in its inbox, unread, and after each send it rewrites the sent file with every message it sent,
 //! each with its sender, recipient, subject, date and text, so people can read every notice.
 
-mod json;
 
+use pgc_ri2_runtime::json;
 use pgc_ri2_runtime::outside::stand_in;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;

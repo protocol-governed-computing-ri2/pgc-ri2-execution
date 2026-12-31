@@ -5,9 +5,8 @@
 //! A case passes when the run ends in the case's outcome and result class, a rule refuses it
 //! exactly when the case says one stops it (`stops_at`), some step gives what the case gives, and
 //! the bound places keep one entry when the case keeps the run, and none when it keeps nothing or only a
-//! trail entry. The record store, a domain's SQLite databases, holds a domain's records and its request
-//! log, and is no bound place.
-//! The interaction boundary judges what a case shows. A planted-defect case runs the planted component
+//! trail entry. The record store holds a domain's records and its request log, and is no bound place.
+//! The run must say the words the case shows, and announce the events it names. A planted-defect case runs the planted component
 //! in place of the component its file names.
 //!
 //! **A case of a domain that keeps records** first runs its `given` requests on the same state, each
@@ -20,7 +19,7 @@
 //! changes. A case's `announces` names, in order, each event its run must announce. A case's
 //! `delivers` names, in order, the outcome of each run the scheduler starts from the case's own events;
 //! the store's changes stay the case's own run's. A case's `gives_each` names, for each field, the values the records a step gives hold,
-//! in order. A planted file that names `kills` runs that case again with the planted component, and the
+//! in order. A value `@name` stands for that record's identifier there too. A planted file that names `kills` runs that case again with the planted component, and the
 //! case must then fail. When the file names `fails_with`, the failure must show that text, so the
 //! runtime's own refusal, not only the case's check, catches the defect. `--planted` may repeat.
 //!
@@ -50,16 +49,16 @@
 //! snapshot, each case's result as the rule `case_<n>`, and the digest of each execution record's
 //! determinative part as a captured input. Its consequence is `admitted` when every case holds. Its
 //! observational part lists the file of each execution record, because those names hold the run's
-//! time. `tools/evidence/registry_to_derivation.py --runs` reads it for the verification measure.
+//! time.
 
 mod given;
-mod json;
 
 use given::stand_in_secret;
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::outside::{stand_in, stand_in_state};
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{activate, captured_input, roles, deliver, reconcile, Caller, Places, Ran, Snapshot};
+use pgc_ri2_runtime::storage::Store;
+use pgc_ri2_runtime::{activate, captured_input, json, roles, deliver, reconcile, Caller, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, digest, from_canonical, Map, Value};
 use std::time::Instant;
 use std::collections::HashMap;
@@ -83,16 +82,17 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// Lines kept in every bound place under `state`: every file outside `platform/`, except a
-/// mailbox's secrets file.
-fn kept(state: &Path) -> usize {
+/// Lines kept in every bound place under `places`: every file outside `platform/`, except the files
+/// of a domain's store and a mailbox's secrets file.
+fn kept(places: &Places) -> usize {
     let mut n = 0;
-    for ns in std::fs::read_dir(state).into_iter().flatten().flatten() {
+    for ns in std::fs::read_dir(&places.data).into_iter().flatten().flatten() {
         if ns.file_name() == "platform" || !ns.path().is_dir() {
             continue;
         }
+        let store = places.store(&ns.file_name().to_string_lossy());
         for f in std::fs::read_dir(ns.path()).into_iter().flatten().flatten() {
-            if f.path().extension().is_some_and(|e| e == "secrets") || f.file_name().to_string_lossy().starts_with("records.") {
+            if f.path().extension().is_some_and(|e| e == "secrets") || store.keeps(&f.file_name().to_string_lossy()) {
                 continue;
             }
             n += std::fs::read_to_string(f.path()).unwrap_or_default().lines().count();
@@ -193,7 +193,7 @@ fn go() -> Result<bool, String> {
             let owner = snap.owner(&domain).unwrap_or_default();
             roles::revoke(&snap, &state, &evidence, &domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
         }
-        let places = Places { data: state.clone(), ask: given::sign_in_stand_in(&snap, case) };
+        let places = Places::of(&snap, &state, given::sign_in_stand_in(&snap, case))?;
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
         let server = match mailbox {
             Some(m) => {
@@ -207,7 +207,7 @@ fn go() -> Result<bool, String> {
         };
         reconcile(&snap, &state)?;
         let result = given::send(&snap, &host, &places, &evidence, text(case, "public_name"), text(case, "caller"), case, &request, fuel, &overrides, None).map(|(own, _)| own);
-        let lines = kept(&state);
+        let lines = kept(&places);
         let _ = std::fs::remove_dir_all(&state);
         let (ran, record) = match result {
             Ok(x) => x,
@@ -230,8 +230,20 @@ fn go() -> Result<bool, String> {
             wrong.push(format!("refused by {}, the case expects {}", ran.refused_by.as_deref().unwrap_or("nothing"), case.str_at(&["stops_at"]).unwrap_or("nothing")));
         }
         if let Some(gives) = expect.get("gives") {
-            if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| v == gives)) {
+            // everything the step gives, or one part of it
+            if !ran.path.iter().any(|s| s.outputs.0.iter().any(|(_, v)| v == gives) || gives.as_map() == Some(&s.outputs)) {
                 wrong.push("no step gives what the case gives".into());
+            }
+        }
+        if let Some(message) = expect.str_at(&["shows", "message"]) {
+            if ran.says.as_deref() != Some(message) {
+                wrong.push(format!("says {:?}, the case shows {message:?}", ran.says.as_deref().unwrap_or("nothing")));
+            }
+        }
+        if let Some(want) = expect.get("announces").and_then(Value::as_list) {
+            let got: Vec<Value> = ran.announced.iter().filter_map(|e| e.get("event").cloned()).collect();
+            if got.as_slice() != want {
+                wrong.push(format!("announces {} events, and the case expects others", got.len()));
             }
         }
         if let (Some(m), Some(server)) = (mailbox, &server) {
@@ -339,8 +351,8 @@ fn resolve(v: &Value, ids: &HashMap<String, String>) -> Value {
 }
 
 /// The entries of a domain's request log.
-fn log_of(state: &Path, domain: &str) -> Result<(Vec<Value>, String), String> {
-    match RecordStore::open(state.join(domain).join("domain.db")) {
+fn log_of(at: Store) -> Result<(Vec<Value>, String), String> {
+    match RecordStore::open(at) {
         Ok(store) => {
             let log = store.request_log();
             // a carried field is the one value an entry may hold, since its event declares it and a
@@ -393,8 +405,8 @@ fn text<'a>(v: &'a Value, key: &str) -> &'a str {
     v.str_at(&[key]).unwrap_or("")
 }
 
-fn records(state: &Path, domain: &str) -> Result<Map, String> {
-    Ok(RecordStore::open(state.join(domain).join("domain.db"))?.whole().get("records").and_then(Value::as_map).cloned().unwrap_or_default())
+fn records(at: Store) -> Result<Map, String> {
+    Ok(RecordStore::open(at)?.whole().get("records").and_then(Value::as_map).cloned().unwrap_or_default())
 }
 
 /// Every record that differs between two stores: (type, identifier, change, fields). A created
@@ -493,7 +505,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     activate(snap, &state, &HashMap::new())?;
     let revoked = set_holdings(snap, &state, evidence, domain, case).map_err(|e| format!("case {number}: {e}"))?;
     let owner = snap.owner(domain).unwrap_or_default();
-    let places = Places { data: state.clone(), ask: given::sign_in_stand_in(snap, case) };
+    let places = Places::of(snap, &state, given::sign_in_stand_in(snap, case))?;
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
     let content = content_of(snap, case);
@@ -529,7 +541,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     for (p, r) in &revoked {
         roles::revoke(snap, &state, evidence, domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
     }
-    let before = records(&state, domain)?;
+    let before = records(places.store(domain))?;
     let (name, public) = (text(case, "caller"), text(case, "public_name"));
     let caller = given::acting(name, case);
     let sent = strings(case.get("request"), &ids);
@@ -539,7 +551,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     let delivers = expect.get("delivers").map(Value::list);
     let (ran, record) = given::send_one(snap, host, &places, evidence, public, name, case, &sent, fuel, overrides)?;
     // the case's changes are its own run's, so the store is read before the scheduler delivers
-    let after = records(&state, domain)?;
+    let after = records(places.store(domain))?;
     let delivered = match delivers {
         Some(_) => deliver(snap, host, &places, evidence, fuel, overrides, domain)?,
         None => Vec::new(),
@@ -553,7 +565,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     }
     let after_own = delivered.iter().filter(|(d, _)| !d.path.is_empty()).count();
     wrong.extend(content_in(evidence, &record, &caller, &sent, &ran, &content)?);
-    let (log, log_text) = log_of(&state, domain)?;
+    let (log, log_text) = log_of(places.store(domain))?;
     let _ = std::fs::remove_dir_all(&state);
     let keeps_log = keeps;
     if keeps_log {
@@ -633,7 +645,7 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     }
     // `gives_each`: for each field it names, the records a step gives hold exactly these values, in
     // order. It checks a list whose other fields, such as a time, differ from run to run
-    if let Some(Value::Map(each)) = expect.get("gives_each") {
+    if let Some(Value::Map(each)) = expect.get("gives_each").map(|e| resolve(e, &ids)) {
         let holds = |records: &Value| each.0.iter().all(|(field, want)| {
             let got: Vec<Value> = records.as_list().unwrap_or(&[]).iter().map(|r| r.get(field).cloned().unwrap_or(Value::Int(0))).collect();
             Some(got.as_slice()) == want.as_list()

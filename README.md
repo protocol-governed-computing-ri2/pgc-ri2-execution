@@ -71,7 +71,7 @@ Runbook sections 7 and 9f give each command in full, with the planted-defect and
 |---|---|
 | A check record per component check, and one `run_cases` record per `run-cases` | `evidence/<digest>.json` |
 | An execution record per run, including every refusal and closure failure | `evidence/<digest>.json` |
-| What a run keeps: each domain's databases and views, the effect journal, the debug log, and each domain's bound places | `data/` |
+| What a run keeps: each domain's store and views, the effect journal, the debug log, and each domain's bound places | `data/` |
 
 ## Dependencies
 

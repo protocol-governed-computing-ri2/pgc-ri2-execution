@@ -11,18 +11,17 @@
 //!   name; `known_as`, the reference the member that signs people in gives for the caller; `as`, to keep the identifier its run gives for later
 //!   `@name`s; `request_id`, its request identity; `replay: true`, when its run must return an earlier
 //!   run's committed outcome; `unchanged: true`, when the store's records must stay as they were;
-//!   `response`, the exact public response; `refused_by`, the rule that must refuse the run;
+//!   `response`, the exact public response; `refused_by`, the rule that must refuse the run; `says`,
+//!   the sentence the caller must read;
 //!   `fails_with`, a text the cause of a stopped run must hold; `shows_only`, the fields a read may
-//!   show, so each record its response gives holds no other; `count`, how many records the response
-//!   gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
+//!   show, so each record its response gives holds no other; `lists`, the records its response gives,
+//!   in order, each by the fields it shows; `count`, how many records the response gives; `ids_in_order: true`, when those records are identifiers 1, 2, 3 and on; and `revision`,
 //!   the revision its last state step gives;
 //! - `{"block": "<name>"}` and `{"unblock": "<name>"}`: put a folder in the way of the file `<name>`
-//!   beside the store, and take it away, so a write there fails. A database, such as a subdomain's
-//!   `<subdomain>.db`, which a folder would replace, turns read-only instead, so a run still reads it
-//!   and its commit fails;
-//! - `{"stops_at": "<table>", "of": "<subdomain>.db"}`: from here on, each commit to that database fails
-//!   when it reaches the table, after it wrote the tables before it, as a run that stops halfway does.
-//!   `{"stops_at": "none", "of": ...}` ends that;
+//!   beside the store, and take it away, so a write there fails;
+//! - `{"commits": "<how>", "of": "<place>"}`: from here on, a run still reads that place of the store,
+//!   and each commit to it fails: before it writes anything when `<how>` is `blocked`, and when it is
+//!   `stopped` halfway, with a part of it written. `free` lets commits through again;
 //! - `{"repeat": <n>, "step": <request>}`: the request `n` times, each `{n}` in its request's text
 //!   replaced by the time's number, from 1;
 //! - `{"race": [<first>, <second>]}`: two requests race for the store. The second runs whole just
@@ -38,11 +37,11 @@
 //! the stand-in secret as its domain's secret, as run cases do.
 
 mod given;
-mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{activate, racing, readiness, Places, Ran, Snapshot};
+use pgc_ri2_runtime::storage::{Format, Store};
+use pgc_ri2_runtime::{activate, json, racing, readiness, Places, Ran, Snapshot};
 use pgc_ri2_snapshot_format::{Map, Value};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -88,6 +87,44 @@ struct Ctx {
     fuel: u64,
 }
 
+/// Make each later commit to `place` fail, `blocked` before it writes or `stopped` halfway, or make
+/// commits there `free` again.
+fn plant(at: &Store, place: &str, how: &str) -> Result<(), String> {
+    let file = at.file(place);
+    if !file.is_file() || !["blocked", "stopped", "free"].contains(&how) {
+        return Err(format!("commits cannot be `{how}` of `{place}`: {} is no file of the store, or no step says it so", file.display()));
+    }
+    let says = |e: std::io::Error| format!("{}: {e}", file.display());
+    let read_only = |path: &Path, on: bool| {
+        let mut mode = std::fs::metadata(path)?.permissions();
+        mode.set_readonly(on);
+        std::fs::set_permissions(path, mode)
+    };
+    match at.format {
+        // a commit writes a new file beside the old one, then renames it. A read-only folder takes no
+        // new file, so the commit fails at once. With the file beside in place already, the commit
+        // fills it, and fails at the rename
+        Format::Json => {
+            let beside = at.folder.join(format!("{}.next", file.file_name().and_then(|n| n.to_str()).unwrap_or("")));
+            read_only(&at.folder, false).map_err(says)?;
+            if how == "stopped" {
+                std::fs::write(&beside, b"").map_err(says)?;
+            } else if beside.exists() {
+                std::fs::remove_file(&beside).map_err(says)?;
+            }
+            read_only(&at.folder, how != "free").map_err(says)
+        }
+        // a commit replaces the rows of one table after another. A read-only database takes none, and
+        // a trigger stops the commit when it reaches the trail
+        Format::Sqlite => {
+            read_only(&file, false).map_err(says)?;
+            let trigger = if how == "stopped" { "CREATE TRIGGER planted_stop BEFORE INSERT ON trail BEGIN SELECT RAISE(ABORT, 'a planted stop'); END" } else { "DROP TRIGGER IF EXISTS planted_stop" };
+            rusqlite::Connection::open(&file).and_then(|c| c.execute_batch(trigger)).map_err(|e| format!("{}: {e}", file.display()))?;
+            read_only(&file, how == "blocked").map_err(says)
+        }
+    }
+}
+
 /// Serve one request step, and give its run.
 fn serve(snap: &Snapshot, cx: &Ctx, step: &Value, ids: &HashMap<String, String>) -> Result<Ran, String> {
     let caller = step.str_at(&["caller"]).ok_or("a request step names no caller")?;
@@ -96,7 +133,7 @@ fn serve(snap: &Snapshot, cx: &Ctx, step: &Value, ids: &HashMap<String, String>)
         Value::Map(m) => m,
         _ => return Err("a step's request is not a mapping".into()),
     };
-    let places = Places { data: cx.data.clone(), ask: given::sign_in_stand_in(snap, step) };
+    let places = Places::of(snap, &cx.data, given::sign_in_stand_in(snap, step))?;
     Ok(given::send(snap, &Host::default(), &places, &cx.evidence, public, caller, step, &request, cx.fuel, &HashMap::new(), step.str_at(&["request_id"]))?.0 .0)
 }
 
@@ -109,6 +146,11 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
     if let Some(rule) = step.str_at(&["refused_by"]) {
         if ran.refused_by.as_deref() != Some(rule) {
             wrong.push(format!("step {n} is refused by {:?}, and expects {rule}", ran.refused_by));
+        }
+    }
+    if let Some(sentence) = step.str_at(&["says"]) {
+        if ran.says.as_deref() != Some(sentence) {
+            wrong.push(format!("step {n} says {:?}, and expects {sentence:?}", ran.says));
         }
     }
     if let Some(failure) = step.str_at(&["fails_with"]) {
@@ -156,6 +198,13 @@ fn judge(step: &Value, ran: &Ran, n: usize, before: &Map, after: &Map, ids: &mut
             }
         }
     }
+    if let Some(want) = step.get("lists") {
+        let want = want.list().iter().map(|r| resolve(r, ids)).collect::<Result<Vec<_>, _>>();
+        let shown: Vec<Value> = given.iter().filter_map(|r| r.get("record").cloned()).collect();
+        if want.as_ref() != Ok(&shown) {
+            wrong.push(format!("step {n} lists {shown:?}, and expects {want:?}"));
+        }
+    }
     if let Some(Value::Int(want)) = step.get("count") {
         if given.len() as i64 != *want {
             wrong.push(format!("step {n} gives {} records, and expects {want}", given.len()));
@@ -175,8 +224,8 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
     let _ = std::fs::remove_dir_all(&cx.data);
     std::fs::create_dir_all(&cx.data).map_err(|e| e.to_string())?;
     given::stand_in_secret(&cx.data, ns)?;
-    let store_at = cx.data.join(ns).join("domain.db");
-    let open = || RecordStore::open(store_at.clone());
+    let at = snap.store(&cx.data, ns)?;
+    let open = || RecordStore::open(at.clone());
     let mut ids = HashMap::new();
     let mut wrong = Vec::new();
     for (i, step) in case.get("steps").map(Value::list).unwrap_or(&[]).iter().enumerate() {
@@ -200,41 +249,19 @@ fn run_case(snap: &Snapshot, cx: &Ctx, ns: &str, case: &Value) -> Result<(Vec<St
             continue;
         }
         if let Some(name) = step.str_at(&["block"]) {
-            let at = cx.data.join(ns).join(name);
-            if name.ends_with(".db") {
-                let mut mode = std::fs::metadata(&at).map_err(|e| format!("{}: {e}", at.display()))?.permissions();
-                mode.set_readonly(true);
-                std::fs::set_permissions(&at, mode).map_err(|e| e.to_string())?;
-                continue;
+            let file = at.folder.join(name);
+            if file.is_file() {
+                std::fs::remove_file(&file).map_err(|e| e.to_string())?;
             }
-            if at.is_file() {
-                std::fs::remove_file(&at).map_err(|e| e.to_string())?;
-            }
-            std::fs::create_dir_all(&at).map_err(|e| e.to_string())?;
+            std::fs::create_dir_all(&file).map_err(|e| e.to_string())?;
             continue;
         }
         if let Some(name) = step.str_at(&["unblock"]) {
-            let at = cx.data.join(ns).join(name);
-            if name.ends_with(".db") {
-                let mut mode = std::fs::metadata(&at).map_err(|e| e.to_string())?.permissions();
-                #[allow(clippy::permissions_set_readonly_false)]
-                mode.set_readonly(false);
-                std::fs::set_permissions(&at, mode).map_err(|e| e.to_string())?;
-                continue;
-            }
-            std::fs::remove_dir_all(&at).map_err(|e| e.to_string())?;
+            std::fs::remove_dir_all(at.folder.join(name)).map_err(|e| e.to_string())?;
             continue;
         }
-        if let Some(table) = step.str_at(&["stops_at"]) {
-            let at = cx.data.join(ns).join(step.str_at(&["of"]).ok_or_else(|| format!("step {n}: stops_at names no database in `of`"))?);
-            if !at.is_file() {
-                return Err(format!("step {n}: {} is no database of the store", at.display()));
-            }
-            let conn = rusqlite::Connection::open(&at).map_err(|e| format!("{}: {e}", at.display()))?;
-            let plant = if table == "none" { "DROP TRIGGER planted_stop".to_string() } else {
-                format!("CREATE TRIGGER planted_stop BEFORE INSERT ON {table} BEGIN SELECT RAISE(ABORT, 'a planted stop'); END")
-            };
-            conn.execute_batch(&plant).map_err(|e| format!("{}: {e}", at.display()))?;
+        if let Some(how) = step.str_at(&["commits"]) {
+            plant(&at, step.str_at(&["of"]).unwrap_or(""), how).map_err(|e| format!("step {n}: {e}"))?;
             continue;
         }
         if let (Some(Value::Int(times)), Some(each)) = (step.get("repeat"), step.get("step")) {

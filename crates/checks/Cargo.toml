@@ -43,5 +43,6 @@ pgc-ri2-snapshot-format = { path = "../../../pgc-ri2-snapshot/crates/format" }
 pgc-ri2-runtime = { path = "../runtime" }
 # Declared need: a mail side effect's input sets run against the stand-in mail server (C6-6).
 pgc-ri2-mail = { path = "../mail" }
-# Declared need: a state case plants a stop inside a commit, as a trigger in the store's own database.
+# Declared need: a state case plants a stop inside a commit. In a store of the `sqlite` format, that
+# is a trigger in its database.
 rusqlite = { version = "0.44.0", features = ["bundled"] }

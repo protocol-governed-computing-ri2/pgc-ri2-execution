@@ -5,7 +5,7 @@ use super::{
     redirect, serve, words,
 };
 use crate::web::{self, forms, layout, tables, title};
-use pgc_ri2_runtime::{Caller, Operation};
+use pgc_ri2_runtime::{json, Caller, Operation};
 
 fn services(edge: &Edge) -> Vec<web::Service<'_>> {
     edge.domains
@@ -48,7 +48,7 @@ fn views(edge: &Edge, ns: &str) -> Vec<String> {
         .flatten()
         .flatten()
         .filter_map(|e| e.file_name().to_str().map(String::from))
-        .filter(|f| f.ends_with(".json"))
+        .filter(|f| f.ends_with(".json") && !f.ends_with(".store.json"))
         .map(|f| f.trim_end_matches(".json").to_string())
         .collect();
     files.sort();
@@ -254,7 +254,7 @@ pub(super) fn route(
             let path = edge.places.data.join(ns).join(format!("{file}.json"));
             let Some(Value::Map(records)) = std::fs::read_to_string(path)
                 .ok()
-                .and_then(|text| crate::json::read(&text).ok())
+                .and_then(|text| json::read(&text).ok())
             else {
                 return show(
                     &words(&file),
@@ -350,7 +350,7 @@ fn run(
 
 /// The test drive's outbox: each sign-in letter the stand-in sent, newest first, with its link.
 fn outbox(file: &std::path::Path) -> String {
-    let letters = std::fs::read_to_string(file).ok().and_then(|t| crate::json::read(&t).ok());
+    let letters = std::fs::read_to_string(file).ok().and_then(|t| json::read(&t).ok());
     let rows: Vec<String> = letters.as_ref().map(Value::list).unwrap_or(&[]).iter().rev()
         .filter(|l| l.str_at(&["subject"]) == Some("Your sign-in link"))
         .map(|l| {
@@ -400,6 +400,7 @@ mod tests {
             host: Host::default(),
             places: Places {
                 data: Default::default(),
+                format: pgc_ri2_runtime::storage::Format::Json,
                 ask: None,
             },
             evidence: Default::default(),

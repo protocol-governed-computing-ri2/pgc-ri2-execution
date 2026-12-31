@@ -4,11 +4,11 @@
 //! - **The manifest says what crosses.** The relay reads the manifest only from its sealed, accepted
 //!   snapshot, and copies only the events its subscriptions list.
 //! - **Each event enters the subscriber's trail in an entry of its own.** The subscriber's listener
-//!   then delivers it like any event, and the subscriber's own grant set grants the run.
+//!   then delivers it like any event, and the subscriber's own start path grants the run.
 //! - **Relaying again copies nothing new.** The relay skips each event the subscriber's trail holds
 //!   already, by its `event_id`.
 
-use pgc_ri2_runtime::{clock_ms, ms_of, relay, Places};
+use pgc_ri2_runtime::{clock_ms, ms_of, relay};
 use std::path::PathBuf;
 
 const USAGE: &str = "usage: relay <manifest snapshot> --data <dir> [--now <time>]";
@@ -46,7 +46,7 @@ fn go() -> Result<i32, String> {
         None => clock_ms(),
         Some(t) => ms_of(&t).ok_or_else(|| format!("--now {t} is no time such as 2026-12-11T09:00:00.000Z"))?,
     };
-    let copied = relay(&PathBuf::from(manifest), &Places { data: data.into(), ask: None }, now)?;
+    let copied = relay(&PathBuf::from(manifest), &PathBuf::from(data), now)?;
     for (subscriber, id) in &copied {
         println!("relayed {id} to {subscriber}");
     }

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgc-ri2-execution"
-version = "12.0.0"
+version = "13.0.0"
 description = "RI-2 runtime: runs and serves what a sealed snapshot declares, with WebAssembly components"
 readme = "README.md"
 requires-python = ">=3.10"

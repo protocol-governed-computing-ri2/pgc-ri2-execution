@@ -27,13 +27,12 @@
 //! | cases | Every run gives the outcome its case or input set expects. An effect writes one intent and one receipt, and the place holds the entry once exactly when the receipt says `mutated`. |
 //! | identity | The record names the component by its digest, a planted component differs from it, and the platform's component is the one its `PBCS` binds |
 
-mod json;
 mod mail_sets;
 
 use pgc_ri2_host::{secret_from_hex, Component, Effects, Host, Keyed, Run, Target, STAND_IN_SECRET};
 use pgc_ri2_snapshot_format::{accept, canonical, canonical_value, digest, from_canonical, Map, Value};
 use std::path::{Path, PathBuf};
-use pgc_ri2_runtime::fits_declared;
+use pgc_ri2_runtime::{fits_declared, json};
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
@@ -132,8 +131,8 @@ fn read_json(path: &Path) -> Result<Value, String> {
     json::read(&text).map_err(|e| format!("{}: {e}", path.display()))
 }
 
-/// The workflow outcomes each outcome of `contract` leads to.
-fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
+/// The workflow outcomes each outcome of the step that calls `component` leads to.
+fn leads_to(steps: &[Value], component: &str) -> Vec<(String, Vec<String>)> {
     fn ends(steps: &[Value], next: &Value, depth: usize, out: &mut Vec<String>) {
         if let Some(end) = next.str_at(&["end"]) {
             if !out.iter().any(|e| e == end) {
@@ -146,17 +145,21 @@ fn leads_to(steps: &[Value], contract: &str) -> Vec<(String, Vec<String>)> {
             }
         }
     }
-    let Some(step) = step_of(steps, contract) else { return Vec::new() };
-    step.get("on").map(Value::list).unwrap_or(&[]).iter().filter_map(|on| {
-        let outcome = on.str_at(&["outcome"])?.to_string();
+    let Some(step) = step_of(steps, component) else { return Vec::new() };
+    step.get("on").map(Value::list).unwrap_or(&[]).iter().flat_map(|on| {
         let mut out = Vec::new();
-        ends(steps, on.get("next")?, 0, &mut out);
-        Some((outcome, out))
+        ends(steps, on.get("next").unwrap_or(&Value::List(vec![])), 0, &mut out);
+        // one route may list several outcomes that lead to one place
+        let outcomes: Vec<String> = match on.get("outcome") {
+            Some(Value::List(several)) => several.iter().filter_map(Value::as_str).map(String::from).collect(),
+            one => one.and_then(Value::as_str).map(String::from).into_iter().collect(),
+        };
+        outcomes.into_iter().map(move |o| (o, out.clone()))
     }).collect()
 }
 
-fn step_of<'a>(steps: &'a [Value], contract: &str) -> Option<&'a Value> {
-    steps.iter().find(|s| s.str_at(&["contract"]) == Some(contract))
+fn step_of<'a>(steps: &'a [Value], component: &str) -> Option<&'a Value> {
+    steps.iter().find(|s| s.str_at(&["contract"]) == Some(component))
 }
 
 fn map(pairs: Vec<(&str, Value)>) -> Value {
@@ -310,12 +313,11 @@ fn check() -> Result<bool, String> {
     };
     let (_, workflow) = artifact(&a.snapshot, &a.workflow)?;
     let declaration = artifact_value.get("declaration").ok_or("the component declares nothing")?;
-    let realizes = declaration.str_at(&["realizes"]).ok_or("the component realizes no contract")?;
-    let outcomes = declaration.get("outcomes").map(Value::list).unwrap_or(&[]);
-    let steps = workflow.at(&["declaration", "steps"]).map(Value::list).unwrap_or(&[]);
-    let leads = leads_to(steps, realizes);
+    let outcomes = declaration.at(&["CC", "outcomes"]).map(Value::list).unwrap_or(&[]);
+    let steps = workflow.at(&["declaration", "ST"]).map(Value::list).unwrap_or(&[]);
+    let leads = leads_to(steps, &a.component);
     if leads.is_empty() {
-        return Err(format!("{} has no step for {realizes}", a.workflow));
+        return Err(format!("{} has no step for {}", a.workflow, a.component));
     }
 
     let host = Host::default();
@@ -351,7 +353,7 @@ fn check() -> Result<bool, String> {
     let mut found = Found::default();
     // a component imports only the doors its declaration uses, each under the import that door serves
     let mut allowed: Vec<String> = Vec::new();
-    for door in declaration.get("uses").map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
+    for door in declaration.at(&["BH", "uses"]).map(Value::list).unwrap_or(&[]).iter().filter_map(Value::as_str) {
         let (_, d) = artifact(&a.snapshot, door)?;
         allowed.push(format!("pgc.{}", d.str_at(&["declaration", "serves"]).ok_or_else(|| format!("{door} serves no import"))?));
     }
@@ -379,12 +381,12 @@ fn check() -> Result<bool, String> {
         }
     }
 
-    let deterministic = declaration.str_at(&["determinism"]) == Some("deterministic");
+    let deterministic = declaration.str_at(&["BH", "determinism"]) == Some("deterministic");
     let mut captured = Vec::new();
     let (ran, of) = if side_effect && serves == "keyed_hash" {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         keyed_sets(&a, &host, &component, platform, platform_digest, &module_digest, outcomes, deterministic, &mut found, &mut captured)?
-    } else if side_effect && declaration.str_at(&["effect", "reaches"]) == Some(MAIL_SERVER) {
+    } else if side_effect && declaration.str_at(&["BH", "effect", "reaches"]) == Some(MAIL_SERVER) {
         let (platform_digest, platform, _, _) = platform.as_ref().expect("a side effect has a platform component");
         mail_sets::run(&a, &host, &component, platform, platform_digest, &serves, &module_digest, outcomes, &mut found, &mut captured)?
     } else if side_effect {
@@ -505,7 +507,8 @@ fn check() -> Result<bool, String> {
                 found.add("cases", format!("{label}: expects `{expected}`; outcome `{outcome}` leads to {}", ends.join(", ")));
             }
             if let Some(gives) = expect.get("gives") {
-                if !outputs.0.iter().any(|(_, v)| v == gives) {
+                // everything the component gives, or one part of it, as `run-cases` compares it
+                if !outputs.0.iter().any(|(_, v)| v == gives) && gives.as_map() != Some(&outputs) {
                     found.add("cases", format!("{label}: no output equals what the case gives"));
                 }
             }

@@ -2,7 +2,7 @@
 //! the platform scheduler's listener, on demand (`3g` §7).
 //!
 //! - **With no option, it delivers what the domain's trail owes.** Each event goes to every
-//!   operation whose ingress listens for it, one delivery at a time, until the listener owes none.
+//!   operation whose start path listens for it, one delivery at a time, until the listener owes none.
 //!   The runtime does the same after every request, so this finds work only after a replay or a
 //!   release.
 //! - **`--release <event_id>` is the operator's release of a parked event (E4).** The listener then
@@ -55,7 +55,7 @@ fn go() -> Result<i32, String> {
     let [snapshot, domain] = <[String; 2]>::try_from(plain).map_err(|_| USAGE)?;
     let flag = |k: &str| flags.get(k).cloned().ok_or(USAGE.to_string());
     let snap = Snapshot::open_complete(&PathBuf::from(snapshot))?;
-    let mut places = Places { data: flag("data")?.into(), ask: None };
+    let mut places = Places::of(&snap, &PathBuf::from(flag("data")?), None)?;
     let evidence = PathBuf::from(flag("evidence")?);
     let fuel = flag("fuel")?.parse::<u64>().map_err(|e| format!("--fuel: {e}"))?;
     if let Some(m) = flags.get("federation") {

@@ -1,9 +1,9 @@
 //! The listener (`3g` §7): what a run an event starts needs, and the platform
 //! scheduler that delivers a domain's events to the operations they start.
 //!
-//! - **A grant admits each run an event starts.** The workflow's grant set holds one grant for each
-//!   path of its ingress, by the path's name. A grant for a request names the member it admits. A
-//!   grant with a condition holds the event to it. The decision joins the run's rules.
+//! - **A grant admits each run an event starts.** Each start path of a workflow is its own grant. A
+//!   path for a request names the member it admits. A path with a condition holds the event to it. The
+//!   decision joins the run's rules.
 //! - **The listener reads the domain's trail with one cursor per listening workflow and partition.**
 //!   It delivers in commit order within a partition, and partitions by the identifier of each
 //!   event's subject.
@@ -25,10 +25,9 @@
 //!   settles it as `not_taken` when the record has moved on since.
 //! - **Another member's event enters only as a relayed event** (`2g` §7). The relay
 //!   copies each event the federation's manifest subscribes into the subscriber's trail, in an
-//!   entry of its own. A member event path takes it like any event, and the subscriber's own
-//!   grant set grants the run.
+//!   entry of its own. A member event path takes it like any event, and grants the run itself.
 
-use crate::{canonical_value, command_grant, holds, int, list, map, records, refusal, s, said, serve_with, Asker, Caller, Host, Places, Ran, Snapshot};
+use crate::{canonical_value, command_grant, holds, int, list, map, of_path, records, refusal, s, said, serve_with, Asker, Caller, Host, Places, Ran, Snapshot};
 use pgc_ri2_conditions::from_value;
 use pgc_ri2_host::Component;
 use pgc_ri2_snapshot_format::{digest, Map, Value};
@@ -38,13 +37,13 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Instant;
 
-/// The event that starts a run, and the event path its ingress takes it through (`3g` §4).
+/// The event that starts a run, and the start path its workflow takes it through (`3g` §4).
 pub struct Cause {
     /// The event as the trail holds it, inside its envelope.
     pub event: Value,
-    /// The ingress's event path: the event, and how each input comes from what the event carries.
+    /// The path's trigger: the event, and how each input comes from what the event carries.
     pub path: Value,
-    /// The path's name, which its grant shares (T3).
+    /// The path's name.
     pub name: String,
 }
 
@@ -84,29 +83,22 @@ pub(crate) fn carried(event: &Value) -> Value {
     }).collect()))
 }
 
-/// The grant that admits a run an event starts. The workflow's grant set holds one grant for each
-/// path, and the runtime finds the one that shares the path's name (T3). A grant for a request admits
-/// one member, and refuses a request from any other (U2). A grant with a condition holds the event to
-/// the condition its constitution states. The decision joins the run's rules as `<binding>#<grant>`.
-/// An error is why the run stops: no binding, no grant for the path, or a binding that finds the
+/// The grant that admits a run an event starts: the one beside the start path the event reached. The grant
+/// of a request admits one member, and refuses a request from any other (U2). A grant with a condition
+/// holds the event to the condition its constitution states. The decision joins the run's rules as
+/// `<workflow>#GS/<path>`. An error is why the run stops: no such grant, or a workflow that finds the
 /// caller's account, since a run an event starts acts for no caller.
-pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, security: i64, class_of: &dyn Fn(&str) -> String) -> Result<(), String> {
-    if security == 0 {
-        return Err(format!("{} has no grant set, so no grant starts it", ran.workflow));
+pub(crate) fn standing_policy(snap: &Snapshot, ran: &mut Ran, c: &Cause, workflow: &Value, class_of: &dyn Fn(&str) -> String) -> Result<(), String> {
+    if command_grant(workflow).and_then(|g| g.get("account")).is_some() {
+        return Err(format!("{} finds the caller's account, and a run an event starts acts for no caller", ran.workflow));
     }
-    let binding = snap.name(security)?.to_string();
-    let b = snap.artifact(security)?;
-    ran.closure.insert(binding.clone());
-    if command_grant(b).and_then(|g| g.get("account")).is_some() {
-        return Err(format!("{binding} finds the caller's account, and a run an event starts acts for no caller"));
-    }
-    let grant = b.at(&["declaration", "grants"]).map(Value::list).unwrap_or(&[]).iter().find(|g| g.str_at(&["grant"]) == Some(c.name.as_str()))
-        .ok_or_else(|| format!("{binding} grants no run on {}", c.name))?;
-    let rule = format!("{binding}#{}", c.name);
+    let grant = of_path(workflow, "GS", &c.name)
+        .ok_or_else(|| format!("{} grants no run on {}", ran.workflow, c.name))?;
+    let rule = format!("{}#GS/{}", ran.workflow, c.name);
     // a request starts the run only for the member its grant names: an actor of kind `member` (U2)
-    if let Some(member) = grant.str_at(&["service", "from"]) {
+    if let Some(member) = grant.str_at(&["from"]) {
         if snap.actor_kind(member).map(|(_, name)| name).as_deref() != c.event.str_at(&["from"]) {
-            ran.says = Some(refusal(b));
+            ran.says = Some(refusal(workflow));
             ran.rules.push((rule.clone(), false));
             ran.outcome = "refused".into();
             ran.result_class = class_of("refused");
@@ -207,14 +199,14 @@ pub(crate) fn cursor_key(workflow: &str, partition: i64, source: &str) -> String
     format!("{workflow}#{partition}#{source}")
 }
 
-/// One listening atom: a workflow, the operation its ingress serves, and one event path of that
-/// ingress.
+/// One listening atom: a workflow, the operation it serves, and one of its start paths other than
+/// the command path.
 pub(crate) struct Listener {
     pub(crate) workflow: String,
-    /// The word of the workflow's subdomain, whose database keeps its listener part.
+    /// The word of the workflow's subdomain, whose place keeps its listener part.
     pub(crate) word: Option<String>,
     pub(crate) public: String,
-    /// The path's name in its ingress, which its grant shares (T3).
+    /// The path's name in its workflow.
     pub(crate) name: String,
     pub(crate) path: Value,
     /// True for a deadline path, which time events reach; false for an event path.
@@ -224,23 +216,21 @@ pub(crate) struct Listener {
     pub(crate) kind: &'static str,
 }
 
-/// Every listener of a domain, by workflow and then path, from the sealed ingresses.
+/// Every listener of a domain, by workflow and then path, from the sealed workflows.
 pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, String> {
     let mut workflows: Vec<&String> = snap.artifacts.keys().filter(|k| k.starts_with(&format!("{ns}::DBWF_"))).collect();
     workflows.sort();
     let mut out = Vec::new();
     for wf in workflows {
-        let Some(ingress) = snap.artifacts[wf].str_at(&["declaration", "ingress"]) else { continue };
-        let ing = snap.artifacts.get(ingress).ok_or_else(|| format!("the snapshot holds no {ingress}"))?;
-        let paths: Vec<(String, Value, &'static str)> = ing.at(&["declaration", "paths"]).map(Value::list).unwrap_or(&[]).iter()
+        let paths: Vec<(String, Value, &'static str)> = snap.artifacts[wf].at(&["declaration", "TI"]).map(Value::list).unwrap_or(&[]).iter()
             .filter_map(|p| ["event", "deadline", "service", "reply"].into_iter()
                 .find_map(|kind| p.get(kind).map(|e| (p.str_at(&["path"]).unwrap_or("").to_string(), e.clone(), kind)))).collect();
         if paths.is_empty() {
             continue;
         }
-        let at = *snap.ids_of(ingress).ok_or_else(|| format!("the plan names no address for {ingress}"))?;
-        let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("ingress")) == at)
-            .ok_or_else(|| format!("the plan serves no operation through {ingress}"))?;
+        let at = *snap.ids_of(wf).ok_or_else(|| format!("the plan names no address for {wf}"))?;
+        let entry = list(&snap.plan, "operations").iter().find(|o| int(o.get("workflow")) == at)
+            .ok_or_else(|| format!("the plan serves no operation through {wf}"))?;
         let public = snap.name(int(entry.get("operation")))?.to_string();
         out.extend(paths.into_iter().map(|(name, p, kind)| Listener { workflow: wf.clone(), word: crate::workflow_word(snap, wf), public: public.clone(), name, path: p, deadline: kind == "deadline", kind }));
     }
@@ -264,7 +254,7 @@ pub(crate) fn key_of(snap: &Snapshot, ev: &Value) -> String {
     if ev.get("entered_at").is_some() {
         return ev.str_at(&["record"]).unwrap_or("").to_string();
     }
-    let subject = ev.str_at(&["event"]).and_then(|e| snap.artifacts.get(e)).and_then(|e| e.str_at(&["declaration", "subject"]));
+    let subject = ev.str_at(&["event"]).and_then(|e| snap.event(e)).and_then(|e| e.str_at(&["subject"]));
     subject.and_then(|sub| ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(sub)))
         .and_then(|c| c.str_at(&["record"])).or_else(|| ev.str_at(&["event_id"])).unwrap_or("").to_string()
 }
@@ -372,7 +362,7 @@ pub(crate) fn takes(snap: &Snapshot, store: &records::RecordStore, log: &[Value]
     }
     let carried = when.str_at(&["carried"]).unwrap_or("");
     let event = ev.str_at(&["event"]).unwrap_or("");
-    let of = snap.artifacts.get(event).and_then(|e| e.str_at(&["declaration", "carries", carried, "of"]))
+    let of = snap.event(event).and_then(|e| e.str_at(&["carries", carried, "of"]))
         .ok_or_else(|| format!("{event} declares no {carried} the join waits on"))?;
     let kind = object_of(snap, of).ok_or_else(|| format!("the snapshot holds no {of}"))?;
     let id = ev.at(&["carries"]).map(Value::list).unwrap_or(&[]).iter().find(|c| c.str_at(&["state"]) == Some(carried))
@@ -413,7 +403,7 @@ pub fn raise_due(snap: &Snapshot, places_at: &Places, ns: &str, now: i64) -> Res
     if deadlines.is_empty() {
         return Ok(0);
     }
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    let mut store = records::RecordStore::open(places_at.store(ns))?;
     // the domain's own trail takes each time event, beside the trails of the runs
     let mut raised: BTreeSet<String> = store.every_entry().iter().filter_map(|e| e.str_at(&["time_event", "event_id"]).map(String::from)).collect();
     let mut count = 0;
@@ -492,7 +482,7 @@ pub(crate) fn next_delivery<'a>(snap: &Snapshot, ls: &'a [Listener], trails: &[(
 }
 
 /// The platform scheduler's listener (`3g` §7). It delivers every event the domain's
-/// trails hold to each operation whose ingress listens for it, one delivery at a time, until it owes
+/// trails hold to each operation whose start path listens for it, one delivery at a time, until it owes
 /// none. Each delivery is a run with its own execution record. Gives each run and its record.
 #[allow(clippy::too_many_arguments)]
 pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, overrides: &HashMap<String, Component>, ns: &str) -> Result<Vec<(Ran, String)>, String> {
@@ -501,11 +491,11 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         return Ok(Vec::new());
     }
     let (partitions, attempts) = listener_settings(snap)?;
-    let path = places_at.data.join(ns).join("domain.db");
+    let at = places_at.store(ns);
     let delivered = |store: &records::RecordStore, l: &Listener| list_of(&store.part_at(&store.place_of(l.word.as_deref()), "listener"), "deliveries").len();
     let mut out = Vec::new();
     loop {
-        let mut store = records::RecordStore::open(path.clone())?;
+        let mut store = records::RecordStore::open(at.clone())?;
         let trails = store.trails();
         let log: Vec<Value> = trails.iter().flat_map(|(_, l)| l.iter().cloned()).collect();
         let part_of = |l: &Listener| store.part_at(&store.place_of(l.word.as_deref()), "listener");
@@ -536,7 +526,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
         let cause = Cause { event: ev, path: l.path.clone(), name: l.name.clone() };
         out.push(serve_with(snap, host, places_at, evidence, &l.public, &Caller::declared(&caller, None), &request, fuel, overrides, Some(&cause), Some(&d), None)?);
         // each delivery commits its record, so the listener never owes the same attempt twice
-        if delivered(&records::RecordStore::open(path.clone())?, l) != before + 1 {
+        if delivered(&records::RecordStore::open(at.clone())?, l) != before + 1 {
             return Err(format!("the delivery of {} to {} did not commit", d.event_id, d.workflow));
         }
     }
@@ -548,7 +538,7 @@ pub fn deliver(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// record names the release.
 #[allow(clippy::too_many_arguments)]
 pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path, fuel: u64, overrides: &HashMap<String, Component>, ns: &str, event_id: &str) -> Result<Vec<(Ran, String)>, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    let mut store = records::RecordStore::open(places_at.store(ns))?;
     let holds = |place: &String| list_of(&store.part_at(place, "listener"), "parked").iter().any(|p| p.str_at(&["event_id"]) == Some(event_id));
     let place = store.places().into_iter().find(holds).ok_or_else(|| format!("no event {event_id} is parked"))?;
     let mut part = store.part_at(&place, "listener");
@@ -575,7 +565,7 @@ pub fn release(snap: &Snapshot, host: &Host, places_at: &Places, evidence: &Path
 /// that has settled the event drops the repeat by its delivery key, the workflow and the
 /// `event_id`, and a delivery record says so. Gives the number of repeats dropped.
 pub fn deliver_again(snap: &Snapshot, places_at: &Places, ns: &str, event_id: &str) -> Result<usize, String> {
-    let mut store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+    let mut store = records::RecordStore::open(places_at.store(ns))?;
     let ev = store.every_entry().iter().flat_map(events_in).find(|ev| ev.str_at(&["event_id"]) == Some(event_id))
         .ok_or_else(|| format!("no trail holds the event {event_id}"))?;
     let mut dropped = 0;
@@ -610,8 +600,8 @@ pub fn start_as_member(snap: &Snapshot, host: &Host, places_at: &Places, evidenc
         .ok_or_else(|| format!("{public} has no path {path} that a member's request or reply starts"))?;
     let contract = l.path.str_at(&["contract"]).unwrap_or("").to_string();
     // each start is a new event, so it names where the domain's store stands
-    let db = places_at.data.join(&ns).join("domain.db");
-    let sequence = if db.exists() { records::RecordStore::open(db)?.sequence() } else { 0 };
+    let at = places_at.store(&ns);
+    let sequence = if at.exists() { records::RecordStore::open(at)?.sequence() } else { 0 };
     let facts = vec![("from", s(from)), ("path", s(path)), ("sequence", Value::Int(sequence)), ("takes", Value::Map(request.clone()))];
     let id = digest(&canonical_value(&map(facts)).map_err(|r| r.0)?);
     let mut event = vec![("event_id", s(&id)), ("from", s(from))];
@@ -629,7 +619,7 @@ pub fn start_as_member(snap: &Snapshot, host: &Host, places_at: &Places, evidenc
 
 /// An interactive request (`2g` §7.3): the provider runs its service path for `contract` at
 /// once, for the member `from`, and the run gives its reply to the asking step alone. The provider's
-/// own grant set grants the run, as for a queued request. The run writes no reply entry, no
+/// own start path grants the run, as for a queued request. The run writes no reply entry, no
 /// request binding and no relay envelope, and its execution record keeps its outcome and never the
 /// reply's fields. Gives the outcome and only the fields the contract's reply for it gives, or
 /// nothing when the run stops or takes longer than `reply_within`.
@@ -693,7 +683,7 @@ pub(crate) fn resolved(snap: &Snapshot, places_at: &Places, ns: &str, workflow: 
         let Some(of) = snap.artifacts.get(workflow).and_then(|w| w.str_at(&["declaration", "intent", "inputs", input, "of"])) else { continue };
         let (object, _) = snap.record_type(of)?;
         let given = request.get(input).and_then(Value::as_str).unwrap_or("").to_string();
-        let store = records::RecordStore::open(places_at.data.join(ns).join("domain.db"))?;
+        let store = records::RecordStore::open(places_at.store(ns))?;
         for (id, _) in store.records_of(&object).0 {
             if crate::reference(&places_at.data, ns, from, &id)? == given {
                 request.insert(input.to_string(), s(&id));
@@ -716,7 +706,7 @@ pub fn asker(providers: Vec<(String, Snapshot)>, data: PathBuf, evidence: PathBu
         }
         let ns = contract.split("::").next().unwrap_or("");
         let (_, snap) = providers.iter().find(|(n, _)| n == ns)?;
-        let places = Places { data: data.clone(), ask: None };
+        let places = Places::of(snap, &data, None).ok()?;
         answer(snap, &Host::default(), &places, &evidence, fuel, ns, caller, contract, takes).ok().flatten()
     })
 }
@@ -763,13 +753,13 @@ pub(crate) fn with_about(log: &[Value], reply: Value) -> Result<Value, String> {
 
 /// The platform's relay (`2g` §7): it reads the manifest only from its sealed,
 /// accepted snapshot, and carries what [`relay_with`] says.
-pub fn relay(manifest: &Path, places_at: &Places, now: i64) -> Result<Vec<(String, String)>, String> {
+pub fn relay(manifest: &Path, data: &Path, now: i64) -> Result<Vec<(String, String)>, String> {
     use pgc_ri2_snapshot_format::accept;
     accept::check(manifest)?;
-    let decl = accept::artifacts(manifest)?.into_iter().map(|(_, a)| a)
-        .find(|a| a.str_at(&["envelope", "kind"]) == Some("manifest"))
-        .and_then(|a| a.get("declaration").cloned()).ok_or("the snapshot holds no manifest")?;
-    relay_with(&decl, places_at, now)
+    let sealed: Vec<Value> = accept::artifacts(manifest)?.into_iter().map(|(_, a)| a).collect();
+    let decl = sealed.iter().find(|a| a.str_at(&["envelope", "kind"]) == Some("manifest"))
+        .and_then(|a| a.get("declaration")).ok_or("the snapshot holds no manifest")?;
+    relay_with(decl, &Places { data: data.to_path_buf(), format: crate::format_in(sealed.iter())?, ask: None }, now)
 }
 
 /// What the relay carries under a manifest's declaration: each event a subscription lists, into the
@@ -786,13 +776,13 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         if !members.contains(publisher) || !members.contains(subscriber) {
             return Err(format!("the manifest subscribes {subscriber} to {publisher}, and one of them is no member"));
         }
-        let published: Vec<Value> = records::RecordStore::open(places_at.data.join(publisher).join("domain.db"))?.every_entry().iter()
+        let published: Vec<Value> = records::RecordStore::open(places_at.store(publisher))?.every_entry().iter()
             .flat_map(|e| e.at(&["announced"]).map(Value::list).unwrap_or(&[]).to_vec())
             .filter(|ev| ev.str_at(&["event"]) == Some(event)).collect();
         if published.is_empty() {
             continue;
         }
-        let mut store = records::RecordStore::open(places_at.data.join(subscriber).join("domain.db"))?;
+        let mut store = records::RecordStore::open(places_at.store(subscriber))?;
         let mut held: BTreeSet<String> = store.every_entry().iter().flat_map(events_in).filter_map(|ev| ev.str_at(&["event_id"]).map(String::from)).collect();
         for ev in published {
             let id = ev.str_at(&["event_id"]).unwrap_or("").to_string();
@@ -810,7 +800,7 @@ pub fn relay_with(decl: &Value, places_at: &Places, now: i64) -> Result<Vec<(Str
         if !members.contains(caller) || !members.contains(provider) {
             return Err(format!("the manifest lets {caller} ask {contract}, and {caller} or {provider} is no member"));
         }
-        let trail = |m: &str| records::RecordStore::open(places_at.data.join(m).join("domain.db"));
+        let trail = |m: &str| records::RecordStore::open(places_at.store(m));
         let entries = |m: &str, key: &str| -> Result<Vec<Value>, String> {
             Ok(trail(m)?.every_entry().iter().flat_map(|e| e.at(&[key]).map(|v| match v { Value::List(l) => l.clone(), one => vec![one.clone()] }).unwrap_or_default())
                 .filter(|x| x.str_at(&["contract"]) == Some(contract)).collect())
@@ -889,7 +879,7 @@ fn entries_of(log: &[Value], key: &str, contract: &str) -> Vec<Value> {
 /// is about, and each reply `me` gave to a permitted request. Each item is `{entry, kind, to}`, where
 /// `entry` is the copy [`relay_with`] writes into the receiver's trail.
 pub fn outbox(decl: &Value, places_at: &Places, me: &str) -> Result<Vec<Value>, String> {
-    let log = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?.every_entry();
+    let log = records::RecordStore::open(places_at.store(me))?.every_entry();
     let item = |kind: &str, to: &str, entry: Value| map(vec![("entry", entry), ("kind", s(kind)), ("to", s(to))]);
     let mut out = Vec::new();
     for sub in decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]) {
@@ -942,7 +932,7 @@ pub fn inbox(decl: &Value, places_at: &Places, me: &str, from: &str, item: &Valu
     let id = entry.str_at(&["event_id"]).unwrap_or("").to_string();
     let permits = decl.at(&["requests"]).map(Value::list).unwrap_or(&[]);
     let permitted = |caller: &str, contract: &str| permits.iter().any(|p| p.str_at(&["caller"]) == Some(caller) && p.str_at(&["contract"]) == Some(contract));
-    let mut store = records::RecordStore::open(places_at.data.join(me).join("domain.db"))?;
+    let mut store = records::RecordStore::open(places_at.store(me))?;
     let log = store.every_entry();
     let (key, held) = match item.str_at(&["kind"]) {
         Some("event") => {

@@ -19,8 +19,8 @@
 //!   operation only another member starts has no command grant, so no page offers it.
 //! - **An operation's form** draws a control per entry the intent declares: a yes or no entry is a
 //!   Yes/No choice set to its declared default, a required entry is marked, and each carries the
-//!   ingress's description.
-//! - **The result** shows the outcome, the egress's message and the public response, and names the
+//!   command path's description.
+//! - **The result** shows the outcome, the workflow's message and the public response, and names the
 //!   execution record. A refusal shows the rule's message.
 //! - **A domain's views,** the files the platform writes beside its store, open read-only to a name
 //!   that may list the domain's records.
@@ -72,8 +72,6 @@ use pgc_ri2_runtime::link::Link;
 use pgc_ri2_runtime::{answer, clock_ms, deliver, federated, inbox, manifest_of, narrowed, outbox, raise_due, readiness, recover, relay_with, serve, Places, Snapshot};
 use pgc_ri2_snapshot_format::{canonical, from_canonical, Map, Value};
 
-#[path = "../../checks/src/json.rs"]
-mod json;
 mod pages;
 mod people;
 mod signin;
@@ -240,7 +238,7 @@ fn node_of(dep: &Deployment) -> Result<(Served, Option<Pages>), String> {
     println!("node {} of {} runs {}", here.name, dep.name, here.members.join(", "));
     let ask = dep.asker(&domains, link.as_ref())?;
     Ok((Served {
-        domains, places: Places { data: here.data.clone(), ask: Some(ask) }, evidence: here.evidence.clone(), fuel: here.fuel,
+        places: Places::shared(&domains, &here.data, Some(ask))?, domains, evidence: here.evidence.clone(), fuel: here.fuel,
         link, manifest: Some(dep.decl.clone()), link_at: here.link,
     }, here.pages.clone()))
 }
@@ -255,13 +253,11 @@ fn named(plain: &[String], flags: &HashMap<String, String>) -> Result<(Served, O
         return Err(format!("--{k} is not a flag of serve. {USAGE}"));
     }
     let port: u16 = flags.get("port").map(|p| p.parse().map_err(|e| format!("--port: {e}"))).transpose()?.unwrap_or(7879);
-    let mut places = Places { data: flag("data")?.into(), ask: None };
-    let (evidence, fuel): (PathBuf, u64) = (flag("evidence")?.into(), flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?);
-    let mut domains = Vec::new();
-    for dir in plain {
-        let snap = Snapshot::open_complete(&PathBuf::from(dir))?;
-        ready(&snap, &places.data, &evidence)?;
-        domains.push(snap);
+    let (data, evidence, fuel): (PathBuf, PathBuf, u64) = (flag("data")?.into(), flag("evidence")?.into(), flag("fuel")?.parse().map_err(|e| format!("--fuel: {e}"))?);
+    let domains = plain.iter().map(|dir| Snapshot::open_complete(&PathBuf::from(dir))).collect::<Result<Vec<_>, _>>()?;
+    let mut places = Places::shared(&domains, &data, None)?;
+    for snap in &domains {
+        ready(snap, &data, &evidence)?;
     }
     let manifest = flags.get("federation").map(|m| manifest_of(&PathBuf::from(m))).transpose()?;
     if let Some(m) = flags.get("federation") {
@@ -452,7 +448,7 @@ fn linked(edge: &Edge, link: &Link, from: &str, me: &str, path: &str, body: &str
                 return refused(format!("the manifest permits {from} no ask of {contract}"));
             }
             let takes = v.get("takes").and_then(Value::as_map).cloned().unwrap_or_default();
-            let places = Places { data: edge.places.data.clone(), ask: None };
+            let places = Places { ask: None, ..edge.places.clone() };
             let reply = match answer(snap, &edge.host, &places, &edge.evidence, edge.fuel, me, from, &contract, &takes) {
                 Ok(Some((outcome, gives))) => map(vec![("gives", Value::Map(gives)), ("outcome", Value::Str(outcome))]),
                 Ok(None) => Value::Map(Map::default()),

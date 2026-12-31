@@ -4,10 +4,8 @@
 //! The federation's cases forge posts with it: from a key no node holds, for another recipient, or under
 //! no permit. It makes the private key when the file is missing, as a stranger would. No node uses it.
 
-#[path = "json.rs"]
-mod json;
 
-use pgc_ri2_runtime::link;
+use pgc_ri2_runtime::{json, link};
 use pgc_ri2_snapshot_format::{canonical, signature};
 use std::path::PathBuf;
 use std::time::Duration;

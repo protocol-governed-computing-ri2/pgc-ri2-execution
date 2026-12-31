@@ -40,11 +40,11 @@
 //! step misses.
 
 mod given;
-mod json;
 
 use pgc_ri2_host::Host;
 use pgc_ri2_runtime::records::RecordStore;
-use pgc_ri2_runtime::{activate, clock_ms, deliver, deliver_again, federated, manifest_of, person_at, raise_due, recover, relay, serve_identified, Caller, Places, Snapshot};
+use pgc_ri2_runtime::storage::Store;
+use pgc_ri2_runtime::{activate, clock_ms, deliver, deliver_again, federated, json, manifest_of, person_at, raise_due, recover, relay, serve_identified, Caller, Places, Snapshot};
 use pgc_ri2_snapshot_format::{canonical_value, digest, names, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
@@ -122,11 +122,6 @@ fn go() -> Result<bool, String> {
         return Err(format!("--vary names no way. {USAGE}"));
     }
     let story = json::read(&std::fs::read_to_string(&scenario).map_err(|e| format!("{scenario}: {e}"))?).map_err(|e| format!("{scenario}: {e}"))?;
-    let holds = std::fs::read_dir(&data).into_iter().flatten().flatten().any(|e| e.path().join("domain.db").exists());
-    if holds {
-        println!("refused: {} holds records already. A scenario starts from an empty data folder", data.display());
-        return Ok(false);
-    }
     std::fs::create_dir_all(&data).map_err(|e| format!("{}: {e}", data.display()))?;
 
     // each member's release, opened once, by the seal the manifest pins
@@ -136,11 +131,15 @@ fn go() -> Result<bool, String> {
     for m in decl.at(&["members"]).map(Value::list).unwrap_or(&[]) {
         members.insert(text(m, "domain"), Snapshot::open_complete(&names::locate(&store, &text(m, "seal"))?)?);
     }
+    if members.iter().map(|(m, snap)| snap.store(&data, m)).collect::<Result<Vec<_>, _>>()?.iter().any(Store::exists) {
+        println!("refused: {} holds records already. A scenario starts from an empty data folder", data.display());
+        return Ok(false);
+    }
     let mut places: BTreeMap<String, Places> = BTreeMap::new();
     for (m, snap) in &members {
         activate(snap, &data, &HashMap::new())?;
         let ask = federated(&manifest, &[snap], &data, &evidence, fuel)?;
-        places.insert(m.clone(), Places { data: data.clone(), ask: Some(ask) });
+        places.insert(m.clone(), Places::of(snap, &data, Some(ask))?);
         recover(snap, &data, &evidence)?;
     }
     let mut subscribers: BTreeSet<String> = decl.at(&["subscriptions"]).map(Value::list).unwrap_or(&[]).iter().map(|s| text(s, "subscriber")).collect();
@@ -162,7 +161,7 @@ fn go() -> Result<bool, String> {
         let (mut got, mut quiet) = (Vec::new(), 0);
         for round in 0..5 * turn {
             for _ in 0..if twice { 2 } else { 1 } {
-                relay(&manifest, &Places { data: data.clone(), ask: None }, now)?;
+                relay(&manifest, &data, now)?;
             }
             let before = got.len();
             for (_, sub) in order.iter().enumerate().filter(|(i, _)| !late || round % turn == *i) {
@@ -174,7 +173,7 @@ fn go() -> Result<bool, String> {
                 }
                 if twice {
                     let mut ids = BTreeSet::new();
-                    RecordStore::open(data.join(sub).join("domain.db"))?.every_entry().iter().for_each(|e| event_ids(e, &mut ids));
+                    RecordStore::open(at.store(sub))?.every_entry().iter().for_each(|e| event_ids(e, &mut ids));
                     for id in ids {
                         // an identity an entry only cites belongs to another member's trail
                         match deliver_again(snap, at, sub, &id) {
@@ -269,8 +268,8 @@ fn go() -> Result<bool, String> {
         let after = settle(clock_ms() + if vary == Some("late") { 47 } else { 40 } * DAY)?;
         println!("{} deadlines and what followed them: {}", after.len(), after.iter().map(|(op, outcome, _)| format!("{op} {outcome}")).collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join(", "));
         let mut held = Map::default();
-        for m in members.keys() {
-            held.insert(m.clone(), Value::Map(RecordStore::open(data.join(m).join("domain.db"))?.part("records")));
+        for (m, at) in &places {
+            held.insert(m.clone(), Value::Map(RecordStore::open(at.store(m))?.part("records")));
         }
         let bytes = canonical_value(&Value::Map(held)).map_err(|r| r.0)?;
         std::fs::write(data.join("FINAL_RECORDS.json"), &bytes).map_err(|e| e.to_string())?;
