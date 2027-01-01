@@ -2111,7 +2111,7 @@ fn attempt(snap: &Snapshot, host: &Host, places_at: &Places, public: &str, calle
     } else {
         // a run whose outcome declines keeps none of its record changes: when a later create of the
         // run finds its value in use, the creates before it leave nothing behind (F8)
-        if matches!(ran.result_class.as_str(), "refused" | "invalid" | "unavailable") {
+        if matches!(ran.result_class.as_str(), "refused" | "unavailable") {
             sc.store.discard();
         }
         ran.announced = snap.announced(&ran.workflow, &ran.outcome, &sc.store.changes());

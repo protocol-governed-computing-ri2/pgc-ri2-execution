@@ -4,7 +4,7 @@ use pgc_ri2_runtime::Ran;
 pub(crate) fn outcome(ran: &Ran, record: &str) -> String {
     let style = match ran.result_class.as_str() {
         "accepted" if ran.failure.is_none() => "accepted",
-        "refused" | "invalid" | "unavailable" => "bad",
+        "refused" | "unavailable" => "bad",
         _ => "neutral",
     };
     let mut body = format!(
