@@ -2,7 +2,7 @@
 //!
 //! **A mailbox is one account at one mail server.** The platform reads it over IMAP and sends from
 //! it over SMTP. The account's details come from a secrets file the person writes once, at first
-//! start (C6-4). The file stays out of every snapshot, ledger, request and record.
+//! start. The file stays out of every snapshot, ledger, request and record.
 //!
 //! The crate offers four operations, the ones the platform's doors take:
 //!
@@ -15,7 +15,7 @@
 //!
 //! Every call opens its own connection, and stops after the deadline the platform's environment
 //! profile names (B-6). The crate also holds a stand-in mail server (`standin`), which run cases and
-//! component checks use in place of a real one (C6-6).
+//! component checks use in place of a real one.
 
 mod b64;
 mod imap;

@@ -1,4 +1,4 @@
-//! The input sets of a side effect whose place is a mail server (C6-3, C6-6).
+//! The input sets of a side effect whose place is a mail server (C6-3).
 //!
 //! Each set names its `inputs`, the `mailbox` a stand-in mail server holds (`pgc_ri2_runtime::outside::stand_in`),
 //! the outcome it `expect`s, and may name what the stand-in holds `after`: each inbox message's

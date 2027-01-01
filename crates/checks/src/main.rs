@@ -11,7 +11,7 @@
 //!
 //! - **through the effect component** (`mutate_external`), against a scratch log and place;
 //! - **through either door to a mail server**, when its `effect` reaches one, against a
-//!   scratch log and a stand-in mail server that holds the set's `mailbox` (C6-6). The set's
+//!   scratch log and a stand-in mail server that holds the set's `mailbox`. The set's
 //!   `after`, when given, is what the stand-in must hold afterwards ([`mail_sets`]);
 //! - **through the keyed-hash component** (`keyed_hash`), with the stand-in secret, so the set states
 //!   the exact hashes it expects. No reply may hold the secret (C14).

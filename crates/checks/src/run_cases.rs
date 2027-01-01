@@ -37,8 +37,8 @@
 //!
 //! **A case whose operation reaches a mail server** names its `mailbox`: the `place` it is bound to,
 //! what the mailbox holds `given`, and what it must hold `after`. The run reaches a stand-in mail
-//! server that holds the given mailbox, through a secrets file at `<data>/<domain>/<place>.secrets`
-//! (C6-6). The execution record must hold none of the mailbox's content and none of the request's
+//! server that holds the given mailbox, through a secrets file at `<data>/<domain>/<place>.secrets`.
+//! The execution record must hold none of the mailbox's content and none of the request's
 //! values (C6-5).
 //!
 //! **Every execution record of such a case holds no content (C-5).** Its `captured_inputs` name the

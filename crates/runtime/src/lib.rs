@@ -475,6 +475,7 @@ impl Snapshot {
         snap.check_plan().map_err(|e| format!("the execution plan does not hold: {e}"))?;
         snap.requirements_met(&Host::default())?;
         promises::no_signing_key(&snap)?;
+        promises::operating_model_kept(snap.artifacts.values())?;
         Ok(snap)
     }
 
@@ -2015,7 +2016,7 @@ const REQUEST_IDENTITY: &str = "/request_identity";
 /// Whether a bound request identity has passed the time the platform keeps it good (C15-4). The
 /// platform never drops a binding, so a late repeat is refused and never runs as a new request.
 fn expired(snap: &Snapshot, bound: &Value) -> Result<bool, String> {
-    let lasts = snap.artifacts.values().find(|a| a.str_at(&["envelope", "kind"]) == Some("delivery")).and_then(|a| a.at(&["declaration", "identity_lasts"]));
+    let lasts = snap.artifacts.values().find(|a| a.str_at(&["envelope", "kind"]) == Some("operating_model")).and_then(|a| a.at(&["declaration", "delivery", "identity_lasts"]));
     let (Some(lasts), Some(at)) = (lasts, bound.str_at(&["bound_at"])) else { return Ok(false) };
     let since = ms_of(at).ok_or_else(|| format!("a request identity is bound at {at}, which is no time"))?;
     let now = ms_of(&now_ms()).ok_or("the clock gives no time")?;
@@ -3780,7 +3781,7 @@ mod tests {
     fn a_service_request_crosses_once_and_its_reply_settles_the_record() {
         let data = std::env::temp_dir().join(format!("pgc-ri2-request-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&data);
-        let listener = || artifact("delivery", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]);
+        let listener = || artifact("operating_model", vec![("delivery", map(vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]))]);
         let field = |n: &str| map(vec![("name", s(n)), ("required", Value::Bool(true)), ("type", s("text"))]);
         let txt = || map(vec![("holds", s("text"))]);
         let routes = |w: &dyn Fn(&str) -> Value, ok: &[&str], end: &str| Value::List(["created", "updated", "duplicate", "not_found", "out_of_state", "conflict", "refused"].iter()
@@ -4286,7 +4287,7 @@ mod tests {
     fn a_request_identity_expires_and_its_repeat_is_refused() {
         let state = with_users("expiry", &["head keeper"]);
         let mut snap = separated(vec![]);
-        snap.artifacts.insert("platform::PBDY_TEST".into(), artifact("delivery", vec![("identity_lasts", Value::Int(60))]));
+        snap.artifacts.insert("platform::PBOM_TEST".into(), artifact("operating_model", vec![("delivery", map(vec![("identity_lasts", Value::Int(60))]))]));
         let (places, ann) = (names(&state), Caller::signed_in("ann", Some("head keeper")));
         let ask = |id: &str| run_with(&snap, &Host::default(), &places, "close", &ann, &Map(vec![("user".into(), s("2"))]), 1_000_000, &HashMap::new(), None, None, Some(id), None).unwrap();
         let first = ask("a");
@@ -4570,7 +4571,7 @@ mod tests {
             ("p::DBSC_ADDRESS", artifact("service_contract", vec![("service", s("address")), ("delivery", s("interactive")), ("reply_within", Value::Int(30)),
                 ("replies", Value::List(vec![map(vec![("outcome", s("found_it")), ("gives", map(vec![("address", map(vec![("holds", s("text"))]))]))])]))])),
             ("p::DBSC_QUEUED", artifact("service_contract", vec![("delivery", s("queued")), ("reply_within", Value::Int(30)), ("replies", Value::List(vec![]))])),
-            ("platform::PPLS_LISTENER", artifact("delivery", vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))])),
+            ("platform::PPLS_LISTENER", artifact("operating_model", vec![("delivery", map(vec![("partitions", Value::Int(1)), ("attempts", Value::Int(3))]))])),
         ], |w| map(vec![("debug_log", Value::Int(0)),
             ("operations", Value::List(vec![operation(w("add"), 1), operation(w("resolve"), 2)])),
             ("workflows", Value::List(vec![

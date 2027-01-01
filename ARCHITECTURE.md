@@ -76,6 +76,32 @@ outcome or an output its contract does not give.
 
 **The runtime writes one record for every run,** and a refusal's record is as full as a success's.
 
+### What the platform declares, and what the runtime fixes
+
+The operating model (`PBOM`) says how one platform runs. **The runtime refuses a release whose operating model declares
+what it does not keep.** It compares five fields when it opens a release, in `crates/runtime/src/promises.rs`:
+
+| Field | What the runtime keeps |
+|---|---|
+| `placement.isolation` | A fresh WebAssembly instance for each component run |
+| `scheduling.schedule` | One node works each domain, and its committed runs give the result of some order, one after another |
+| `budget.budgets` | A fuel limit whose exhaustion a step can route |
+| `external_effects.answers_in_evidence` | The identifiers and outcomes of an outside answer, never its content |
+| `evidence_store.protection` | A hash chain for each subdomain's execution records |
+
+**Some things are the same on every platform,** so no platform declares them:
+
+- A run takes its steps one after another. No workflow declares two steps independent.
+- A node accepts each snapshot itself, before it runs anything from it.
+- To move to a new release, the operator stops the node, activates the release, and starts the node on it.
+- Each node keeps its evidence in the folder that its deployment file names.
+- The credentials of an outside system stand in a secrets file beside the domain's data. No snapshot, ledger, request
+  or record holds them.
+- A run case reaches a stand-in in place of a live outside system.
+- A run that a crash stops before its commit leaves no change. The platform records no open attempt. A platform that
+  recorded one would hold the door `PBCS_RECORD_ATTEMPT`.
+- Every change to an outside system runs under intent, receipt and reconcile, through the door `PBCS_MUTATE_EXTERNAL`.
+
 ## 4. State: the eight state operations
 
 **Only the platform's state operations read and change records** (D104). No component reaches a record,
@@ -153,11 +179,18 @@ seals it, and the release process then calls `UPDATE_RECORD_TYPE`. The store kee
 definition needed to interpret existing records and old evidence.
 
 **The platform makes the safe changes, and refuses any other** (law S14). A safe change is one that
-every stored record already meets: a new optional field, a field that becomes optional, or a new
-state. Each new optional field takes its empty value in every record: empty text, or `false` for a yes
+every stored record already meets:
+
+| A new release may | It may not |
+|---|---|
+| Add an optional field that holds text, or yes or no | Add a required field, or one with no empty value |
+| Make a required field optional, or end a unique rule | Make a field required, give it a unique rule, or change its type, role, form or reference |
+| Add a state | Drop a field, or a state in which a record can rest |
+| Retire a record type once none of its records remains | Change what identifies a record, who owns it or which subdomain keeps it |
+
+Each new optional field takes its empty value in every record: empty text, or `false` for a yes
 or no value. Each migrated record gains one revision. Construction compares each record type with the
-release before it. It refuses a change that drops a field, changes a field's type, makes a field
-required or drops a state a record may stand in. `UPDATE_RECORD_TYPE` checks the store itself at
+release before it, and refuses any other change. `UPDATE_RECORD_TYPE` checks the store itself at
 activation. `DELETE_RECORD_TYPE` retires a type once no record of it remains.
 
 **Only a successor release changes a record type.** The store records the release that established
@@ -351,7 +384,7 @@ instructions.
 
 ### The event's envelope
 
-The platform declares the envelope once, in its evidence store (`PBED`). The runtime adds these fields
+The platform declares the envelope once, in the `evidence_store` section of its operating model (`PBOM`). The runtime adds these fields
 to every event:
 
 | Group | Fields | Filled from |

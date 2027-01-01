@@ -10,10 +10,13 @@
 //!
 //! A process that finds a promise broken refuses to start, and names the promise. A platform whose
 //! profile makes no such promise gets no check.
+//!
+//! The operating model makes promises too. `operating_model_kept` compares five of its fields with what this
+//! runtime does, and refuses a release that declares anything else (D227).
 
 use std::path::Path;
 
-use pgc_ri2_snapshot_format::{digest, from_canonical, signature};
+use pgc_ri2_snapshot_format::{digest, from_canonical, signature, Value};
 
 use crate::{Snapshot, TRUST};
 
@@ -28,6 +31,29 @@ impl Snapshot {
         self.artifacts.values().filter(|a| a.str_at(&["envelope", "kind"]) == Some("environment_profile"))
             .any(|a| ["placement", "isolation"].iter().any(|f| a.at(&["declaration", f]).is_some_and(|l| l.strs().contains(&promise))))
     }
+}
+
+/// The fields of the operating model that somebody relies on, each with the values this runtime keeps.
+const KEPT: [(&str, &str, &[&str]); 5] = [
+    ("placement", "isolation", &["wasm_instance_per_execution"]),
+    ("scheduling", "schedule", &["serial_in_each_domain", "serial_one_worker"]),
+    ("budget", "budgets", &["deterministic_with_routable_exhaustion"]),
+    ("external_effects", "answers_in_evidence", &["identifiers_and_outcomes"]),
+    ("evidence_store", "protection", &["hash_chain"]),
+];
+
+/// Every operating model the release seals declares only what this runtime keeps. A policy snapshot
+/// seals none, so it has nothing to compare.
+pub(crate) fn operating_model_kept<'a>(artifacts: impl Iterator<Item = &'a Value>) -> Result<(), String> {
+    for a in artifacts.filter(|a| a.str_at(&["envelope", "kind"]) == Some("operating_model")) {
+        for (section, field, kept) in KEPT {
+            let word = a.str_at(&["declaration", section, field]).unwrap_or("nothing");
+            if !kept.contains(&word) {
+                return Err(format!("the platform's operating model declares {word} for {section}.{field}, which this runtime does not keep"));
+            }
+        }
+    }
+    Ok(())
 }
 
 fn broken(promise: &str, why: String) -> String {
@@ -163,5 +189,29 @@ mod tests {
         });
         assert!(whole(&head, &evidence).is_ok());
         std::fs::remove_dir_all(&t).unwrap();
+    }
+
+    /// An operating model that says what the runtime keeps opens, and each false word is refused by name.
+    #[test]
+    fn the_operating_model_declares_only_what_the_runtime_keeps() {
+        let model = |words: [&str; 5]| {
+            let sections: Vec<String> = KEPT.iter().zip(words).map(|((s, f, _), w)| format!("\"{s}\":{{\"{f}\":\"{w}\"}}")).collect();
+            let mut sections = sections;
+            sections.sort();
+            from_canonical(format!("{{\"declaration\":{{{}}},\"envelope\":{{\"kind\":\"operating_model\"}}}}", sections.join(",")).as_bytes()).map_err(|r| r.0).unwrap()
+        };
+        let true_words = KEPT.map(|(_, _, kept)| kept[0]);
+        assert!(operating_model_kept([model(true_words)].iter()).is_ok());
+        let mut other = true_words;
+        other[1] = "serial_one_worker";
+        assert!(operating_model_kept([model(other)].iter()).is_ok());
+        assert!(operating_model_kept([].iter()).is_ok(), "a policy snapshot seals no operating model");
+        for (i, false_word) in ["process", "parallel_several_workers", "none", "whole_answer", "none"].into_iter().enumerate() {
+            let mut words = true_words;
+            words[i] = false_word;
+            let said = operating_model_kept([model(words)].iter()).unwrap_err();
+            let (section, field, _) = KEPT[i];
+            assert!(said.contains(&format!("{false_word} for {section}.{field}")), "{said}");
+        }
     }
 }

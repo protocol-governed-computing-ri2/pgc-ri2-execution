@@ -1,4 +1,4 @@
-//! A stand-in mail server for run cases and component checks (platform ledger C6-6).
+//! A stand-in mail server for run cases and component checks.
 //!
 //! It serves one mailbox on `127.0.0.1`, over plain TCP: IMAP on one port and SMTP on another. It
 //! answers exactly the commands this crate's client sends, so a run case exercises the same client

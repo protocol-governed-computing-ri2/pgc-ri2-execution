@@ -239,8 +239,8 @@ pub(crate) fn listeners(snap: &Snapshot, ns: &str) -> Result<Vec<Listener>, Stri
 
 /// The platform's listener settings (C15): its partitions and the attempts a delivery gets.
 pub(crate) fn listener_settings(snap: &Snapshot) -> Result<(i64, i64), String> {
-    let decl = snap.artifacts.values().find(|a| a.str_at(&["envelope", "kind"]) == Some("delivery"))
-        .and_then(|a| a.get("declaration")).ok_or("the domain's events start operations, and the snapshot holds no listener (C15)")?;
+    let decl = snap.artifacts.values().find(|a| a.str_at(&["envelope", "kind"]) == Some("operating_model"))
+        .and_then(|a| a.at(&["declaration", "delivery"])).ok_or("the domain's events start operations, and the snapshot holds no listener (C15)")?;
     let (p, a) = (int(decl.get("partitions")), int(decl.get("attempts")));
     if p < 1 || a < 1 {
         return Err(format!("the listener declares {p} partitions and {a} attempts; each must be at least 1"));
