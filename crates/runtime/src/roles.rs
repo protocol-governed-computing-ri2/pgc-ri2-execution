@@ -2,7 +2,7 @@
 //! them beside the domain's records, in the store's `roles` part: one entry per principal and role,
 //! keyed by the domain's own reference for the principal, so the store holds no name.
 //!
-//! - **Only the domain owner assigns or revokes.** The domain's authority names its owner (B-2).
+//! - **Only the domain's stakeholder assigns or revokes.** The domain's authority holds their address.
 //! - **A role is one the domain declares,** an actor of kind `role` (B-4).
 //! - **A principal never holds two roles the domain's constitution keeps apart** (B-9).
 //! - **Each change, admitted or refused, writes a `role_change` record** into the evidence: who,

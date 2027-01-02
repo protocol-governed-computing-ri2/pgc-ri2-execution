@@ -539,13 +539,13 @@ the server shows its sent letters at `/outbox`.
 Who holds which role is authority, not business data, so no domain writes or declares it. The
 platform keeps each domain's holdings in the `roles` part of its store, keyed by the domain's own
 reference for the principal. Two platform operations change them, `roles assign` and `roles revoke`,
-and only the domain owner runs them. Each writes a `role_change` record into the evidence: who,
+and only the domain's stakeholder runs them. Each writes a `role_change` record into the evidence: who,
 which role, by whom, and the commit it took effect at. A holding lasts until revoked. A domain trusts
 only its own holdings: `web_shop` never takes a role from `web_contacts`.
 
-The domain's authority names its owner. The owner holds `domain owner` with no record, and assigns
-every other role by a run. A CR changes policy. An owner is replaced by a run that the federation
-steward co-signs, which RI-2 does not offer yet.
+The domain's authority holds its stakeholder's address. The stakeholder needs no role record, and assigns
+every other role by a run. A CR changes policy. A new stakeholder takes over by a declared act that the
+system architect also signs, which RI-2 does not offer yet.
 
 ### The People and roles page
 
