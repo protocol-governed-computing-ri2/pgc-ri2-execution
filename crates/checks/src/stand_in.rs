@@ -1,5 +1,5 @@
 //! `stand-in <mailbox.json> --secrets <file> [--sent <sent.json>]`: serve a stand-in mail server
-//! until stopped (C6-6).
+//! until stopped.
 //!
 //! It starts the stand-in on two free ports of `127.0.0.1`, holding the mailbox the file gives, in
 //! the form run cases name a `mailbox`'s `given`. It writes the secrets file that reaches it, so a

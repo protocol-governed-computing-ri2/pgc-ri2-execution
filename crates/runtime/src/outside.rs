@@ -179,7 +179,7 @@ pub fn holds(mailbox: &Mailbox, asks: Option<&str>, key: &str) -> Option<bool> {
     }
 }
 
-/// The address and password every stand-in mailbox takes (C6-6).
+/// The address and password every stand-in mailbox takes.
 pub const STAND_IN_ADDRESS: &str = "owner@example.org";
 pub const STAND_IN_PASSWORD: &str = "stand-in-password";
 

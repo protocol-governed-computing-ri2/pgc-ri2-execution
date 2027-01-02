@@ -66,7 +66,8 @@ unknown address, a route to no step, or a step no route reaches.
 6. **Whose record it is.** When the guard asks that, the workflow's first step reads the record under it.
    So a stranger hears nothing about the entries they sent. Construction refuses a workflow in another
    order (law G10), and the runtime follows the order it finds.
-7. **The rules.** A check step evaluates the constitution's rules in the condition language.
+7. **The rules.** A check step runs the tests that the workflow's `GD` lists for it, in their order: the workflow's own
+   guards, and the tests of the domain's constitution on the entries the workflow names. The first that fails refuses.
 8. **The guard, again.** A state operation tests its guard before it answers anything about the record.
 
 **Each step then routes one outcome,** to a later step or to the end of the run. A run that cannot go on
@@ -74,6 +75,32 @@ stops with a closure failure, never a guess. Examples are a trap, a component ou
 outcome or an output its contract does not give.
 
 **The runtime writes one record for every run,** and a refusal's record is as full as a success's.
+
+### What the platform declares, and what the runtime fixes
+
+The operating model (`PBOM`) says how one platform runs. **The runtime refuses a release whose operating model declares
+what it does not keep.** It compares five fields when it opens a release, in `crates/runtime/src/promises.rs`:
+
+| Field | What the runtime keeps |
+|---|---|
+| `placement.isolation` | A fresh WebAssembly instance for each component run |
+| `scheduling.schedule` | One node works each domain, and its committed runs give the result of some order, one after another |
+| `budget.budgets` | A fuel limit whose exhaustion a step can route |
+| `external_effects.answers_in_evidence` | The identifiers and outcomes of an outside answer, never its content |
+| `evidence_store.protection` | A hash chain for each subdomain's execution records |
+
+**Some things are the same on every platform,** so no platform declares them:
+
+- A run takes its steps one after another. No workflow declares two steps independent.
+- A node accepts each snapshot itself, before it runs anything from it.
+- To move to a new release, the operator stops the node, activates the release, and starts the node on it.
+- Each node keeps its evidence in the folder that its deployment file names.
+- The credentials of an outside system stand in a secrets file beside the domain's data. No snapshot, ledger, request
+  or record holds them.
+- A run case reaches a stand-in in place of a live outside system.
+- A run that a crash stops before its commit leaves no change. The platform records no open attempt. A platform that
+  recorded one would hold the door `PBCS_RECORD_ATTEMPT`.
+- Every change to an outside system runs under intent, receipt and reconcile, through the door `PBCS_MUTATE_EXTERNAL`.
 
 ## 4. State: the eight state operations
 
@@ -152,11 +179,18 @@ seals it, and the release process then calls `UPDATE_RECORD_TYPE`. The store kee
 definition needed to interpret existing records and old evidence.
 
 **The platform makes the safe changes, and refuses any other** (law S14). A safe change is one that
-every stored record already meets: a new optional field, a field that becomes optional, or a new
-state. Each new optional field takes its empty value in every record: empty text, or `false` for a yes
+every stored record already meets:
+
+| A new release may | It may not |
+|---|---|
+| Add an optional field that holds text, or yes or no | Add a required field, or one with no empty value |
+| Make a required field optional, or end a unique rule | Make a field required, give it a unique rule, or change its type, role, form or reference |
+| Add a state | Drop a field, or a state in which a record can rest |
+| Retire a record type once none of its records remains | Change what identifies a record, who owns it or which subdomain keeps it |
+
+Each new optional field takes its empty value in every record: empty text, or `false` for a yes
 or no value. Each migrated record gains one revision. Construction compares each record type with the
-release before it. It refuses a change that drops a field, changes a field's type, makes a field
-required or drops a state a record may stand in. `UPDATE_RECORD_TYPE` checks the store itself at
+release before it, and refuses any other change. `UPDATE_RECORD_TYPE` checks the store itself at
 activation. `DELETE_RECORD_TYPE` retires a type once no record of it remains.
 
 **Only a successor release changes a record type.** The store records the release that established
@@ -350,7 +384,7 @@ instructions.
 
 ### The event's envelope
 
-The platform declares the envelope once, in its evidence store (`PBED`). The runtime adds these fields
+The platform declares the envelope once, in the `evidence_store` section of its operating model (`PBOM`). The runtime adds these fields
 to every event:
 
 | Group | Fields | Filled from |
@@ -363,6 +397,9 @@ to every event:
 
 - Each carried record keeps the fields its event names, as they stand at commit. These are the only
   business values an event holds.
+- **Another member's request begins a chain.** The member that asked is its actor, and the request's identity is its correlation.
+  Both members hold that identity, so an auditor can join the two chains. The asker's own actor and correlation never cross.
+- **A reply goes on with the chain that asked.** Its run keeps the actor and the correlation of the run that made the request.
 - An automated chain may have no initiating actor, and still records its authority basis.
 - Timestamps from different machines give no total order. An order needs a declared scope and
   sequence.
@@ -465,8 +502,8 @@ its record store, listener, scheduler and relay, the mail client, and the web in
 
 **The web interface is one server for every release it is given,** on this host only (D122). A person
 signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
-may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. An owner assigns and revokes roles on a page of its own
-(D154). The server draws every page from the declarations, and the runtime judges every request.
+may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. A stakeholder assigns and revokes roles on a page of its own
+(D154). The server draws every page from the declarations. It draws a result that is a list of whole numbers as a graph too, above its table (D223). The runtime judges every request.
 
 ### A deployment, its nodes and the link
 
@@ -502,18 +539,29 @@ the server shows its sent letters at `/outbox`.
 Who holds which role is authority, not business data, so no domain writes or declares it. The
 platform keeps each domain's holdings in the `roles` part of its store, keyed by the domain's own
 reference for the principal. Two platform operations change them, `roles assign` and `roles revoke`,
-and only the domain owner runs them. Each writes a `role_change` record into the evidence: who,
+and only the domain's stakeholder runs them. Each writes a `role_change` record into the evidence: who,
 which role, by whom, and the commit it took effect at. A holding lasts until revoked. A domain trusts
 only its own holdings: `web_shop` never takes a role from `web_contacts`.
 
-The domain's authority names its owner. The owner holds `domain owner` with no record, and assigns
-every other role by a run. A CR changes policy. An owner is replaced by a run that the federation
-steward co-signs, which RI-2 does not offer yet.
+### Who accepts for an authority
+
+**Each sealed authority names the role that accepts for it, and the platform keeps who holds that role.** The
+holders stand in a store of their own, `platform/authority` in the data folder, under the platform's reference for
+each person. No seal names a person, so a new holder reseals nothing.
+
+- **The operator names the first owner,** with `roles appoint` and no `--by`. Nothing replaces the owner yet.
+- **The owner appoints each stakeholder.** The sealed authorities say so: whoever accepts for an authority appoints for
+  each one it constituted.
+- **One person holds the role at a time.** `roles end` ends an appointment, and `roles appoint` makes the next one.
+
+Each act writes a `role_change` record, and so does each refusal. `roles assign` and `roles revoke` ask this store who the
+domain's stakeholder is. A store on another node keeps appointments of its own, so the operator sets up each node.
+The signatures of `2e` §3.7 for a change of stakeholder are open (CA-18).
 
 ### The People and roles page
 
-The web interface gives each person who owns a domain one page: a row per person, a column per role
-of each domain they own, and a switch in each cell. Each switch runs `roles assign` or `roles revoke`
+The web interface gives each domain's stakeholder one page: a row per person, a column per role
+of each domain they answer for, and a switch in each cell. Each switch runs `roles assign` or `roles revoke`
 in the domain that owns the role, so one page covers the federation while each domain keeps its own
 holdings and evidence.
 

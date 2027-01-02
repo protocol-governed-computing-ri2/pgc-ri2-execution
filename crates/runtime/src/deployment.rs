@@ -166,8 +166,8 @@ impl Deployment {
             out.push(Snapshot::open_complete(&names::locate(&self.here.store, seal)?)?);
         }
         if let Some(snap) = out.first() {
-            let declared: Vec<&str> = snap.artifacts.values().filter(|a| a.str_at(&["envelope", "kind"]) == Some("placement"))
-                .flat_map(|a| a.at(&["declaration", "roles"]).map(Value::strs).unwrap_or_default()).collect();
+            let declared: Vec<&str> = snap.artifacts.values().filter(|a| a.str_at(&["envelope", "kind"]) == Some("operating_model"))
+                .flat_map(|a| a.at(&["declaration", "placement", "roles"]).map(Value::strs).unwrap_or_default()).collect();
             let given = || std::iter::once(&self.here).chain(&self.others);
             if let Some((n, r)) = given().flat_map(|n| n.roles.iter().map(move |r| (n, r))).find(|(_, r)| !declared.contains(&r.as_str())) {
                 return Err(format!("node {} takes the role {r}, which the platform does not declare: its roles are {}", n.name, declared.join(", ")));

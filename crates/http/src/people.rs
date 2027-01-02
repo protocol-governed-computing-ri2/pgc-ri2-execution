@@ -1,18 +1,18 @@
-//! The People and roles page (`pgc-ri2-execution/ARCHITECTURE.md` §9). A domain's owner sees one
-//! grid per domain they own: a row per person and a column per role the domain declares. Each cell
+//! The People and roles page (`pgc-ri2-execution/ARCHITECTURE.md` §9). A domain's stakeholder sees one
+//! grid per domain they answer for: a row per person and a column per role the domain declares. Each cell
 //! says whether the person holds the role, and its button assigns or revokes it, as `roles assign`
-//! and `roles revoke` do: the platform checks the owner, the role and every separation, and writes a
+//! and `roles revoke` do: the platform checks the stakeholder, the role and every separation, and writes a
 //! `role_change` record either way.
 //!
 //! The store keeps each holding under the domain's own reference for the person, never their name, so
-//! the page cannot list holders by name. Its rows are the owner, each person who signed in on this
-//! server since it started, and each address the owner adds.
+//! the page cannot list holders by name. Its rows are the stakeholder, each person who signed in on this
+//! server since it started, and each address the stakeholder adds.
 
 use crate::{esc, words, Edge};
 use pgc_ri2_runtime::roles;
 use pgc_ri2_runtime::Snapshot;
 
-/// The domains `name` owns among those the server serves, each with the roles it declares.
+/// The domains whose stakeholder is `name`, among those the server serves, each with the roles it declares.
 pub(crate) fn owned<'a>(edge: &'a Edge, name: &str) -> Vec<(&'a Snapshot, String, Vec<(String, Vec<String>)>)> {
     if name.is_empty() {
         return Vec::new();
@@ -22,7 +22,8 @@ pub(crate) fn owned<'a>(edge: &'a Edge, name: &str) -> Vec<(&'a Snapshot, String
         .filter_map(|snap| {
             let ns = crate::namespace_of(snap)?;
             let declared = snap.roles(&ns);
-            (snap.owner(&ns).as_deref() == Some(name) && !declared.is_empty()).then_some((snap, ns, declared))
+            let theirs = roles::accepts_for(snap, &edge.places.data, &roles::authority_of(&ns), name).unwrap_or(false);
+            (theirs && !declared.is_empty()).then_some((snap, ns, declared))
         })
         .collect()
 }
@@ -42,7 +43,7 @@ pub(crate) fn change(edge: &Edge, name: &str, fields: &[(String, String)]) -> St
     }
     let (ns, principal, role, verb) = (field("domain"), field("principal"), field("role"), field("do"));
     let Some((snap, ..)) = owned(edge, name).into_iter().find(|(_, n, _)| *n == ns) else {
-        return format!(r#"<p class="bad">You own no domain {}.</p>"#, esc(&ns));
+        return format!(r#"<p class="bad">You are not the stakeholder of {}.</p>"#, esc(&ns));
     };
     let done = match verb.as_str() {
         "assign" => roles::assign(snap, &edge.places.data, &edge.evidence, &ns, name, &principal, &role),
@@ -61,11 +62,11 @@ pub(crate) fn change(edge: &Edge, name: &str, fields: &[(String, String)]) -> St
     }
 }
 
-/// The grid of each domain `name` owns.
+/// The grid of each domain whose stakeholder is `name`.
 pub(crate) fn grid(edge: &Edge, name: &str, said: &str) -> String {
     let domains = owned(edge, name);
     if domains.is_empty() {
-        return format!(r#"{said}<p class="empty">You own no domain this server serves, so you manage no roles here.</p>"#);
+        return format!(r#"{said}<p class="empty">You are the stakeholder of no domain this server serves, so you manage no roles here.</p>"#);
     }
     let mut people: Vec<String> = edge.door.as_ref().map(|d| d.known()).unwrap_or_default();
     if !people.iter().any(|p| p == name) {

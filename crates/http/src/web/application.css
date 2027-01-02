@@ -88,6 +88,16 @@ button:hover {filter:brightness(1.1)}
 .record p {margin-top:8px}
 dl {padding:12px 0;border-bottom:1px solid var(--line)}
 dd {white-space:pre-wrap}
+.graph {margin:22px 0 0;padding:16px 18px;background:var(--box);border:1px solid var(--line);border-radius:10px}
+.graph figcaption {font-size:14px;color:var(--muted)}
+.graph svg {display:block;width:100%;height:auto}
+.graph polyline {fill:none;stroke:var(--accent);stroke-width:2;stroke-linejoin:round;vector-effect:non-scaling-stroke}
+.graph line {stroke:var(--line)}
+.graph circle {fill:var(--accent);stroke:var(--box);stroke-width:2}
+.graph .hit {fill:transparent;stroke:none}
+.graph g:hover circle:not(.hit) {r:6px}
+.graph text {font-size:15px;font-weight:600;fill:var(--fg)}
+.graph .axis {font-size:13px;font-weight:400;fill:var(--muted)}
 .results,.search {margin-top:22px}
 .search input {flex:1 1 200px;margin:0}
 .tabletop {justify-content:space-between;gap:10px;margin-bottom:10px}

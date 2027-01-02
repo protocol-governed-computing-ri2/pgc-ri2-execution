@@ -327,7 +327,7 @@ fn run(
         Ok((ran, record)) => {
             let mut html = tables::outcome(&ran, &record);
             if admitted
-                && matches!(ran.result_class.as_str(), "refused" | "invalid")
+                && ran.result_class == "refused"
                 && !op.fields.is_empty()
                 && ran.replay_of.is_none()
             {
