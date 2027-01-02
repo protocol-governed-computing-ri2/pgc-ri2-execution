@@ -20,10 +20,27 @@ pub fn stand_in_secret(state: &Path, domain: &str) -> Result<(), String> {
     std::fs::write(&path, pgc_ri2_host::STAND_IN_SECRET).map_err(|e| e.to_string())
 }
 
-/// The owner, the step's `by`, gives its `principal` the role its `assign` names in `domain`. A
+/// Who a case's domain answers to, when the case leaves that open.
+pub const STAKEHOLDER: &str = "stakeholder@example.org";
+
+/// Make `who` the owner and the stakeholder of `domain` in a story's own store, unless somebody is already. A check
+/// has no operator and no owner, so the first who acts as the stakeholder takes both places.
+pub fn seat(snap: &Snapshot, data: &Path, evidence: &Path, domain: &str, who: &str) -> Result<(), String> {
+    let authority = roles::authority_of(domain);
+    if !roles::accepts_for(snap, data, &authority, who)? {
+        roles::appoint(snap, data, evidence, None, "platform::PPAU_OWNER", who)?;
+        roles::appoint(snap, data, evidence, Some(who), &authority, who)?;
+    }
+    Ok(())
+}
+
+/// The stakeholder, the step's `by`, gives its `principal` the role its `assign` names in `domain`. A
 /// refusal stops the story. Gives the record the change wrote.
 pub fn assign(snap: &Snapshot, data: &Path, evidence: &Path, domain: &str, step: &Value) -> Result<String, String> {
     let text = |k: &str| step.str_at(&[k]).unwrap_or("");
+    if step.str_at(&["expect"]) != Some("refused") {
+        seat(snap, data, evidence, domain, text("by"))?;
+    }
     let done = roles::assign(snap, data, evidence, domain, text("by"), text("principal"), text("assign"))?;
     if done.outcome == "refused" {
         return Err(format!("{domain} refused to assign {}: {}", text("assign"), done.says));

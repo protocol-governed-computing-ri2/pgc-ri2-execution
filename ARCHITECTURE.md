@@ -502,7 +502,7 @@ its record store, listener, scheduler and relay, the mail client, and the web in
 
 **The web interface is one server for every release it is given,** on this host only (D122). A person
 signs in by opening a link mailed to their address. The page offers each operation they may start. A person who
-may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. An owner assigns and revokes roles on a page of its own
+may act in several ways picks one (D203). The page says which role acted, and shows the workflow's message. A stakeholder assigns and revokes roles on a page of its own
 (D154). The server draws every page from the declarations. It draws a result that is a list of whole numbers as a graph too, above its table (D223). The runtime judges every request.
 
 ### A deployment, its nodes and the link
@@ -543,14 +543,25 @@ and only the domain's stakeholder runs them. Each writes a `role_change` record 
 which role, by whom, and the commit it took effect at. A holding lasts until revoked. A domain trusts
 only its own holdings: `web_shop` never takes a role from `web_contacts`.
 
-The domain's authority holds its stakeholder's address. The stakeholder needs no role record, and assigns
-every other role by a run. A CR changes policy. A new stakeholder takes over by a declared act that the
-system architect also signs, which RI-2 does not offer yet.
+### Who accepts for an authority
+
+**Each sealed authority names the role that accepts for it, and the platform keeps who holds that role.** The
+holders stand in a store of their own, `platform/authority` in the data folder, under the platform's reference for
+each person. No seal names a person, so a new holder reseals nothing.
+
+- **The operator names the first owner,** with `roles appoint` and no `--by`. Nothing replaces the owner yet.
+- **The owner appoints each stakeholder.** The sealed authorities say so: whoever accepts for an authority appoints for
+  each one it constituted.
+- **One person holds the role at a time.** `roles end` ends an appointment, and `roles appoint` makes the next one.
+
+Each act writes a `role_change` record, and so does each refusal. `roles assign` and `roles revoke` ask this store who the
+domain's stakeholder is. A store on another node keeps appointments of its own, so the operator sets up each node.
+The signatures of `2e` §3.7 for a change of stakeholder are open (CA-18).
 
 ### The People and roles page
 
-The web interface gives each person who owns a domain one page: a row per person, a column per role
-of each domain they own, and a switch in each cell. Each switch runs `roles assign` or `roles revoke`
+The web interface gives each domain's stakeholder one page: a row per person, a column per role
+of each domain they answer for, and a switch in each cell. Each switch runs `roles assign` or `roles revoke`
 in the domain that owns the role, so one page covers the federation while each domain keeps its own
 holdings and evidence.
 

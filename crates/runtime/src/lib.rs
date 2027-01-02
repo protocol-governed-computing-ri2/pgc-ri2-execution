@@ -996,11 +996,14 @@ impl Snapshot {
             }).collect()
     }
 
-    /// The principal who owns a domain, as its authority names them (B-2), when it names one.
-    pub fn owner(&self, ns: &str) -> Option<String> {
-        let prefix = format!("{ns}::");
-        self.artifacts.iter().filter(|(id, a)| id.starts_with(&prefix) && a.str_at(&["envelope", "kind"]) == Some("domain_authority"))
-            .find_map(|(_, a)| a.str_at(&["declaration", "owner"]).map(String::from))
+    /// The role that accepts for an authority, as the authority names it (CA-14).
+    pub fn accepts_by(&self, authority: &str) -> Option<String> {
+        self.artifacts.get(authority)?.str_at(&["declaration", "accepts_by"]).map(String::from)
+    }
+
+    /// The authority that constituted this one. The root has none above it.
+    pub fn constituted_by(&self, authority: &str) -> Option<String> {
+        self.artifacts.get(authority)?.str_at(&["declaration", "constituted_by"]).filter(|a| *a != "genesis").map(String::from)
     }
 
     /// True when an actor of the snapshot declares the name.
@@ -4158,7 +4161,9 @@ mod tests {
             ("d::DBAC_PACKER", actor("role", "packer")),
             ("d::DEID_KEEPER", artifact("domain_identification", vec![("identifies", s("d::DBAC_KEEPER"))])),
             ("d::DEID_PERSON", artifact("domain_identification", vec![("identifies", s("d::DBAC_PERSON")), ("signs_in_through", s("p::DBSC_NAME"))])),
-            ("d::DPAU_D", artifact("domain_authority", vec![("owner", s("owner"))])),
+            ("platform::PPAU_OWNER", artifact("platform_authority", vec![("accepts_by", s("owner")), ("constituted_by", s("genesis"))])),
+            ("platform::PPAU_DOMAINS", artifact("platform_authority", vec![("accepts_by", s("owner")), ("constituted_by", s("platform::PPAU_OWNER"))])),
+            ("d::DPAU_D", artifact("domain_authority", vec![("accepts_by", s("stakeholder")), ("constituted_by", s("platform::PPAU_DOMAINS"))])),
             ("d::DPCN_D", artifact("domain_constitution", vec![("separations", Value::List(separations))])),
             ("d::DPRT_USER", artifact("record_type", vec![("object", s("user")), ("fields", Value::List(vec![named]))])),
             ("d::DBWF_CLOSE", started(vec![path("command", "command", map(vec![]), vec![("actors", Value::List(vec![s("d::DBAC_KEEPER")])), ("needs", Value::List(vec![s(CONTROLS_THE_ADDRESS)]))])],
@@ -4188,6 +4193,9 @@ mod tests {
         }
         store.commit().unwrap();
         drop(store);
+        let evidence = state.join("evidence");
+        assert_eq!(roles::appoint(&snap, &state, &evidence, None, "platform::PPAU_OWNER", "owner").unwrap().outcome, "appointed");
+        assert_eq!(roles::appoint(&snap, &state, &evidence, Some("owner"), "d::DPAU_D", "owner").unwrap().outcome, "appointed");
         for role in roles {
             assert_eq!(roles::assign(&snap, &state, &state.join("evidence"), "d", "owner", "ann", role).unwrap().outcome, "assigned");
         }
@@ -4206,6 +4214,31 @@ mod tests {
 
     fn close(snap: &Snapshot, places: &Places, caller: &Caller, user: &str) -> Ran {
         run(snap, &Host::default(), places, "close", caller, &Map(vec![("user".into(), s(user))]), 1_000_000, &HashMap::new()).unwrap()
+    }
+
+    /// The sealed authorities say who appoints whom. The operator names the first owner, the owner appoints the
+    /// stakeholder, and one person holds the role at a time. An ended appointment gives nothing any more.
+    #[test]
+    fn each_appointment_comes_from_the_authority_above() {
+        let state = with_users("appoint", &[]);
+        let (snap, evidence) = (separated(vec![]), state.join("evidence"));
+        let appoint = |by: Option<&str>, authority: &str, who: &str| roles::appoint(&snap, &state, &evidence, by, authority, who).unwrap().outcome;
+        let assign = |by: &str| roles::assign(&snap, &state, &evidence, "d", by, "ann", "packer").unwrap().outcome;
+        assert_eq!(appoint(None, "platform::PPAU_OWNER", "ben"), "refused", "the operator names the first owner alone");
+        assert_eq!(appoint(Some("owner"), "platform::PPAU_OWNER", "ben"), "refused", "nothing replaces the owner yet");
+        assert_eq!(appoint(None, "d::DPAU_D", "ann"), "refused", "the operator appoints no stakeholder");
+        assert_eq!(appoint(Some("ann"), "d::DPAU_D", "ann"), "refused", "nobody appoints themselves");
+        assert_eq!(appoint(Some("owner"), "d::DPAU_D", "ann"), "refused", "somebody else holds the role");
+        assert_eq!(appoint(Some("owner"), "d::DPAU_D", "owner"), "unchanged");
+        assert!(roles::appoint(&snap, &state, &evidence, Some("owner"), "platform::PPAU_DOMAINS", "ann").err().unwrap().contains("appoint there"));
+        assert_eq!(roles::end(&snap, &state, &evidence, "ann", "d::DPAU_D").unwrap().outcome, "refused");
+        assert_eq!(roles::end(&snap, &state, &evidence, "owner", "d::DPAU_D").unwrap().outcome, "ended");
+        assert_eq!(assign("owner"), "refused", "an ended appointment gives nothing");
+        assert_eq!(appoint(Some("owner"), "d::DPAU_D", "ann"), "appointed");
+        assert_eq!((assign("owner").as_str(), assign("ann").as_str()), ("refused", "assigned"));
+        let held: String = std::fs::read_dir(state.join("platform/authority")).unwrap().flatten().map(|f| String::from_utf8_lossy(&std::fs::read(f.path()).unwrap()).into_owned()).collect();
+        assert!(held.contains("d::DPAU_D") && !held.contains("ann"), "the store of appointments holds no name");
+        let _ = std::fs::remove_dir_all(&state);
     }
 
     /// ann holds two roles that a later release keeps apart (G9). Under it neither role starts anything

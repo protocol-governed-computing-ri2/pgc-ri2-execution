@@ -190,8 +190,7 @@ fn go() -> Result<bool, String> {
         activate(&snap, &state, &HashMap::new())?;
         let lost = set_holdings(&snap, &state, &evidence, &domain, case).map_err(|e| format!("case {number}: {e}"))?;
         for (p, r) in &lost {
-            let owner = snap.owner(&domain).unwrap_or_default();
-            roles::revoke(&snap, &state, &evidence, &domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
+            roles::revoke(&snap, &state, &evidence, &domain, given::STAKEHOLDER, p, r).map_err(|e| format!("case {number}: {e}"))?;
         }
         let places = Places::of(&snap, &state, given::sign_in_stand_in(&snap, case))?;
         let mailbox = case.get("mailbox").filter(|m| m.as_map().is_some());
@@ -384,8 +383,8 @@ fn members_named(log: &[Value]) -> Vec<String> {
 }
 
 /// The records a domain's store holds, by type and identifier.
-/// The owner assigns each role the case's callers hold when it starts, and each role the case says
-/// they lost (`3g` §5). Gives the roles lost, for the owner to revoke before
+/// The stakeholder assigns each role the case's callers hold when it starts, and each role the case says
+/// they lost (`3g` §5). Gives the roles lost, for the stakeholder to revoke before
 /// the case's request.
 fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, case: &Value) -> Result<Vec<(String, String)>, String> {
     let holding = |h: &Value| (h.str_at(&["principal"]).unwrap_or("").to_string(), h.str_at(&["role"]).unwrap_or("").to_string());
@@ -394,9 +393,9 @@ fn set_holdings(snap: &Snapshot, state: &Path, evidence: &Path, domain: &str, ca
     if holds.is_empty() && revoked.is_empty() {
         return Ok(revoked);
     }
-    let owner = snap.owner(domain).ok_or_else(|| format!("{domain} names no owner, and its case holds a role"))?;
+    given::seat(snap, state, evidence, domain, given::STAKEHOLDER)?;
     for (p, r) in holds.iter().chain(revoked.iter()) {
-        roles::assign(snap, state, evidence, domain, &owner, p, r)?;
+        roles::assign(snap, state, evidence, domain, given::STAKEHOLDER, p, r)?;
     }
     Ok(revoked)
 }
@@ -504,7 +503,6 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
     stand_in_secret(&state, domain)?;
     activate(snap, &state, &HashMap::new())?;
     let revoked = set_holdings(snap, &state, evidence, domain, case).map_err(|e| format!("case {number}: {e}"))?;
-    let owner = snap.owner(domain).unwrap_or_default();
     let places = Places::of(snap, &state, given::sign_in_stand_in(snap, case))?;
     let mut ids: HashMap<String, String> = HashMap::new();
     let mut wrong = Vec::new();
@@ -537,9 +535,9 @@ fn stateful(snap: &Snapshot, host: &Host, evidence: &Path, fuel: u64, domain: &s
             }
         }
     }
-    // the owner revokes each role the case says its caller lost before its request
+    // the stakeholder revokes each role the case says its caller lost before its request
     for (p, r) in &revoked {
-        roles::revoke(snap, &state, evidence, domain, &owner, p, r).map_err(|e| format!("case {number}: {e}"))?;
+        roles::revoke(snap, &state, evidence, domain, given::STAKEHOLDER, p, r).map_err(|e| format!("case {number}: {e}"))?;
     }
     let before = records(places.store(domain))?;
     let (name, public) = (text(case, "caller"), text(case, "public_name"));
